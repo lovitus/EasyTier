@@ -5,6 +5,7 @@ use std::fmt::Debug;
 use url::Url;
 
 pub mod composite;
+pub use composite::{ConnectorEnvironment, ConnectorHostAdapter, ConnectorRuntime};
 pub mod direct;
 pub mod hole_punch;
 // Kept public: the host-driven adapter chain is WASI-only production code
@@ -15,6 +16,7 @@ pub mod manual;
 pub mod protocol;
 pub mod stun;
 pub mod transport;
+pub mod transport_priority;
 
 /// Supplies the URLs of the instance's currently running listeners.
 ///

@@ -575,21 +575,39 @@ impl Cli {
             }
 
             let (scheme, rest) = l.split_once(':').unwrap_or((&l, ""));
-            let Ok(scheme) = scheme.parse::<IpScheme>() else {
+            let explicit_scheme_offset: Option<(&'static str, u16)> =
+                if let Ok(ip_scheme) = scheme.parse::<IpScheme>() {
+                    Some((ip_scheme.into(), ip_scheme.port_offset()))
+                } else {
+                    #[cfg(feature = "quic")]
+                    if scheme.eq_ignore_ascii_case("quic-hy2") {
+                        let offset =
+                            easytier_core::connectivity::protocol::protocol_port_offset("quic-hy2")
+                                .unwrap_or(crate::tunnel::quic_hy2::QUIC_HY2_PORT_OFFSET);
+                        Some(("quic-hy2", offset))
+                    } else {
+                        None
+                    }
+                    #[cfg(not(feature = "quic"))]
+                    {
+                        None
+                    }
+                };
+            let Some((normalized_scheme, port_offset)) = explicit_scheme_offset else {
                 anyhow::bail!("invalid listener: {}", l);
             };
 
             if rest.is_empty() {
                 parsed.push(format!(
                     "{}://0.0.0.0:{}",
-                    scheme,
-                    11010 + scheme.port_offset()
+                    normalized_scheme,
+                    11010 + port_offset
                 ));
                 continue;
             }
 
             if let Ok(port) = rest.parse::<u16>() {
-                parsed.push(format!("{}://0.0.0.0:{}", scheme, port));
+                parsed.push(format!("{}://0.0.0.0:{}", normalized_scheme, port));
                 continue;
             }
 
@@ -1278,7 +1296,13 @@ async fn run_main(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),
     );
+    let state_dir = cli.state_dir.clone();
     let result = run_with_manager(cli, manager.clone(), stop_notify).await;
+    if let Some(state_dir) = state_dir.as_deref() {
+        for instance in manager.instances() {
+            crate::instance::host::persist_instance_bootstrap_peers(&instance, state_dir);
+        }
+    }
     // DNS restoration needs the instance runtime and its interface to remain
     // alive until the existing asynchronous stop path has finished.
     let stopped = manager.retain_network_instances(&[]).await;
@@ -1407,7 +1431,12 @@ async fn run_with_manager(
             control.permission,
             cfg.dump_redacted()
         );
-        manager.run_network_instance(cfg, control)?;
+        let instance_id = manager.run_network_instance(cfg, control)?;
+        if let Some(state_dir) = cli.state_dir.as_deref()
+            && let Some(instance) = manager.instance(instance_id)
+        {
+            crate::instance::host::restore_instance_bootstrap_peers(&instance, state_dir);
+        }
     }
 
     if crate_cli_network {
@@ -1424,7 +1453,12 @@ async fn run_with_manager(
             ",
             cfg.dump_redacted()
         );
-        manager.run_network_instance(cfg, ConfigFileControl::STATIC_CONFIG)?;
+        let instance_id = manager.run_network_instance(cfg, ConfigFileControl::STATIC_CONFIG)?;
+        if let Some(state_dir) = cli.state_dir.as_deref()
+            && let Some(instance) = manager.instance(instance_id)
+        {
+            crate::instance::host::restore_instance_bootstrap_peers(&instance, state_dir);
+        }
     }
 
     #[cfg(unix)]
@@ -2378,5 +2412,35 @@ virtual_ip = "10.144.144.9/24"
             cli.network_options.vpn_portal_private_key.as_deref(),
             Some("private-key")
         );
+    }
+
+    #[test]
+    fn parse_listeners_keeps_bare_port_vanilla_and_accepts_explicit_quic_hy2() {
+        let bare = Cli::parse_listeners(false, vec!["11010".to_owned()]).unwrap();
+        assert!(
+            bare.iter().all(|u| !u.starts_with("quic-hy2://")),
+            "bare -l 11010 must remain vanilla: {bare:?}"
+        );
+
+        #[cfg(feature = "quic")]
+        {
+            let hy2 = Cli::parse_listeners(
+                false,
+                vec![
+                    "quic-hy2".to_owned(),
+                    "quic-hy2:21014".to_owned(),
+                    "quic-hy2://0.0.0.0:11014?stealth=salamander".to_owned(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                hy2,
+                vec![
+                    "quic-hy2://0.0.0.0:11014".to_owned(),
+                    "quic-hy2://0.0.0.0:21014".to_owned(),
+                    "quic-hy2://0.0.0.0:11014?stealth=salamander".to_owned(),
+                ]
+            );
+        }
     }
 }

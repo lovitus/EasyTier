@@ -4,10 +4,19 @@ use serde::{Deserialize, Serialize};
 
 use easytier_proto::common::{PortForwardConfigPb, SocketType};
 
+/// Optional RFC 1929 username/password credentials for the core SOCKS5 server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Socks5AuthConfig {
+    pub username: String,
+    pub password: String,
+}
+
 /// Runtime configuration for the core-owned SOCKS and port-forward gateway.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayRuntimeConfig {
     pub socks5_bind: Option<SocketAddr>,
+    #[serde(default)]
+    pub socks5_auth: Option<Socks5AuthConfig>,
     pub port_forwards: Vec<PortForwardConfig>,
 }
 

@@ -1,0 +1,1121 @@
+pub mod brutal;
+pub mod stealth_udp;
+pub mod tls;
+
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use anyhow::Context as _;
+use async_trait::async_trait;
+use bytes::BytesMut;
+use easytier_core::{
+    connectivity::protocol::raw::TunnelDialer,
+    packet::{PEER_MANAGER_HEADER_SIZE, ZCPacket, ZCPacketType},
+    socket::{ListenerConnectionCounter, SocketContext, SocketListener},
+    tunnel::{
+        Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
+        framed::{FramedReader, FramedWriter, TcpZCPacketToBytes},
+        wrapper::TunnelWrapper,
+    },
+};
+use futures::{Sink, StreamExt, stream};
+use quinn::{
+    Connection, ConnectionError, Endpoint, Incoming, RecvStream, SendStream, default_runtime,
+};
+use rand::seq::SliceRandom as _;
+use tokio::{
+    sync::{
+        Semaphore,
+        mpsc::{Receiver, Sender, channel},
+    },
+    task::JoinSet,
+};
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::{
+    common::{dns::socket_addrs, global_ctx::GlobalCtx, netns::NetNS},
+    proto::common::TunnelInfo,
+    tunnel::{TunnelUrl, build_url_from_socket_addr, common::BindDev},
+};
+
+use self::{
+    brutal::{
+        BrutalSharedState, build_endpoint_config, build_hy2_transport_config,
+        mbps_to_bytes_per_sec, resolve_mbps_param,
+    },
+    stealth_udp::{
+        BoundStealthUdpOptions, StealthMode, bind_quinn_stealth_socket, derive_salamander_psk,
+    },
+    tls::{
+        build_client_config, build_client_quic_crypto, build_server_config,
+        build_server_quic_crypto, client_authenticate_stream0, derive_auth_secret_key,
+        resolve_client_sni, server_authenticate_connection,
+    },
+};
+
+pub const QUIC_HY2_SCHEME: &str = "quic-hy2";
+pub const QUIC_HY2_PORT_OFFSET: u16 = 4;
+pub const QUIC_HY2_DEFAULT_PORT: u16 = 11010 + QUIC_HY2_PORT_OFFSET;
+pub const QUIC_HY2_MAX_FRAME_SIZE: usize = 65_536;
+const QUIC_HY2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIC_HY2_MAX_CONCURRENT_HANDSHAKES: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct QuicHy2Options {
+    pub network_name: String,
+    pub network_secret: String,
+    pub stealth_mode: String,
+    pub stealth_sni: String,
+    pub quic_tx_mbps: u32,
+    pub quic_rx_mbps: u32,
+    pub bind_device: bool,
+    pub enable_ipv6: bool,
+    pub socket_context: SocketContext,
+    pub need_protect: bool,
+}
+
+impl QuicHy2Options {
+    pub fn new(network_name: impl Into<String>, network_secret: impl Into<String>) -> Self {
+        Self {
+            network_name: network_name.into(),
+            network_secret: network_secret.into(),
+            stealth_mode: String::new(),
+            stealth_sni: String::new(),
+            quic_tx_mbps: 0,
+            quic_rx_mbps: 0,
+            bind_device: true,
+            enable_ipv6: true,
+            socket_context: SocketContext::default(),
+            need_protect: true,
+        }
+    }
+
+    pub fn from_global_ctx(global_ctx: &GlobalCtx, socket_context: SocketContext) -> Self {
+        let flags = global_ctx.get_flags();
+        Self {
+            network_name: global_ctx.network.network_name.clone(),
+            network_secret: global_ctx
+                .network
+                .network_secret
+                .clone()
+                .unwrap_or_default(),
+            stealth_mode: flags.stealth_mode.clone(),
+            stealth_sni: flags.stealth_sni.clone(),
+            quic_tx_mbps: flags.quic_tx_mbps,
+            quic_rx_mbps: flags.quic_rx_mbps,
+            bind_device: flags.bind_device,
+            enable_ipv6: flags.enable_ipv6,
+            socket_context,
+            need_protect: true,
+        }
+    }
+}
+
+struct QuicHy2ConnGuard {
+    conn: Connection,
+    _endpoint: Endpoint,
+    active_conns: Arc<AtomicUsize>,
+}
+
+impl QuicHy2ConnGuard {
+    fn new(conn: Connection, endpoint: Endpoint, active_conns: Arc<AtomicUsize>) -> Arc<Self> {
+        active_conns.fetch_add(1, Ordering::Relaxed);
+        Arc::new(Self {
+            conn,
+            _endpoint: endpoint,
+            active_conns,
+        })
+    }
+}
+
+impl Drop for QuicHy2ConnGuard {
+    fn drop(&mut self) {
+        self.active_conns.fetch_sub(1, Ordering::Relaxed);
+        self.conn.close(0u32.into(), b"done");
+    }
+}
+
+struct QuicHy2PacketSink {
+    framed_writer: FramedWriter<SendStream, TcpZCPacketToBytes>,
+    conn: Connection,
+    _guard: Arc<QuicHy2ConnGuard>,
+}
+
+impl QuicHy2PacketSink {
+    fn new(send: SendStream, conn: Connection, guard: Arc<QuicHy2ConnGuard>) -> Self {
+        Self {
+            framed_writer: FramedWriter::new_with_associate_data(
+                send,
+                Some(Box::new(guard.clone())),
+            ),
+            conn,
+            _guard: guard,
+        }
+    }
+}
+
+impl Sink<ZCPacket> for QuicHy2PacketSink {
+    type Error = TunnelError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.framed_writer).poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, pkt: ZCPacket) -> Result<(), Self::Error> {
+        if pkt.is_lossy() {
+            let max_dgram = self.conn.max_datagram_size().unwrap_or(0);
+            let dummy_len = PEER_MANAGER_HEADER_SIZE + pkt.payload_len();
+            if dummy_len <= max_dgram {
+                let dgram_bytes = pkt.convert_type(ZCPacketType::DummyTunnel).into_bytes();
+                match self.conn.send_datagram(dgram_bytes.clone()) {
+                    Ok(()) => return Ok(()),
+                    Err(
+                        quinn::SendDatagramError::TooLarge
+                        | quinn::SendDatagramError::UnsupportedByPeer
+                        | quinn::SendDatagramError::Disabled,
+                    ) => {
+                        // Concurrent PMTU shrink: seamlessly fall back to reliable Stream 0.
+                        let fallback_pkt = ZCPacket::new_from_buf(
+                            BytesMut::from(dgram_bytes.as_ref()),
+                            ZCPacketType::DummyTunnel,
+                        );
+                        return Pin::new(&mut self.framed_writer).start_send(fallback_pkt);
+                    }
+                    Err(quinn::SendDatagramError::ConnectionLost(err)) => {
+                        return Err(anyhow::Error::new(err)
+                            .context("quic-hy2 datagram send lost connection")
+                            .into());
+                    }
+                }
+            }
+        }
+
+        Pin::new(&mut self.framed_writer).start_send(pkt)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.framed_writer).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let res = Pin::new(&mut self.framed_writer).poll_close(cx);
+        if res.is_ready() {
+            self.conn.close(0u32.into(), b"done");
+        }
+        res
+    }
+}
+
+fn build_hybrid_packet_stream(
+    recv: RecvStream,
+    conn: Connection,
+    guard: Arc<QuicHy2ConnGuard>,
+) -> Pin<Box<dyn ZCPacketStream>> {
+    let framed_reader = FramedReader::new_with_associate_data(
+        recv,
+        QUIC_HY2_MAX_FRAME_SIZE,
+        Some(Box::new(guard.clone())),
+    );
+
+    let stream = stream::unfold(
+        (framed_reader, conn, guard, false),
+        |(mut framed_reader, conn, guard, mut terminated)| async move {
+            if terminated {
+                return None;
+            }
+            loop {
+                tokio::select! {
+                    stream_item = framed_reader.next() => {
+                        match stream_item {
+                            Some(Ok(pkt)) => {
+                                return Some((Ok(pkt), (framed_reader, conn, guard, false)));
+                            }
+                            Some(Err(err)) => {
+                                terminated = true;
+                                return Some((Err(err), (framed_reader, conn, guard, terminated)));
+                            }
+                            None => {
+                                return None;
+                            }
+                        }
+                    }
+                    dgram_res = conn.read_datagram() => {
+                        match dgram_res {
+                            Ok(dgram) => {
+                                if dgram.len() < PEER_MANAGER_HEADER_SIZE {
+                                    tracing::debug!(len = dgram.len(), "drop undersized quic-hy2 datagram");
+                                    continue;
+                                }
+                                let buf = dgram
+                                    .try_into_mut()
+                                    .unwrap_or_else(|b| BytesMut::from(b.as_ref()));
+                                let pkt = ZCPacket::new_from_buf(buf, ZCPacketType::DummyTunnel);
+                                return Some((Ok(pkt), (framed_reader, conn, guard, false)));
+                            }
+                            Err(
+                                ConnectionError::ApplicationClosed(_)
+                                | ConnectionError::LocallyClosed,
+                            ) => {
+                                return None;
+                            }
+                            Err(err) => {
+                                terminated = true;
+                                let tunnel_err: TunnelError = anyhow::Error::new(err)
+                                    .context("quic-hy2 connection lost")
+                                    .into();
+                                return Some((Err(tunnel_err), (framed_reader, conn, guard, terminated)));
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
+
+    Box::pin(stream)
+}
+
+fn build_quic_hy2_tunnel(
+    conn: Connection,
+    endpoint: Endpoint,
+    send: SendStream,
+    recv: RecvStream,
+    active_conns: Arc<AtomicUsize>,
+    info: TunnelInfo,
+) -> Box<dyn Tunnel> {
+    let guard = QuicHy2ConnGuard::new(conn.clone(), endpoint, active_conns);
+    let packet_stream = build_hybrid_packet_stream(recv, conn.clone(), guard.clone());
+    let packet_sink =
+        Box::pin(QuicHy2PacketSink::new(send, conn, guard)) as Pin<Box<dyn ZCPacketSink>>;
+    Box::new(TunnelWrapper::new(packet_stream, packet_sink, Some(info)))
+}
+
+#[derive(Debug)]
+struct ActiveCountCounter(Arc<AtomicUsize>);
+
+impl ListenerConnectionCounter for ActiveCountCounter {
+    fn get(&self) -> Option<u32> {
+        Some(u32::try_from(self.0.load(Ordering::Relaxed)).unwrap_or(u32::MAX))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_accept_loop(
+    endpoint: Endpoint,
+    local_url: url::Url,
+    auth_secret: [u8; 32],
+    server_rx_bps: u64,
+    server_tx_mbps: u32,
+    is_ipv6: bool,
+    server_crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
+    active_conns: Arc<AtomicUsize>,
+    completed_tx: Sender<Box<dyn Tunnel>>,
+) {
+    let handshakes = Arc::new(Semaphore::new(QUIC_HY2_MAX_CONCURRENT_HANDSHAKES));
+    let mut tasks = JoinSet::new();
+    let mut pending_incoming: Option<Incoming> = None;
+
+    loop {
+        tokio::select! {
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Ok(Some(tunnel)) = joined
+                    && completed_tx.send(tunnel).await.is_err()
+                {
+                    break;
+                }
+            }
+            incoming = endpoint.accept(), if pending_incoming.is_none() => {
+                match incoming {
+                    Some(inc) => pending_incoming = Some(inc),
+                    None => break,
+                }
+            }
+            permit = handshakes.clone().acquire_owned(), if pending_incoming.is_some() => {
+                let Ok(permit) = permit else {
+                    break;
+                };
+                let incoming = pending_incoming.take().unwrap();
+                let remote_addr = incoming.remote_address();
+                let brutal_state = (server_tx_mbps > 0)
+                    .then(|| BrutalSharedState::from_mbps(server_tx_mbps, active_conns.clone()));
+                let per_conn_transport = build_hy2_transport_config(is_ipv6, brutal_state.clone());
+                let per_conn_server_cfg = Arc::new(build_server_config(server_crypto.clone(), per_conn_transport));
+
+                match incoming.accept_with(per_conn_server_cfg) {
+                    Ok(connecting) => {
+                        let endpoint_clone = endpoint.clone();
+                        let local_url_clone = local_url.clone();
+                        let active_conns_clone = active_conns.clone();
+                        tasks.spawn(async move {
+                            let conn = match tokio::time::timeout(QUIC_HY2_CONNECT_TIMEOUT, connecting).await {
+                                Ok(Ok(c)) => c,
+                                Ok(Err(err)) => {
+                                    tracing::debug!(?err, ?remote_addr, "quic-hy2 server handshake failed");
+                                    return None;
+                                }
+                                Err(_) => {
+                                    tracing::debug!(?remote_addr, "quic-hy2 server handshake timed out");
+                                    return None;
+                                }
+                            };
+                            let _permit = permit;
+                            let (send, recv, outcome) =
+                                match server_authenticate_connection(&conn, &auth_secret, server_rx_bps).await {
+                                    Ok(res) => res,
+                                    Err(err) => {
+                                        tracing::debug!(?err, ?remote_addr, "quic-hy2 inbound probe/auth rejected");
+                                        return None;
+                                    }
+                                };
+                            if let Some(brutal) = &brutal_state {
+                                brutal.set_negotiated_peer_rx_bps(outcome.peer_rx_bps);
+                            }
+                            let remote_url = build_url_from_socket_addr(&remote_addr.to_string(), QUIC_HY2_SCHEME);
+                            let info = TunnelInfo {
+                                tunnel_type: QUIC_HY2_SCHEME.to_owned(),
+                                local_addr: Some(local_url_clone.into()),
+                                remote_addr: Some(remote_url.clone().into()),
+                                resolved_remote_addr: Some(remote_url.into()),
+                            };
+                            Some(build_quic_hy2_tunnel(
+                                conn,
+                                endpoint_clone,
+                                send,
+                                recv,
+                                active_conns_clone,
+                                info,
+                            ))
+                        });
+                    }
+                    Err(err) => {
+                        tracing::debug!(?err, ?remote_addr, "quic-hy2 incoming.accept_with failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct QuicHy2TunnelListener {
+    listen_url: url::Url,
+    bound_url: Option<url::Url>,
+    options: QuicHy2Options,
+    endpoint: Option<Endpoint>,
+    completed_rx: Option<Receiver<Box<dyn Tunnel>>>,
+    accept_task: Option<AbortOnDropHandle<()>>,
+    active_conns: Arc<AtomicUsize>,
+}
+
+impl fmt::Debug for QuicHy2TunnelListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicHy2TunnelListener")
+            .field("listen_url", &self.listen_url)
+            .field("bound_url", &self.bound_url)
+            .field("listening", &self.endpoint.is_some())
+            .finish()
+    }
+}
+
+impl QuicHy2TunnelListener {
+    pub fn new(listen_url: url::Url, options: QuicHy2Options) -> Self {
+        Self {
+            listen_url,
+            bound_url: None,
+            options,
+            endpoint: None,
+            completed_rx: None,
+            accept_task: None,
+            active_conns: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    async fn resolve_listen_addr(&self) -> anyhow::Result<SocketAddr> {
+        let addrs = socket_addrs(&self.listen_url, || Some(QUIC_HY2_DEFAULT_PORT))
+            .await
+            .with_context(|| {
+                format!("failed to resolve quic-hy2 listen url {}", self.listen_url)
+            })?;
+        addrs
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no socket address found for {}", self.listen_url))
+    }
+}
+
+#[async_trait]
+impl SocketListener for QuicHy2TunnelListener {
+    type Accepted = Box<dyn Tunnel>;
+
+    async fn listen(&mut self) -> anyhow::Result<()> {
+        if self.endpoint.is_some() {
+            return Ok(());
+        }
+
+        let bind_addr = self.resolve_listen_addr().await?;
+        let tunnel_url = TunnelUrl::from(self.listen_url.clone());
+        let bind_dev = match tunnel_url.bind_dev() {
+            Some(dev) => BindDev::Custom(dev),
+            None if self.options.bind_device && !bind_addr.ip().is_unspecified() => BindDev::Auto,
+            None => BindDev::Disabled,
+        };
+        let stealth_mode = StealthMode::resolve(&self.listen_url, &self.options.stealth_mode);
+        let salamander_psk =
+            derive_salamander_psk(&self.options.network_name, &self.options.network_secret);
+
+        let reuse_addr = bind_addr.port() != 0 && !cfg!(target_os = "windows");
+        let udp_socket = bind_quinn_stealth_socket(BoundStealthUdpOptions {
+            bind_addr,
+            remote_addr: None,
+            bind_dev,
+            net_ns: NetNS::from_socket_context(&self.options.socket_context),
+            only_v6: bind_addr.is_ipv6(),
+            reuse_addr,
+            socket_mark: self.options.socket_context.socket_mark,
+            need_protect: self.options.need_protect,
+            stealth_mode,
+            salamander_psk,
+        })
+        .await?;
+
+        let actual_local = udp_socket.local_addr()?;
+        let mut bound_url = self.listen_url.clone();
+        let _ = bound_url.set_ip_host(actual_local.ip());
+        let _ = bound_url.set_port(Some(actual_local.port()));
+
+        let server_crypto = build_server_quic_crypto()?;
+        let tx_mbps = resolve_mbps_param(&self.listen_url, "tx_mbps", self.options.quic_tx_mbps);
+        let rx_mbps = resolve_mbps_param(&self.listen_url, "rx_mbps", self.options.quic_rx_mbps);
+        let default_transport = build_hy2_transport_config(actual_local.is_ipv6(), None);
+        let server_config = build_server_config(server_crypto.clone(), default_transport);
+
+        let runtime = default_runtime().ok_or_else(|| {
+            anyhow::anyhow!("no async runtime available for QuicHy2TunnelListener")
+        })?;
+        let endpoint = Endpoint::new_with_abstract_socket(
+            build_endpoint_config(),
+            Some(server_config),
+            udp_socket,
+            runtime,
+        )?;
+
+        let auth_secret =
+            derive_auth_secret_key(&self.options.network_name, &self.options.network_secret);
+        let (completed_tx, completed_rx) = channel(128);
+        let accept_task = AbortOnDropHandle::new(tokio::spawn(run_accept_loop(
+            endpoint.clone(),
+            bound_url.clone(),
+            auth_secret,
+            mbps_to_bytes_per_sec(rx_mbps),
+            tx_mbps,
+            actual_local.is_ipv6(),
+            server_crypto,
+            self.active_conns.clone(),
+            completed_tx,
+        )));
+
+        self.bound_url = Some(bound_url);
+        self.endpoint = Some(endpoint);
+        self.completed_rx = Some(completed_rx);
+        self.accept_task = Some(accept_task);
+        Ok(())
+    }
+
+    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+        let rx = self
+            .completed_rx
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("QuicHy2TunnelListener is not listening"))?;
+        rx.recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!(TunnelError::Shutdown))
+    }
+
+    fn local_url(&self) -> url::Url {
+        self.bound_url
+            .clone()
+            .unwrap_or_else(|| self.listen_url.clone())
+    }
+
+    fn connection_counter(&self) -> Arc<dyn ListenerConnectionCounter> {
+        Arc::new(ActiveCountCounter(self.active_conns.clone()))
+    }
+}
+
+impl Drop for QuicHy2TunnelListener {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.close(0u32.into(), b"listener closed");
+        }
+    }
+}
+
+pub struct QuicHy2TunnelConnector {
+    remote_url: url::Url,
+    options: QuicHy2Options,
+    active_conns: Arc<AtomicUsize>,
+}
+
+impl fmt::Debug for QuicHy2TunnelConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicHy2TunnelConnector")
+            .field("remote_url", &self.remote_url)
+            .finish()
+    }
+}
+
+impl QuicHy2TunnelConnector {
+    pub fn new(remote_url: url::Url, options: QuicHy2Options) -> Self {
+        Self {
+            remote_url,
+            options,
+            active_conns: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    async fn resolve_remote_addr(&self) -> Result<SocketAddr, TunnelError> {
+        let net_ns = NetNS::from_socket_context(&self.options.socket_context);
+        let addrs = net_ns
+            .run_async(|| socket_addrs(&self.remote_url, || Some(QUIC_HY2_DEFAULT_PORT)))
+            .await
+            .map_err(|e| {
+                TunnelError::InvalidAddr(format!(
+                    "failed to resolve quic-hy2 url {}: {e}",
+                    self.remote_url
+                ))
+            })?;
+
+        let explicit_ipv6 = matches!(self.remote_url.host(), Some(url::Host::Ipv6(_)));
+        let candidates: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|addr| self.options.enable_ipv6 || explicit_ipv6 || addr.is_ipv4())
+            .collect();
+
+        candidates
+            .choose(&mut rand::thread_rng())
+            .copied()
+            .ok_or(TunnelError::NoDnsRecordFound(
+                easytier_core::tunnel::IpVersion::Both,
+            ))
+    }
+
+    pub async fn connect_tunnel(&self) -> Result<Box<dyn Tunnel>, TunnelError> {
+        if self.remote_url.scheme() != QUIC_HY2_SCHEME {
+            return Err(TunnelError::InvalidProtocol(
+                self.remote_url.scheme().to_owned(),
+            ));
+        }
+
+        let remote_addr = self.resolve_remote_addr().await?;
+        let bind_addr = match remote_addr {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+
+        let tunnel_url = TunnelUrl::from(self.remote_url.clone());
+        let bind_dev = match tunnel_url.bind_dev() {
+            Some(dev) => BindDev::Custom(dev),
+            None if self.options.bind_device => BindDev::Auto,
+            None => BindDev::Disabled,
+        };
+
+        let stealth_mode = StealthMode::resolve(&self.remote_url, &self.options.stealth_mode);
+        let salamander_psk =
+            derive_salamander_psk(&self.options.network_name, &self.options.network_secret);
+
+        let udp_socket = bind_quinn_stealth_socket(BoundStealthUdpOptions {
+            bind_addr,
+            remote_addr: Some(remote_addr),
+            bind_dev,
+            net_ns: NetNS::from_socket_context(&self.options.socket_context),
+            only_v6: remote_addr.is_ipv6(),
+            reuse_addr: false,
+            socket_mark: self.options.socket_context.socket_mark,
+            need_protect: self.options.need_protect,
+            stealth_mode,
+            salamander_psk,
+        })
+        .await?;
+
+        let local_addr = udp_socket.local_addr()?;
+        let runtime = default_runtime().ok_or_else(|| {
+            TunnelError::InternalError("no async runtime available for quic-hy2".to_owned())
+        })?;
+        let mut endpoint =
+            Endpoint::new_with_abstract_socket(build_endpoint_config(), None, udp_socket, runtime)?;
+
+        let tx_mbps = resolve_mbps_param(&self.remote_url, "tx_mbps", self.options.quic_tx_mbps);
+        let rx_mbps = resolve_mbps_param(&self.remote_url, "rx_mbps", self.options.quic_rx_mbps);
+        let brutal_state =
+            (tx_mbps > 0).then(|| BrutalSharedState::from_mbps(tx_mbps, self.active_conns.clone()));
+
+        let client_crypto = build_client_quic_crypto()?;
+        let transport = build_hy2_transport_config(remote_addr.is_ipv6(), brutal_state.clone());
+        let client_cfg = build_client_config(client_crypto, transport);
+        endpoint.set_default_client_config(client_cfg.clone());
+
+        let sni = resolve_client_sni(&self.remote_url, &self.options.stealth_sni);
+        let connecting = endpoint
+            .connect_with(client_cfg, remote_addr, &sni)
+            .with_context(|| format!("quic-hy2 failed to initiate connect to {remote_addr}"))?;
+
+        let conn = tokio::time::timeout(QUIC_HY2_CONNECT_TIMEOUT, connecting)
+            .await
+            .map_err(TunnelError::Timeout)?
+            .with_context(|| format!("quic-hy2 TLS connect to {remote_addr} failed"))?;
+
+        let (mut send, mut recv) = tokio::time::timeout(QUIC_HY2_CONNECT_TIMEOUT, conn.open_bi())
+            .await
+            .map_err(TunnelError::Timeout)?
+            .context("quic-hy2 open_bi Control Stream 0 failed")?;
+
+        let auth_secret =
+            derive_auth_secret_key(&self.options.network_name, &self.options.network_secret);
+        let outcome = client_authenticate_stream0(
+            &conn,
+            &mut send,
+            &mut recv,
+            &auth_secret,
+            mbps_to_bytes_per_sec(rx_mbps),
+        )
+        .await?;
+
+        if let Some(brutal) = &brutal_state {
+            brutal.set_negotiated_peer_rx_bps(outcome.peer_rx_bps);
+        }
+
+        let resolved_remote = conn.remote_address();
+        let info = TunnelInfo {
+            tunnel_type: QUIC_HY2_SCHEME.to_owned(),
+            local_addr: Some(
+                build_url_from_socket_addr(&local_addr.to_string(), QUIC_HY2_SCHEME).into(),
+            ),
+            remote_addr: Some(self.remote_url.clone().into()),
+            resolved_remote_addr: Some(
+                build_url_from_socket_addr(&resolved_remote.to_string(), QUIC_HY2_SCHEME).into(),
+            ),
+        };
+
+        Ok(build_quic_hy2_tunnel(
+            conn,
+            endpoint,
+            send,
+            recv,
+            self.active_conns.clone(),
+            info,
+        ))
+    }
+}
+
+#[async_trait]
+impl TunnelDialer for QuicHy2TunnelConnector {
+    fn remote_url(&self) -> url::Url {
+        self.remote_url.clone()
+    }
+
+    async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>> {
+        Ok(self.connect_tunnel().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{self, IoSliceMut},
+        sync::Mutex as StdMutex,
+        time::Instant,
+    };
+
+    use easytier_core::packet::PacketType;
+    use futures::SinkExt;
+    use quinn::UdpPoller;
+    use quinn_proto::congestion::Controller as _;
+    use quinn_udp::{RecvMeta, Transmit};
+
+    use super::{
+        brutal::{BrutalController, BrutalSharedState, mbps_to_bytes_per_sec},
+        stealth_udp::{SALAMANDER_SALT_LEN, SalamanderUdpSocket, derive_salamander_psk},
+        tls::{H3_DECOY_404_BODY, H3_DECOY_404_RESPONSE, H3_SETTINGS_FRAME, resolve_client_sni},
+        *,
+    };
+
+    #[derive(Debug)]
+    struct RecordedTransmit {
+        bytes: Vec<u8>,
+        segment_size: Option<usize>,
+        destination: SocketAddr,
+    }
+
+    #[derive(Debug)]
+    struct LoopbackBatchUdpSocket {
+        addr: SocketAddr,
+        sent: StdMutex<Vec<RecordedTransmit>>,
+        recv_queue: StdMutex<Vec<(Vec<u8>, RecvMeta)>>,
+    }
+
+    impl LoopbackBatchUdpSocket {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                addr: "127.0.0.1:44000".parse().unwrap(),
+                sent: StdMutex::new(Vec::new()),
+                recv_queue: StdMutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReadyUdpPoller;
+
+    impl UdpPoller for ReadyUdpPoller {
+        fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl quinn::AsyncUdpSocket for LoopbackBatchUdpSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(ReadyUdpPoller)
+        }
+
+        fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+            self.sent.lock().unwrap().push(RecordedTransmit {
+                bytes: transmit.contents.to_vec(),
+                segment_size: transmit.segment_size,
+                destination: transmit.destination,
+            });
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            let mut q = self.recv_queue.lock().unwrap();
+            if q.is_empty() {
+                return Poll::Pending;
+            }
+            let count = q.len().min(bufs.len()).min(meta.len());
+            for (idx, (data, m)) in q.drain(..count).enumerate() {
+                bufs[idx][..data.len()].copy_from_slice(&data);
+                meta[idx] = m;
+            }
+            Poll::Ready(Ok(count))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.addr)
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            64
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            64
+        }
+    }
+
+    fn make_test_packet(payload: &[u8], packet_type: PacketType) -> ZCPacket {
+        let mut pkt = ZCPacket::new_with_payload(payload);
+        pkt.fill_peer_manager_hdr(1001, 1002, packet_type as u8);
+        pkt
+    }
+
+    #[test]
+    fn client_sni_resolution_follows_query_flag_domain_and_cloudflare_fallback() {
+        let cases = [
+            (
+                "quic-hy2://198.51.100.10:11014?sni=cdn.example.org",
+                "flag.example.net",
+                "cdn.example.org",
+            ),
+            (
+                "quic-hy2://198.51.100.10:11014",
+                "flag.example.net",
+                "flag.example.net",
+            ),
+            ("quic-hy2://edge.example.com:11014", "", "edge.example.com"),
+            ("quic-hy2://198.51.100.10:11014", "", "www.cloudflare.com"),
+            ("quic-hy2://[2001:db8::1]:11014", "", "www.cloudflare.com"),
+        ];
+
+        for (raw_url, flag_sni, expected) in cases {
+            let url: url::Url = raw_url.parse().unwrap();
+            assert_eq!(
+                resolve_client_sni(&url, flag_sni),
+                expected,
+                "url={raw_url}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn active_prober_without_network_secret_receives_h3_404_decoy_and_zero_easytier_bytes() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut server_opts = QuicHy2Options::new("corp-mesh", "top-secret-key");
+            server_opts.bind_device = false;
+            let mut listener =
+                QuicHy2TunnelListener::new("quic-hy2://127.0.0.1:0".parse().unwrap(), server_opts);
+            listener.listen().await.unwrap();
+            let listen_url = listener.local_url();
+            let server_addr: SocketAddr = format!("127.0.0.1:{}", listen_url.port().unwrap())
+                .parse()
+                .unwrap();
+
+            // 1. Raw HTTP/3 prober sending an RFC 9114 GET request without EasyTier secret.
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let transport = build_hy2_transport_config(false, None);
+            let client_cfg = build_client_config(client_crypto, transport);
+            let mut prober_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            prober_ep.set_default_client_config(client_cfg);
+
+            let prober_conn = prober_ep
+                .connect(server_addr, "www.cloudflare.com")
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut prober_send, mut prober_recv) = prober_conn.open_bi().await.unwrap();
+            // Send realistic HTTP/3 HEADERS frame (`GET /`, static QPACK `:method=GET` 0xd1, `:path=/` 0xc1).
+            prober_send
+                .write_all(&[0x01, 0x04, 0x00, 0x00, 0xd1, 0xc1])
+                .await
+                .unwrap();
+            prober_send.finish().unwrap();
+
+            let response = prober_recv.read_to_end(4096).await.unwrap();
+            assert_eq!(response.as_slice(), &H3_DECOY_404_RESPONSE);
+            assert!(response.starts_with(&H3_SETTINGS_FRAME));
+            assert!(response.ends_with(H3_DECOY_404_BODY));
+
+            // 2. Client with WRONG network secret is also rejected with HTTP/3 404 decoy
+            //    and never produces an accepted EasyTier Tunnel on the server.
+            let mut wrong_opts = QuicHy2Options::new("corp-mesh", "wrong-secret");
+            wrong_opts.bind_device = false;
+            let wrong_connector = QuicHy2TunnelConnector::new(listen_url.clone(), wrong_opts);
+            let err = wrong_connector
+                .connect_tunnel()
+                .await
+                .expect_err("wrong network secret must fail mutual auth");
+            assert!(matches!(err, TunnelError::ProtocolError(_)));
+
+            let leaked_accept =
+                tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
+            assert!(
+                leaked_accept.is_err(),
+                "listener must never yield a tunnel for unauthorized probes"
+            );
+
+            prober_ep.close(0u32.into(), b"done");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stealth_h3_and_salamander_roundtrip_datagrams_and_large_control_frames() {
+        for mode in ["h3", "salamander"] {
+            tokio::time::timeout(Duration::from_secs(10), async move {
+                let mut server_opts = QuicHy2Options::new("mesh-v4", "shared-secret-v4");
+                server_opts.bind_device = false;
+                server_opts.stealth_mode = mode.to_owned();
+                server_opts.quic_rx_mbps = 200;
+
+                let listen_url: url::Url = format!("quic-hy2://127.0.0.1:0?stealth={mode}")
+                    .parse()
+                    .unwrap();
+                let mut listener = QuicHy2TunnelListener::new(listen_url, server_opts);
+                listener.listen().await.unwrap();
+                let dial_url = listener.local_url();
+
+                let server_task = tokio::spawn(async move {
+                    let server_tunnel = listener.accept().await.unwrap();
+                    assert_eq!(server_tunnel.info().unwrap().tunnel_type, "quic-hy2");
+                    let (mut rx, mut tx) = server_tunnel.split();
+                    for _ in 0..3 {
+                        let pkt = rx.next().await.unwrap().unwrap();
+                        tx.send(pkt).await.unwrap();
+                    }
+                    tx.flush().await.unwrap();
+                    // Keep server tunnel alive until client reads all 3 echoed packets.
+                    let _ = rx.next().await;
+                });
+
+                let mut client_opts = QuicHy2Options::new("mesh-v4", "shared-secret-v4");
+                client_opts.bind_device = false;
+                client_opts.stealth_mode = mode.to_owned();
+                client_opts.quic_tx_mbps = if mode == "salamander" { 100 } else { 0 };
+                let connector = QuicHy2TunnelConnector::new(dial_url, client_opts);
+                let client_tunnel = connector.connect_tunnel().await.unwrap();
+                assert_eq!(client_tunnel.info().unwrap().tunnel_type, "quic-hy2");
+
+                let (mut rx, mut tx) = client_tunnel.split();
+
+                // 1) Lossy Data packet (<= MTU -> QUIC DATAGRAM fast path)
+                let small_data = vec![0xA5u8; 512];
+                tx.send(make_test_packet(&small_data, PacketType::Data))
+                    .await
+                    .unwrap();
+                let echoed_small = rx.next().await.unwrap().unwrap();
+                assert_eq!(echoed_small.payload(), small_data.as_slice());
+
+                // 2) Reliable RPC/HandShake control packet (Stream 0 path)
+                let control_payload = b"reliable-control-handshake-payload".to_vec();
+                tx.send(make_test_packet(&control_payload, PacketType::HandShake))
+                    .await
+                    .unwrap();
+                let echoed_ctrl = rx.next().await.unwrap().unwrap();
+                assert_eq!(echoed_ctrl.payload(), control_payload.as_slice());
+
+                // 3) Large 24 KiB lossy Data packet (> MTU -> seamlessly falls back to Stream 0)
+                let jumbo_payload = vec![0x3Cu8; 24 * 1024];
+                tx.send(make_test_packet(&jumbo_payload, PacketType::Data))
+                    .await
+                    .unwrap();
+                let echoed_jumbo = rx.next().await.unwrap().unwrap();
+                assert_eq!(echoed_jumbo.payload(), jumbo_payload.as_slice());
+
+                tx.close().await.unwrap();
+                server_task.await.unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("roundtrip timed out for stealth={mode}"));
+        }
+    }
+
+    #[test]
+    fn salamander_preserves_uniform_gso_segment_stride_and_unmasks_gro_in_place() {
+        let raw_socket = LoopbackBatchUdpSocket::new();
+        let psk = derive_salamander_psk("net-gso", "secret-gso");
+        let tx_salamander = SalamanderUdpSocket::new(raw_socket.clone(), psk);
+        let rx_salamander = SalamanderUdpSocket::new(LoopbackBatchUdpSocket::new(), psk);
+
+        // Build 3-segment GSO batch: 1200B + 1200B + 450B tail.
+        let seg0: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
+        let seg1: Vec<u8> = (0..1200).map(|i| ((i + 77) % 251) as u8).collect();
+        let seg2: Vec<u8> = (0..450).map(|i| ((i + 133) % 251) as u8).collect();
+        let mut gso_plain = Vec::with_capacity(2850);
+        gso_plain.extend_from_slice(&seg0);
+        gso_plain.extend_from_slice(&seg1);
+        gso_plain.extend_from_slice(&seg2);
+
+        let dst: SocketAddr = "198.51.100.42:11014".parse().unwrap();
+        quinn::AsyncUdpSocket::try_send(
+            tx_salamander.as_ref(),
+            &Transmit {
+                destination: dst,
+                ecn: None,
+                contents: &gso_plain,
+                segment_size: Some(1200),
+                src_ip: None,
+            },
+        )
+        .unwrap();
+
+        let recorded = raw_socket.sent.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "3 segments fit in a single GSO sendmsg");
+        assert_eq!(recorded[0].destination, dst);
+        assert_eq!(
+            recorded[0].segment_size,
+            Some(1200 + SALAMANDER_SALT_LEN),
+            "GSO segment_size must increase uniformly by 8 bytes"
+        );
+        assert_eq!(
+            recorded[0].bytes.len(),
+            gso_plain.len() + 3 * SALAMANDER_SALT_LEN
+        );
+        // Obfuscated wire bytes must not contain raw QUIC plaintext segments.
+        assert_ne!(&recorded[0].bytes[8..1208], seg0.as_slice());
+        // Distinct per-segment 8B salts prevent identical plaintext segments from matching on wire.
+        assert_ne!(&recorded[0].bytes[0..8], &recorded[0].bytes[1208..1216]);
+
+        // Simulate kernel UDP_GRO coalescing all 3 wire segments into one buffer with stride=1208.
+        let mut gro_buf = recorded[0].bytes.clone();
+        let gro_meta = RecvMeta {
+            addr: dst,
+            len: gro_buf.len(),
+            stride: 1200 + SALAMANDER_SALT_LEN,
+            ecn: None,
+            dst_ip: None,
+        };
+        let (unmasked_len, unmasked_stride) =
+            rx_salamander.unmask_gro_buffer_in_place(&mut gro_buf, &gro_meta);
+        assert_eq!(unmasked_len, gso_plain.len());
+        assert_eq!(unmasked_stride, 1200);
+        assert_eq!(&gro_buf[..unmasked_len], gso_plain.as_slice());
+    }
+
+    #[test]
+    fn brutal_controller_cancels_quinn_pacer_caps_bloat_clamps_peer_rx_and_steps_down() {
+        let active_conns = Arc::new(AtomicUsize::new(1));
+        // 100 Mbps = 12,500,000 Bytes/sec
+        let shared = BrutalSharedState::from_mbps(100, active_conns.clone());
+        assert_eq!(shared.effective_bps(), 12_500_000);
+
+        // 1) Exact 4/5 pacer cancellation: 12.5 MB/s * 0.1s * 4/5 = 1,000,000 B
+        //    (so Quinn's 1.25x pacer sends at exact 1,000,000 * 1.25 / 0.1s = 12.5 MB/s = 100 Mbps).
+        let w_clean = BrutalController::compute_window_bytes(
+            shared.effective_bps(),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            1.0,
+            false,
+            1400,
+        );
+        assert_eq!(w_clean, 1_000_000);
+
+        // 2) Bufferbloat SRTT cap at 2 * min_rtt: srtt=500ms with min_rtt=50ms caps at 100ms!
+        let w_bloated = BrutalController::compute_window_bytes(
+            shared.effective_bps(),
+            Duration::from_millis(500),
+            Duration::from_millis(50),
+            1.0,
+            false,
+            1400,
+        );
+        assert_eq!(w_bloated, 1_000_000);
+
+        // 3) Negotiated peer_rx_bps clamping (peer advertises 40 Mbps = 5,000,000 B/s)
+        //    and 2 active endpoint connections -> 2,500,000 B/s per connection.
+        shared.set_negotiated_peer_rx_bps(mbps_to_bytes_per_sec(40));
+        active_conns.store(2, Ordering::Relaxed);
+        assert_eq!(shared.effective_bps(), 2_500_000);
+        let w_clamped = BrutalController::compute_window_bytes(
+            shared.effective_bps(),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            1.0,
+            false,
+            1400,
+        );
+        assert_eq!(w_clamped, 200_000);
+
+        // 4) Severe loss (ack_rate = 0.35 < 0.5) & persistent congestion step down 0.5x!
+        let w_stepdown_loss = BrutalController::compute_window_bytes(
+            12_500_000,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            0.35,
+            false,
+            1400,
+        );
+        assert_eq!(w_stepdown_loss, 500_000);
+
+        let now = Instant::now();
+        active_conns.store(1, Ordering::Relaxed);
+        shared.set_negotiated_peer_rx_bps(0);
+        let mut ctrl = BrutalController::new(shared, now, 1400);
+        let baseline = ctrl.window();
+        ctrl.on_congestion_event(now, now, true, 14_000);
+        assert_eq!(ctrl.window(), baseline / 2);
+    }
+}

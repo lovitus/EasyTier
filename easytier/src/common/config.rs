@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use anyhow::Context as _;
-use strum::VariantArray as _;
 #[cfg(feature = "management")]
 use tokio::io::AsyncReadExt as _;
 
@@ -18,13 +17,13 @@ pub use easytier_core::config::toml::*;
 use crate::common::env_parser;
 #[cfg(feature = "logging")]
 use crate::common::log;
-use crate::tunnel::IpScheme;
+use crate::tunnel::supported_endpoint_schemes;
 
 #[cfg(feature = "management")]
 pub use easytier_core::management::{config_source_from_rpc, config_source_to_rpc};
 
 pub fn mapped_listener_policy() -> MappedListenerPolicy {
-    MappedListenerPolicy::new(IpScheme::VARIANTS.iter().map(ToString::to_string))
+    MappedListenerPolicy::new(supported_endpoint_schemes())
 }
 
 pub fn parse_mapped_listener_urls(

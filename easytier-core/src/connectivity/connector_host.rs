@@ -245,6 +245,7 @@ where
     }
 }
 
+#[async_trait]
 impl<B, E> ConnectorEnvironment for HostConnectorRuntime<B, E>
 where
     B: ConnectorHostSocketBackend,

@@ -34,6 +34,9 @@ struct DialHost {
     results: HashMap<IpAddr, DialResult>,
     attempts: tokio::sync::mpsc::UnboundedSender<(SocketAddr, tokio::time::Instant)>,
     active: Arc<AtomicUsize>,
+    external_quic_hy2: Mutex<Option<DialResult>>,
+    external_attempts: tokio::sync::mpsc::UnboundedSender<Url>,
+    external_remote: Option<Arc<PeerManagerCore>>,
 }
 
 struct ActiveDial(Arc<AtomicUsize>);
@@ -87,6 +90,57 @@ impl ManualConnectorHost for DialHost {
             interface_ipv6s: Vec::new(),
             public_ipv6: None,
         })
+    }
+
+    fn supports_external_tunnel(&self, scheme: &str) -> bool {
+        scheme == "quic-hy2" && self.external_quic_hy2.lock().unwrap().is_some()
+    }
+
+    async fn connect_external_tunnel(&self, url: &Url) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
+        let Some(mode) = *self.external_quic_hy2.lock().unwrap() else {
+            return Ok(None);
+        };
+        if url.scheme() != "quic-hy2" {
+            return Ok(None);
+        }
+        let _ = self.external_attempts.send(url.clone());
+        match mode {
+            DialResult::Success => {
+                let (client, server) = create_ring_tunnel_pair();
+                let (c_r, c_w) = client.split();
+                let client_wrapped: Box<dyn Tunnel> =
+                    Box::new(crate::tunnel::wrapper::TunnelWrapper::new(
+                        c_r,
+                        c_w,
+                        Some(crate::proto::common::TunnelInfo {
+                            tunnel_type: "quic-hy2".to_owned(),
+                            local_addr: None,
+                            remote_addr: Some(url.clone().into()),
+                            resolved_remote_addr: None,
+                        }),
+                    ));
+                if let Some(remote) = self.external_remote.clone() {
+                    let (s_r, s_w) = server.split();
+                    let server_wrapped: Box<dyn Tunnel> =
+                        Box::new(crate::tunnel::wrapper::TunnelWrapper::new(
+                            s_r,
+                            s_w,
+                            Some(crate::proto::common::TunnelInfo {
+                                tunnel_type: "quic-hy2".to_owned(),
+                                local_addr: None,
+                                remote_addr: Some(url.clone().into()),
+                                resolved_remote_addr: None,
+                            }),
+                        ));
+                    tokio::spawn(async move {
+                        let _ = remote.add_tunnel_as_server(server_wrapped).await;
+                    });
+                }
+                Ok(Some(client_wrapped))
+            }
+            DialResult::Failure => anyhow::bail!("unreachable external quic-hy2"),
+            DialResult::Pending => std::future::pending().await,
+        }
     }
 }
 
@@ -159,6 +213,11 @@ fn connector(
     Attempts,
 ) {
     let (attempts, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (external_attempts, _external_rx) = tokio::sync::mpsc::unbounded_channel();
+    let protocol = Arc::new(PeerProtocol {
+        remote: peer_manager(),
+        tasks: Mutex::new(JoinSet::new()),
+    });
     let host = Arc::new(DialHost {
         results: [
             (INTERFACE_IP.into(), interface_result),
@@ -169,6 +228,9 @@ fn connector(
         .collect(),
         attempts,
         active: Arc::new(AtomicUsize::new(0)),
+        external_quic_hy2: Mutex::new(None),
+        external_attempts,
+        external_remote: Some(protocol.remote.clone()),
     });
     let dns = Arc::new(TestDns);
     let stun = Arc::new(StunInfoCollector::new(
@@ -179,10 +241,6 @@ fn connector(
         Vec::new(),
         Vec::new(),
     ));
-    let protocol = Arc::new(PeerProtocol {
-        remote: peer_manager(),
-        tasks: Mutex::new(JoinSet::new()),
-    });
     let data = Arc::new(DirectConnectorData {
         peer_manager: peer_manager(),
         host,
@@ -194,6 +252,7 @@ fn connector(
         options: DirectConnectorOptions::default(),
         listener_blacklist: ExpiringSet::default(),
         peer_blacklist: ExpiringSet::default(),
+        upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
     });
     (data, protocol, receiver)
 }
@@ -531,4 +590,176 @@ async fn interface_priority_stays_within_the_default_protocol_group() {
         assert!(attempts.try_recv().is_err());
         stop(&data, &protocol).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_tunnel_dialing_and_cooldown_guarded_priority_upgrade() {
+    let (tcp_attempts, _tcp_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (external_attempts, mut external_rx) = tokio::sync::mpsc::unbounded_channel();
+    let protocol = Arc::new(PeerProtocol {
+        remote: peer_manager(),
+        tasks: Mutex::new(JoinSet::new()),
+    });
+    let host = Arc::new(DialHost {
+        results: [
+            (INTERFACE_IP.into(), DialResult::Success),
+            (PUBLIC_IP.into(), DialResult::Success),
+            (FALLBACK_IP.into(), DialResult::Success),
+        ]
+        .into_iter()
+        .collect(),
+        attempts: tcp_attempts,
+        active: Arc::new(AtomicUsize::new(0)),
+        external_quic_hy2: Mutex::new(Some(DialResult::Failure)),
+        external_attempts,
+        external_remote: Some(protocol.remote.clone()),
+    });
+    let dns = Arc::new(TestDns);
+    let stun = Arc::new(StunInfoCollector::new(
+        host.clone(),
+        dns.clone(),
+        SocketContext::default(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ));
+    let data = Arc::new(DirectConnectorData {
+        peer_manager: peer_manager(),
+        host: host.clone(),
+        protected_tcp_ports: Arc::new(ProtectedTcpPortRegistry::default()),
+        stun,
+        running_listeners: Arc::new(NoLocalListeners),
+        dns,
+        protocol: protocol.clone(),
+        options: DirectConnectorOptions::default(),
+        listener_blacklist: ExpiringSet::default(),
+        peer_blacklist: ExpiringSet::default(),
+        upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
+    });
+
+    let peer_id = protocol.remote.my_peer_id();
+    let priority = TransportPriority::parse("wan:quic-hy2,tcp");
+
+    // Seed an existing lower-priority WAN TCP direct connection.
+    {
+        let (c_ring, s_ring) = create_ring_tunnel_pair();
+        let tcp_url: Url = format!("tcp://{PUBLIC_IP}:11010").parse().unwrap();
+        let (c_r, c_w) = c_ring.split();
+        let c_tcp: Box<dyn Tunnel> = Box::new(crate::tunnel::wrapper::TunnelWrapper::new(
+            c_r,
+            c_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: "tcp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(tcp_url.clone().into()),
+                resolved_remote_addr: None,
+            }),
+        ));
+        let (s_r, s_w) = s_ring.split();
+        let s_tcp: Box<dyn Tunnel> = Box::new(crate::tunnel::wrapper::TunnelWrapper::new(
+            s_r,
+            s_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: "tcp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(tcp_url.into()),
+                resolved_remote_addr: None,
+            }),
+        ));
+        let (c_res, s_res) = tokio::join!(
+            data.admit(c_tcp, peer_id),
+            protocol.remote.add_tunnel_as_server(s_tcp),
+        );
+        c_res.unwrap();
+        s_res.unwrap();
+    }
+
+    assert!(
+        data.peer_manager
+            .peer_needs_priority_upgrade(peer_id, &priority)
+    );
+    // Idle peer has zero recent upgrade traffic -> scheduler will not probe!
+    assert!(
+        !data
+            .peer_manager
+            .has_recent_upgrade_traffic(peer_id, Instant::now())
+    );
+
+    let mut remote_list = GetIpListResponse {
+        public_ipv4: Some(PUBLIC_IP.into()),
+        listeners: vec![
+            Url::parse("quic-hy2://0.0.0.0:11014").unwrap().into(),
+            Url::parse("tcp://0.0.0.0:11010").unwrap().into(),
+        ],
+        ..Default::default()
+    };
+
+    // Active upgrade attempt fails -> dials quic-hy2 once and enters 60s exponential cooldown.
+    let current_rank = data
+        .peer_manager
+        .peer_best_direct_priority_rank(peer_id, &priority);
+    assert_eq!(current_rank, 1);
+    data.try_upgrade_direct_connect_with_ip_list(
+        peer_id,
+        remote_list.clone(),
+        &priority,
+        current_rank,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        external_rx.try_recv().unwrap(),
+        Url::parse(&format!("quic-hy2://{PUBLIC_IP}:11014")).unwrap()
+    );
+    assert!(external_rx.try_recv().is_err());
+
+    // Immediate retry within 60s cooldown window generates ZERO probes (anti-storm!).
+    data.try_upgrade_direct_connect_with_ip_list(
+        peer_id,
+        remote_list.clone(),
+        &priority,
+        current_rank,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert!(external_rx.try_recv().is_err());
+
+    // Advance past 60s initial cooldown and allow external quic-hy2 to succeed -> upgrades to rank 0!
+    tokio::time::advance(Duration::from_secs(61)).await;
+    *host.external_quic_hy2.lock().unwrap() = Some(DialResult::Success);
+    remote_list.listeners = vec![
+        Url::parse("quic-hy2://0.0.0.0:11014?stealth=salamander")
+            .unwrap()
+            .into(),
+        Url::parse("tcp://0.0.0.0:11010").unwrap().into(),
+    ];
+    // Note: query string changed or previous URL expired after 61s; test exact previous URL first:
+    remote_list.listeners[0] = Url::parse("quic-hy2://0.0.0.0:11014").unwrap().into();
+    data.try_upgrade_direct_connect_with_ip_list(
+        peer_id,
+        remote_list,
+        &priority,
+        current_rank,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        external_rx.try_recv().unwrap(),
+        Url::parse(&format!("quic-hy2://{PUBLIC_IP}:11014")).unwrap()
+    );
+    assert!(
+        !data
+            .peer_manager
+            .peer_needs_priority_upgrade(peer_id, &priority)
+    );
+    assert_eq!(
+        data.peer_manager
+            .peer_best_direct_priority_rank(peer_id, &priority),
+        0
+    );
+
+    stop(&data, &protocol).await;
 }

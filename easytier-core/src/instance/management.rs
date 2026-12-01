@@ -36,6 +36,17 @@ where
             .add_connector(url)
     }
 
+    pub fn add_runtime_bootstrap_helper(&self, url: Url) -> anyhow::Result<()> {
+        self.manual
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("inbound-only connectivity has no outbound connectors"))?
+            .add_runtime_bootstrap_helper(url)
+    }
+
+    pub fn live_outbound_peer_urls(&self) -> Vec<Url> {
+        self.peer_manager.live_outbound_peer_urls()
+    }
+
     pub fn remove_connector(&self, url: &Url) -> bool {
         self.manual
             .as_ref()

@@ -45,6 +45,7 @@ pub(crate) enum PeerPacketIngress {
         peer_id: PeerId,
         conn_id: PeerConnId,
         origin: PeerConnectionOrigin,
+        transport_authenticated_aead: bool,
     },
 }
 
@@ -66,6 +67,17 @@ impl PeerPacketIngress {
                 peer_id, conn_id, ..
             } => Some((peer_id, conn_id)),
         }
+    }
+
+    pub(crate) fn is_transport_authenticated_direct_from(self, from_peer_id: PeerId) -> bool {
+        matches!(
+            self,
+            Self::Peer {
+                peer_id,
+                transport_authenticated_aead: true,
+                ..
+            } if peer_id == from_peer_id
+        )
     }
 }
 

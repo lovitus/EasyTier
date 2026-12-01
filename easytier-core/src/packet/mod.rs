@@ -616,6 +616,10 @@ impl ZCPacket {
         1 + self.batch.as_ref().map_or(0, |rest| rest.len())
     }
 
+    pub(crate) fn all_packets(&self, mut pred: impl FnMut(&Self) -> bool) -> bool {
+        pred(self) && self.batch.as_ref().is_none_or(|rest| rest.iter().all(pred))
+    }
+
     pub(crate) fn batch_buf_len(&self) -> usize {
         self.buf_len()
             + self

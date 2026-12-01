@@ -451,6 +451,8 @@ where
     acl_reload_count: AtomicUsize,
 }
 
+pub type CoreNetworkInstance<H> = CoreInstance<H>;
+
 impl<H> CoreInstance<H>
 where
     H: CoreInstanceHost,
