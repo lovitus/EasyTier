@@ -482,6 +482,22 @@ where
             .attach_tun_fd(fd)
     }
 
+    pub fn add_runtime_bootstrap_helper(
+        &self,
+        instance_id: Uuid,
+        url: url::Url,
+    ) -> anyhow::Result<()> {
+        self.get(instance_id)
+            .ok_or_else(|| anyhow::anyhow!("instance {instance_id} not found"))?
+            .add_runtime_bootstrap_helper(url)
+    }
+
+    pub fn live_outbound_peer_urls(&self, instance_id: Uuid) -> Vec<url::Url> {
+        self.get(instance_id)
+            .map(|instance| instance.live_outbound_peer_urls())
+            .unwrap_or_default()
+    }
+
     pub fn data_plane_runtime_handle(&self, instance_id: &Uuid) -> Option<tokio::runtime::Handle> {
         self.instance(*instance_id)?
             .runtime_handle()

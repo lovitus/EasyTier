@@ -81,6 +81,61 @@ impl Authentication for AcceptAuthentication {
     }
 }
 
+/// RFC 1929 username/password authenticator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PasswordAuth {
+    username: String,
+    password: String,
+}
+
+impl PasswordAuth {
+    pub fn new(username: String, password: String) -> Self {
+        Self { username, password }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+#[async_trait::async_trait]
+impl Authentication for PasswordAuth {
+    type Item = ();
+
+    async fn authenticate(&self, credentials: Option<(String, String)>) -> Option<Self::Item> {
+        let (username, password) = credentials?;
+        (constant_time_eq(username.as_bytes(), self.username.as_bytes())
+            && constant_time_eq(password.as_bytes(), self.password.as_bytes()))
+        .then_some(())
+    }
+}
+
+pub(crate) fn resolve_udp_reply_ip(
+    local_stream_addr: Option<SocketAddr>,
+    bind_addr: SocketAddr,
+) -> IpAddr {
+    let normalize = |ip: IpAddr| match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    if let Some(ip) = local_stream_addr.map(|addr| normalize(addr.ip()))
+        && !ip.is_unspecified()
+    {
+        return ip;
+    }
+    let bind_ip = normalize(bind_addr.ip());
+    if !bind_ip.is_unspecified() {
+        return bind_ip;
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
 impl<A: Authentication> Config<A> {
     /// How much time it should wait until the request timeout.
     pub fn set_request_timeout(&mut self, n: u64) -> &mut Self {
@@ -92,7 +147,15 @@ impl<A: Authentication> Config<A> {
     /// the command request.
     pub fn set_skip_auth(&mut self, value: bool) -> &mut Self {
         self.skip_auth = value;
-        self.auth = None;
+        if value {
+            self.auth = None;
+        }
+        self
+    }
+
+    /// Enable or disable SOCKS5 `UDP ASSOCIATE` support.
+    pub fn set_allow_udp(&mut self, value: bool) -> &mut Self {
+        self.allow_udp = value;
         self
     }
 
@@ -101,6 +164,18 @@ impl<A: Authentication> Config<A> {
     pub fn set_allow_no_auth(&mut self, value: bool) -> &mut Self {
         self.allow_no_auth = value;
         self
+    }
+
+    pub fn with_authentication<T: Authentication + 'static>(self, authentication: T) -> Config<T> {
+        Config {
+            request_timeout: self.request_timeout,
+            skip_auth: self.skip_auth,
+            dns_resolve: self.dns_resolve,
+            execute_command: self.execute_command,
+            allow_udp: self.allow_udp,
+            allow_no_auth: self.allow_no_auth,
+            auth: Some(Arc::new(authentication)),
+        }
     }
 }
 
@@ -159,6 +234,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             tcp_connector,
             runtime,
         }
+    }
+
+    pub fn with_reply_ip(mut self, reply_ip: Option<IpAddr>) -> Self {
+        self.reply_ip = reply_ip;
+        self
     }
 
     /// Process clients SOCKS requests
@@ -721,20 +801,6 @@ mod tests {
         }
     }
 
-    impl<A: Authentication> Config<A> {
-        fn with_authentication<T: Authentication + 'static>(self, authentication: T) -> Config<T> {
-            Config {
-                request_timeout: self.request_timeout,
-                skip_auth: self.skip_auth,
-                dns_resolve: self.dns_resolve,
-                execute_command: self.execute_command,
-                allow_udp: self.allow_udp,
-                allow_no_auth: self.allow_no_auth,
-                auth: Some(Arc::new(authentication)),
-            }
-        }
-    }
-
     struct TestConnector {
         outbound: Mutex<Option<DuplexStream>>,
     }
@@ -872,5 +938,188 @@ mod tests {
             .err()
             .expect("wrong password must reject authentication");
         assert!(matches!(err, SocksError::AuthenticationRejected(_)));
+    }
+
+    #[tokio::test]
+    async fn password_auth_accepts_valid_rfc1929_credentials_and_denies_no_auth() {
+        let config = Arc::new(super::super::adapter::build_authenticated_socks5_config(
+            crate::config::gateway::Socks5AuthConfig {
+                username: "alice".to_owned(),
+                password: "s3cr3t!".to_owned(),
+            },
+        ));
+
+        // Client offering only NO-AUTH (0x00) must be rejected with 0xff when PasswordAuth is configured.
+        {
+            let (server_stream, mut client_stream) = tokio::io::duplex(256);
+            let (outbound, _destination_stream) = tokio::io::duplex(256);
+            let socket = Socks5Socket::new(
+                server_stream,
+                config.clone(),
+                connector(outbound),
+                Arc::new(TestRuntime),
+            );
+            let task = tokio::spawn(socket.upgrade_to_socks5());
+            client_stream.write_all(&[5, 1, 0]).await.unwrap();
+            let mut reply = [0u8; 2];
+            client_stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, 0xff]);
+            assert!(matches!(
+                task.await.unwrap(),
+                Err(SocksError::AuthMethodUnacceptable(_))
+            ));
+        }
+
+        // Client offering NO-AUTH + USERNAME/PASSWORD negotiates method 0x02, authenticates, and connects.
+        let (server_stream, mut client_stream) = tokio::io::duplex(1024);
+        let (outbound, mut destination_stream) = tokio::io::duplex(1024);
+        let socket = Socks5Socket::new(
+            server_stream,
+            config,
+            connector(outbound),
+            Arc::new(TestRuntime),
+        );
+        let task = tokio::spawn(socket.upgrade_to_socks5());
+
+        client_stream.write_all(&[5, 2, 0, 2]).await.unwrap();
+        let mut method_reply = [0u8; 2];
+        client_stream.read_exact(&mut method_reply).await.unwrap();
+        assert_eq!(method_reply, [5, 2]);
+
+        client_stream
+            .write_all(&[
+                1, 5, b'a', b'l', b'i', b'c', b'e', 7, b's', b'3', b'c', b'r', b'3', b't', b'!',
+            ])
+            .await
+            .unwrap();
+        let mut auth_reply = [0u8; 2];
+        client_stream.read_exact(&mut auth_reply).await.unwrap();
+        assert_eq!(auth_reply, [1, 0]);
+
+        client_stream
+            .write_all(&[5, 1, 0, 1, 10, 144, 144, 2, 0x1f, 0x90])
+            .await
+            .unwrap();
+        let mut connect_reply = [0u8; 10];
+        client_stream.read_exact(&mut connect_reply).await.unwrap();
+        assert_eq!(connect_reply[0..2], [5, 0]);
+
+        client_stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        destination_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        drop(client_stream);
+        drop(destination_stream);
+        assert!(task.await.unwrap().is_ok());
+    }
+
+    struct TestUdpAssociation {
+        local_addr: SocketAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl Socks5UdpAssociation for TestUdpAssociation {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.local_addr)
+        }
+
+        async fn transfer(self: Box<Self>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TestUdpRuntime {
+        udp_local_addr: SocketAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl Socks5ServerRuntime for TestUdpRuntime {
+        async fn resolve_dns(&self, target_addr: TargetAddr) -> Result<TargetAddr> {
+            Ok(target_addr)
+        }
+
+        async fn bind_udp_association(&self) -> Result<Box<dyn Socks5UdpAssociation>> {
+            Ok(Box::new(TestUdpAssociation {
+                local_addr: self.udp_local_addr,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_associate_returns_populated_reply_ip_and_resolves_unspecified_fallbacks() {
+        for (stream_local, bind_addr, expected) in [
+            (
+                Some("192.168.50.9:1080".parse().unwrap()),
+                "0.0.0.0:1080".parse().unwrap(),
+                "192.168.50.9".parse::<IpAddr>().unwrap(),
+            ),
+            (
+                Some("[::ffff:192.168.50.9]:1080".parse().unwrap()),
+                "[::]:1080".parse().unwrap(),
+                "192.168.50.9".parse().unwrap(),
+            ),
+            (
+                Some("0.0.0.0:1080".parse().unwrap()),
+                "10.144.144.1:1080".parse().unwrap(),
+                "10.144.144.1".parse().unwrap(),
+            ),
+            (
+                None,
+                "0.0.0.0:1080".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+            ),
+        ] {
+            assert_eq!(resolve_udp_reply_ip(stream_local, bind_addr), expected);
+        }
+
+        let (server_stream, mut client_stream) = tokio::io::duplex(512);
+        let (outbound, _destination_stream) = tokio::io::duplex(64);
+        let mut config = Config::<AcceptAuthentication>::default();
+        config.set_allow_no_auth(true);
+        config.set_allow_udp(true);
+        let reply_ip = resolve_udp_reply_ip(
+            Some("192.168.50.9:1080".parse().unwrap()),
+            "0.0.0.0:1080".parse().unwrap(),
+        );
+        let socket = Socks5Socket::new(
+            server_stream,
+            Arc::new(config),
+            connector(outbound),
+            Arc::new(TestUdpRuntime {
+                udp_local_addr: "0.0.0.0:53124".parse().unwrap(),
+            }),
+        )
+        .with_reply_ip(Some(reply_ip));
+        let task = tokio::spawn(socket.upgrade_to_socks5());
+
+        client_stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method_reply = [0u8; 2];
+        client_stream.read_exact(&mut method_reply).await.unwrap();
+        assert_eq!(method_reply, [5, 0]);
+
+        // SOCKS5 UDP ASSOCIATE (CMD = 0x03) with 0.0.0.0:0 client hint.
+        client_stream
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut assoc_reply = [0u8; 10];
+        client_stream.read_exact(&mut assoc_reply).await.unwrap();
+        assert_eq!(
+            assoc_reply,
+            [
+                5,
+                0,
+                0,
+                1,
+                192,
+                168,
+                50,
+                9,
+                (53124 >> 8) as u8,
+                (53124 & 0xff) as u8
+            ]
+        );
+        assert!(task.await.unwrap().is_ok());
     }
 }

@@ -6,7 +6,7 @@ on:
       sign_windows:
         description: Submit Windows artifacts for SignPath test signing
         type: boolean
-        default: true
+        default: false
   push:
     branches: [ "develop", "main", "releases/**" ]
   pull_request:
@@ -326,7 +326,11 @@ jobs:
 
             UPX_VERSION=4.2.4
             UPX_PKG="upx-${UPX_VERSION}-${UPX_ARCH}_linux"
-            curl -L "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/${UPX_PKG}.tar.xz" -s | tar xJvf -
+            curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+              "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/${UPX_PKG}.tar.xz" \
+              -o "${UPX_PKG}.tar.xz"
+            tar xJvf "${UPX_PKG}.tar.xz"
+            rm -f "${UPX_PKG}.tar.xz"
             cp "${UPX_PKG}/upx" .
             UPX_BIN=./upx
           fi

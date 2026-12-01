@@ -12,7 +12,7 @@ use std::{
 use tokio::{sync::Mutex, task::JoinSet};
 
 use crate::{
-    config::runtime::CoreRuntimeConfigStore,
+    config::{gateway::Socks5AuthConfig, runtime::CoreRuntimeConfigStore},
     foundation::task::reap_joinset_background,
     gateway::dataplane::{
         DataPlaneConsumerLease, DataPlaneError, DataPlaneErrorKind, DataPlaneRuntime,
@@ -30,8 +30,8 @@ use crate::{
 };
 
 use super::{
-    AcceptAuthentication, AsyncTcpConnector, Config, HostSocks5ServerRuntime, Result, Socks5Socket,
-    SocksError, codec::ReplyError,
+    AcceptAuthentication, AsyncTcpConnector, Config, HostSocks5ServerRuntime, PasswordAuth, Result,
+    Socks5Socket, SocksError, codec::ReplyError, resolve_udp_reply_ip,
 };
 
 struct Socks5DataPlaneConnector<H>
@@ -83,26 +83,52 @@ fn map_data_plane_error(error: DataPlaneError) -> SocksError {
     }
 }
 
+pub(crate) fn build_authenticated_socks5_config(auth: Socks5AuthConfig) -> Config<PasswordAuth> {
+    let mut config = Config::<AcceptAuthentication>::default();
+    config.set_request_timeout(10);
+    config.set_skip_auth(false);
+    config.set_allow_no_auth(false);
+    config.set_allow_udp(true);
+    config.with_authentication(PasswordAuth::new(auth.username, auth.password))
+}
+
 async fn handle_socks5_stream<H, S>(
     stream: S,
     data_plane: Arc<DataPlaneRuntime<H>>,
     source_addr: SocketAddr,
+    bind_addr: SocketAddr,
+    socks5_auth: Option<Socks5AuthConfig>,
     command_runtime: Arc<HostSocks5ServerRuntime<H>>,
 ) where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
     S: VirtualTcpSocket,
 {
-    let mut config = Config::<AcceptAuthentication>::default();
-    config.set_request_timeout(10);
-    config.set_skip_auth(false);
-    config.set_allow_no_auth(true);
-
+    let reply_ip = resolve_udp_reply_ip(stream.local_addr().ok(), bind_addr);
     let connector = Socks5DataPlaneConnector {
         data_plane,
         source_addr,
     };
-    let socket = Socks5Socket::new(stream, Arc::new(config), connector, command_runtime);
-    if let Err(error) = socket.upgrade_to_socks5().await {
+
+    let result = if let Some(auth) = socks5_auth {
+        let config = build_authenticated_socks5_config(auth);
+        Socks5Socket::new(stream, Arc::new(config), connector, command_runtime)
+            .with_reply_ip(Some(reply_ip))
+            .upgrade_to_socks5()
+            .await
+            .map(|_| ())
+    } else {
+        let mut config = Config::<AcceptAuthentication>::default();
+        config.set_request_timeout(10);
+        config.set_skip_auth(false);
+        config.set_allow_no_auth(true);
+        config.set_allow_udp(true);
+        Socks5Socket::new(stream, Arc::new(config), connector, command_runtime)
+            .with_reply_ip(Some(reply_ip))
+            .upgrade_to_socks5()
+            .await
+            .map(|_| ())
+    };
+    if let Err(error) = result {
         tracing::error!(?error, "SOCKS5 session failed");
     }
 }
@@ -147,9 +173,11 @@ where
     }
 
     async fn start_inner(&self) -> anyhow::Result<()> {
-        let Some(bind_addr) = self.runtime_config.snapshot().services.gateway.socks5_bind else {
+        let gateway_cfg = self.runtime_config.snapshot().services.gateway.clone();
+        let Some(bind_addr) = gateway_cfg.socks5_bind else {
             return Ok(());
         };
+        let socks5_auth = gateway_cfg.socks5_auth;
         let options = TcpListenOptions::socks5(bind_addr);
         let bind = options
             .bind
@@ -174,6 +202,8 @@ where
                             socket,
                             data_plane.clone(),
                             source_addr,
+                            bind_addr,
+                            socks5_auth.clone(),
                             command_runtime.clone(),
                         ));
                     }

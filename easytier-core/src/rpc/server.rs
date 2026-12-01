@@ -10,7 +10,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
-use tokio::task::JoinSet;
+use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::{
     foundation::{
@@ -40,6 +40,9 @@ use super::{
     service_registry::ServiceRegistry,
 };
 
+pub(crate) const MAX_RPC_PACKET_MERGERS: usize = 4096;
+pub(crate) const MAX_CONCURRENT_RPC_HANDLERS: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PacketMergerKey {
     from_peer_id: crate::config::PeerId,
@@ -52,6 +55,7 @@ pub struct Server {
     transport: Mutex<Transport>,
     tasks: Arc<Mutex<JoinSet<()>>>,
     handler_tasks: Arc<Mutex<JoinSet<()>>>,
+    handler_semaphore: Arc<Semaphore>,
     stopped: Arc<AtomicBool>,
     packet_mergers: Arc<DashMap<PacketMergerKey, PacketMerger>>,
     metrics: Option<ArcRpcMetrics>,
@@ -77,6 +81,7 @@ impl Server {
             transport: Mutex::new(MpscTunnel::new(ring_b, None)),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             handler_tasks: Arc::new(Mutex::new(JoinSet::new())),
+            handler_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_HANDLERS)),
             stopped: Arc::new(AtomicBool::new(false)),
             packet_mergers: Arc::new(DashMap::with_shard_amount(small_map_shard_amount())),
             metrics: None,
@@ -135,6 +140,7 @@ impl Server {
         let tunnel_info = tunnel_info.or_else(|| mpsc.tunnel_info());
         let metrics = self.metrics.clone();
         let handler_tasks_weak = Arc::downgrade(&handler_tasks);
+        let handler_semaphore = self.handler_semaphore.clone();
         let stopped = self.stopped.clone();
         self.tasks.lock().unwrap().spawn(async move {
             let mut mpsc = mpsc;
@@ -175,11 +181,36 @@ impl Server {
 
                 tracing::trace!(?key, ?packet, "Received request packet");
 
+                if !packet_merges.contains_key(&key)
+                    && packet_merges.len() >= MAX_RPC_PACKET_MERGERS
+                {
+                    packet_merges.retain(|_, v| v.last_updated().elapsed().as_secs() < 10);
+                    if !packet_merges.contains_key(&key)
+                        && packet_merges.len() >= MAX_RPC_PACKET_MERGERS
+                    {
+                        tracing::warn!(
+                            ?key,
+                            max = MAX_RPC_PACKET_MERGERS,
+                            "dropping RPC request fragment because packet_mergers cap is reached"
+                        );
+                        continue;
+                    }
+                }
+
                 let ret = packet_merges.entry(key.clone()).or_default().feed(packet);
 
                 match ret {
                     Ok(Some(packet)) => {
                         packet_merges.remove(&key);
+                        let Ok(permit) = handler_semaphore.clone().try_acquire_owned() else {
+                            tracing::warn!(
+                                from_peer = packet.from_peer,
+                                transaction_id = packet.transaction_id,
+                                max = MAX_CONCURRENT_RPC_HANDLERS,
+                                "dropping RPC request because max handler concurrency is reached"
+                            );
+                            continue;
+                        };
                         let Some(handler_tasks) = handler_tasks_weak.upgrade() else {
                             tracing::error!("rpc server handler task set is dropped");
                             return;
@@ -188,16 +219,18 @@ impl Server {
                         if stopped.load(Ordering::Relaxed) {
                             return;
                         }
-                        handler_tasks.spawn(Self::handle_rpc(
-                            mpsc.get_sink(),
-                            packet,
-                            reg.clone(),
-                            tunnel_info.clone(),
-                            metrics.clone(),
-                        ));
+                        let sink = mpsc.get_sink();
+                        let reg = reg.clone();
+                        let tunnel_info = tunnel_info.clone();
+                        let metrics = metrics.clone();
+                        handler_tasks.spawn(async move {
+                            let _permit = permit;
+                            Self::handle_rpc(sink, packet, reg, tunnel_info, metrics).await;
+                        });
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        packet_merges.remove(&key);
                         tracing::error!("Failed to feed packet to merger, {}", err);
                     }
                 }
@@ -344,5 +377,97 @@ mod test_utils {
         pub fn inflight_count(&self) -> usize {
             self.packet_mergers.len()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use prost::Message as _;
+
+    use super::*;
+    use crate::{
+        packet::{PacketType, ZCPacket},
+        proto::common::RpcDescriptor,
+    };
+
+    fn make_rpc_fragment(
+        from_peer: u32,
+        transaction_id: i64,
+        piece_idx: u32,
+        total_pieces: u32,
+    ) -> ZCPacket {
+        let pkt = RpcPacket {
+            from_peer,
+            to_peer: 1,
+            descriptor: Some(RpcDescriptor {
+                domain_name: "test".to_owned(),
+                proto_name: "Test".to_owned(),
+                service_name: "Svc".to_owned(),
+                method_index: 0,
+            }),
+            is_request: true,
+            total_pieces,
+            piece_idx,
+            transaction_id,
+            body: vec![0x42; 16],
+            trace_id: 0,
+            compression_info: None,
+        };
+        let mut encoded = Vec::new();
+        pkt.encode(&mut encoded).unwrap();
+        let mut zc = ZCPacket::new_with_payload(&encoded);
+        zc.fill_peer_manager_hdr(from_peer, 1, PacketType::RpcReq as u8);
+        zc
+    }
+
+    #[tokio::test]
+    async fn server_caps_incomplete_packet_mergers_and_evicts_malformed_fragments() {
+        let server = Server::new();
+        server.run();
+        let sink = server.get_transport_sink();
+
+        assert_eq!(
+            server.handler_semaphore.available_permits(),
+            MAX_CONCURRENT_RPC_HANDLERS
+        );
+
+        let total_sent = MAX_RPC_PACKET_MERGERS + 64;
+        for chunk_start in (0..total_sent).step_by(64) {
+            let batch = (chunk_start..(chunk_start + 64).min(total_sent))
+                .map(|tx| make_rpc_fragment(7, tx as i64, 0, 2))
+                .collect::<Vec<_>>();
+            sink.send(ZCPacket::batch(batch)).await.unwrap();
+        }
+
+        crate::foundation::time::timeout(Duration::from_secs(2), async {
+            while server.inflight_count() < MAX_RPC_PACKET_MERGERS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Extra fragments beyond MAX_RPC_PACKET_MERGERS must not grow packet_mergers unboundedly.
+        for extra_tx in total_sent..(total_sent + 32) {
+            sink.send(make_rpc_fragment(7, extra_tx as i64, 0, 2))
+                .await
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(server.inflight_count(), MAX_RPC_PACKET_MERGERS);
+
+        // A malformed follow-up fragment (piece_idx >= total_pieces) evicts that merger slot cleanly.
+        sink.send(make_rpc_fragment(7, 0, 1, 0)).await.unwrap();
+        crate::foundation::time::timeout(Duration::from_secs(2), async {
+            while server.inflight_count() != MAX_RPC_PACKET_MERGERS - 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        server.stop().await;
     }
 }

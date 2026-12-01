@@ -116,6 +116,12 @@ message NetworkConfig {
   optional bool enable_udp_fec = 78;
   optional bool enable_udp_fec_kcp = 79;
   optional bool enable_udp_fec_quic = 80;
+
+  optional string transport_priority = 180;
+  optional string stealth_mode = 181;
+  optional string stealth_sni = 182;
+  optional uint32 quic_tx_mbps = 183;
+  optional uint32 quic_rx_mbps = 184;
 }
 
 message ManagedCredentialConfig {

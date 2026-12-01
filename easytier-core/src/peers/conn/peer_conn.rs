@@ -1,4 +1,5 @@
 use arc_swap::ArcSwapOption;
+use atomic_shim::AtomicU64;
 use crossbeam_utils::atomic::AtomicCell;
 use futures::{StreamExt, TryFutureExt};
 use std::{
@@ -26,7 +27,7 @@ use zerocopy::AsBytes;
 
 use snow::{HandshakeState, params::NoiseParams};
 
-use crate::foundation::time::{Duration, timeout};
+use crate::foundation::time::{Duration, Instant as TimeInstant, timeout};
 
 use super::{
     fec::{PeerConnFec, PeerConnFecIo},
@@ -62,6 +63,9 @@ use crate::{
 };
 
 pub type PeerConnId = uuid::Uuid;
+
+pub const TLS_AUTH_V1_FEATURE: &str = "et-tls-auth-v1";
+pub const BRUTAL_RX_BPS_FEATURE_PREFIX: &str = "et-brutal-rx-bps=";
 
 const MAGIC: u32 = 0xd1e1a5e1;
 const VERSION: u32 = 1;
@@ -99,15 +103,30 @@ pub(crate) struct PeerSessionTunnelFilter {
     my_peer_id: Arc<AtomicCell<PeerId>>,
     peer_id: Arc<AtomicCell<Option<PeerId>>>,
     session: Arc<ArcSwapOption<PeerSession>>,
+    transport_authenticated_aead: Arc<AtomicBool>,
 }
 
 impl PeerSessionTunnelFilter {
+    #[cfg(test)]
     pub(crate) fn new_with_peer(my_peer_id: PeerId, enabled: bool) -> Self {
+        Self::new_with_peer_and_transport_auth(
+            my_peer_id,
+            enabled,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub(crate) fn new_with_peer_and_transport_auth(
+        my_peer_id: PeerId,
+        enabled: bool,
+        transport_authenticated_aead: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             enabled,
             my_peer_id: Arc::new(AtomicCell::new(my_peer_id)),
             peer_id: Arc::new(AtomicCell::new(None)),
             session: Arc::new(ArcSwapOption::empty()),
+            transport_authenticated_aead,
         }
     }
 
@@ -161,6 +180,12 @@ impl TunnelFilter for PeerSessionTunnelFilter {
             session
         } else {
             if from_peer_id != self.my_peer_id.load() || Some(to_peer_id) != self.peer_id.load() {
+                return Some(data);
+            }
+            if hdr.packet_type == PacketType::Data as u8
+                && hdr.forward_counter <= 1
+                && self.transport_authenticated_aead.load(Ordering::Acquire)
+            {
                 return Some(data);
             }
             let Some(session) = session_guard.as_deref() else {
@@ -219,6 +244,14 @@ impl TunnelFilter for PeerSessionTunnelFilter {
 
         let my_peer_id = self.my_peer_id.load();
         if hdr.to_peer_id.get() != my_peer_id {
+            return Some(Ok(data));
+        }
+
+        if hdr.packet_type == PacketType::Data as u8
+            && !hdr.is_encrypted()
+            && hdr.forward_counter <= 1
+            && self.transport_authenticated_aead.load(Ordering::Acquire)
+        {
             return Some(Ok(data));
         }
 
@@ -309,6 +342,9 @@ pub struct PeerConn {
     loss_rate_stats: Arc<AtomicU32>,
     liveness: PeerConnLiveness,
     fec: Option<Arc<PeerConnFec>>,
+    established_at: TimeInstant,
+    transport_authenticated_aead: Arc<AtomicBool>,
+    peer_brutal_rx_bps: Arc<AtomicU64>,
 
     peer_session_store: Arc<PeerSessionStore>,
     my_encrypt_algo: String,
@@ -355,12 +391,15 @@ impl PeerConn {
         let (ctrl_sender, _ctrl_receiver) = broadcast::channel(8);
 
         let secure_mode_cfg = context.secure_mode();
-        let session_filter = PeerSessionTunnelFilter::new_with_peer(
+        let transport_authenticated_aead = Arc::new(AtomicBool::new(false));
+        let peer_brutal_rx_bps = Arc::new(AtomicU64::new(0));
+        let session_filter = PeerSessionTunnelFilter::new_with_peer_and_transport_auth(
             my_peer_id,
             secure_mode_cfg
                 .as_ref()
                 .map(|cfg| cfg.enabled)
                 .unwrap_or(false),
+            transport_authenticated_aead.clone(),
         );
 
         let peer_conn_tunnel_filter = StatsRecorderTunnelFilter::new();
@@ -421,16 +460,94 @@ impl PeerConn {
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
             liveness,
             fec,
+            established_at: TimeInstant::now(),
+            transport_authenticated_aead,
+            peer_brutal_rx_bps,
 
             peer_session_store,
             my_encrypt_algo,
         }
     }
 
+    fn is_quic_hy2_tunnel(&self) -> bool {
+        self.tunnel_scheme().eq_ignore_ascii_case("quic-hy2")
+    }
+
+    pub(crate) fn tunnel_info(&self) -> Option<&TunnelInfo> {
+        self.tunnel_info.as_ref()
+    }
+
+    pub(crate) fn tunnel_scheme(&self) -> &str {
+        self.tunnel_info
+            .as_ref()
+            .map(|info| {
+                crate::connectivity::transport_priority::normalize_tunnel_scheme(&info.tunnel_type)
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn origin(&self) -> PeerConnectionOrigin {
+        self.origin
+    }
+
+    pub(crate) fn established_at(&self) -> TimeInstant {
+        self.established_at
+    }
+
+    pub fn is_transport_authenticated_aead(&self) -> bool {
+        self.transport_authenticated_aead.load(Ordering::Acquire)
+    }
+
+    pub fn peer_brutal_rx_bps(&self) -> u64 {
+        self.peer_brutal_rx_bps.load(Ordering::Acquire)
+    }
+
+    fn apply_negotiated_transport_features(&mut self, remote_features: &[String]) {
+        self.established_at = TimeInstant::now();
+        let mut negotiated_brutal_rx_bps = 0u64;
+        let mut remote_has_tls_auth_v1 = false;
+        for feature in remote_features {
+            if feature == TLS_AUTH_V1_FEATURE {
+                remote_has_tls_auth_v1 = true;
+            } else if let Some(raw_bps) = feature.strip_prefix(BRUTAL_RX_BPS_FEATURE_PREFIX)
+                && let Ok(bps) = raw_bps.parse::<u64>()
+            {
+                negotiated_brutal_rx_bps = bps;
+            }
+        }
+        self.peer_brutal_rx_bps
+            .store(negotiated_brutal_rx_bps, Ordering::Release);
+
+        let same_network = self
+            .info
+            .as_ref()
+            .is_some_and(|info| info.network_name == self.context.network_identity().network_name);
+        let auth_level_authenticated = self.noise_handshake_result.as_ref().is_none_or(|noise| {
+            !matches!(
+                noise.secure_auth_level,
+                SecureAuthLevel::EncryptedUnauthenticated
+            )
+        });
+        let tls_auth_active = self.is_quic_hy2_tunnel()
+            && remote_has_tls_auth_v1
+            && same_network
+            && auth_level_authenticated;
+        self.transport_authenticated_aead
+            .store(tls_auth_active, Ordering::Release);
+    }
+
     fn local_features(&self) -> Vec<String> {
         let mut features = vec![LIVENESS_ECHO_FEATURE.to_owned()];
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());
+        }
+        let flags = self.context.flags();
+        if flags.quic_rx_mbps > 0 {
+            let rx_bps = u64::from(flags.quic_rx_mbps).saturating_mul(1_000_000);
+            features.push(format!("{BRUTAL_RX_BPS_FEATURE_PREFIX}{rx_bps}"));
+        }
+        if self.is_quic_hy2_tunnel() {
+            features.push(TLS_AUTH_V1_FEATURE.to_owned());
         }
         features
     }
@@ -1297,11 +1414,12 @@ impl PeerConn {
             )));
         }
 
-        self.liveness
-            .set_remote_features(&self.info.as_ref().unwrap().features);
+        let remote_features = self.info.as_ref().unwrap().features.clone();
+        self.liveness.set_remote_features(&remote_features);
         if let Some(fec) = &self.fec {
-            fec.set_remote_features(&self.info.as_ref().unwrap().features);
+            fec.set_remote_features(&remote_features);
         }
+        self.apply_negotiated_transport_features(&remote_features);
 
         if self.get_peer_id() == self.my_peer_id {
             Err(Error::WaitRespError("peer id conflict".to_owned()))
@@ -1332,11 +1450,12 @@ impl PeerConn {
             self.is_client = Some(true);
         }
 
-        self.liveness
-            .set_remote_features(&self.info.as_ref().unwrap().features);
+        let remote_features = self.info.as_ref().unwrap().features.clone();
+        self.liveness.set_remote_features(&remote_features);
         if let Some(fec) = &self.fec {
-            fec.set_remote_features(&self.info.as_ref().unwrap().features);
+            fec.set_remote_features(&remote_features);
         }
+        self.apply_negotiated_transport_features(&remote_features);
 
         if self.get_peer_id() == self.my_peer_id {
             Err(Error::WaitRespError(
@@ -1367,6 +1486,7 @@ impl PeerConn {
             peer_id: self.get_peer_id(),
             conn_id: self.conn_id,
             origin: self.origin,
+            transport_authenticated_aead: self.is_transport_authenticated_aead(),
         };
         let control_network_name = conn_info_for_instrument.network_name.clone();
 
@@ -1901,5 +2021,101 @@ mod tests {
             );
             assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
         }
+    }
+
+    #[test]
+    fn tls_authenticated_aead_filter_skips_one_hop_data_and_preserves_multihop_and_control_encryption()
+     {
+        let sender_session = Arc::new(PeerSession::new(
+            2,
+            [9; 32],
+            0,
+            0,
+            "aes-gcm".to_owned(),
+            "aes-gcm".to_owned(),
+            None,
+        ));
+        let receiver_session = Arc::new(PeerSession::new(
+            1,
+            [9; 32],
+            0,
+            0,
+            "aes-gcm".to_owned(),
+            "aes-gcm".to_owned(),
+            None,
+        ));
+        let relay_dst_session = Arc::new(PeerSession::new(
+            3,
+            [11; 32],
+            0,
+            0,
+            "aes-gcm".to_owned(),
+            "aes-gcm".to_owned(),
+            None,
+        ));
+
+        let tls_auth_flag = Arc::new(AtomicBool::new(true));
+        let tx_filter = PeerSessionTunnelFilter::new_with_peer_and_transport_auth(
+            1,
+            true,
+            tls_auth_flag.clone(),
+        );
+        tx_filter.set_peer_id(2);
+        tx_filter.set_session(sender_session);
+
+        let rx_filter = PeerSessionTunnelFilter::new_with_peer_and_transport_auth(
+            2,
+            true,
+            tls_auth_flag.clone(),
+        );
+        rx_filter.set_peer_id(1);
+        rx_filter.set_session(receiver_session.clone());
+
+        // 1-hop direct Data over TLS-authenticated AEAD skips inner cipher and is accepted on RX.
+        let mut direct_data = ZCPacket::new_with_payload(b"fast-path-payload");
+        direct_data.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        let sent_direct = tx_filter.before_send(direct_data).unwrap();
+        assert!(!sent_direct.peer_manager_header().unwrap().is_encrypted());
+        assert_eq!(sent_direct.payload(), b"fast-path-payload");
+        let recv_direct = rx_filter.after_received(Ok(sent_direct)).unwrap().unwrap();
+        assert_eq!(recv_direct.payload(), b"fast-path-payload");
+
+        // Control/RPC frames still use inner session encryption even on TLS-authenticated tunnels.
+        let mut rpc_pkt = ZCPacket::new_with_payload(b"rpc-control");
+        rpc_pkt.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
+        let sent_rpc = tx_filter.before_send(rpc_pkt).unwrap();
+        assert!(sent_rpc.peer_manager_header().unwrap().is_encrypted());
+        let recv_rpc = rx_filter.after_received(Ok(sent_rpc)).unwrap().unwrap();
+        assert_eq!(recv_rpc.payload(), b"rpc-control");
+
+        // Multi-hop relayed Data (to_peer_id != conn peer_id, or forward_counter > 1) MUST retain E2E encryption.
+        let mut relay_data = ZCPacket::new_with_payload(b"multihop-secret");
+        relay_data.fill_peer_manager_hdr(1, 3, PacketType::Data as u8);
+        relay_data.peer_session = Some(relay_dst_session);
+        let sent_relay = tx_filter.before_send(relay_data).unwrap();
+        assert!(sent_relay.peer_manager_header().unwrap().is_encrypted());
+
+        let mut forwarded_data = ZCPacket::new_with_payload(b"forwarded");
+        forwarded_data.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        forwarded_data
+            .mut_peer_manager_header()
+            .unwrap()
+            .forward_counter = 2;
+        let sent_forwarded = tx_filter.before_send(forwarded_data).unwrap();
+        assert!(sent_forwarded.peer_manager_header().unwrap().is_encrypted());
+
+        // Forged unencrypted Data with forward_counter > 1 or when TLS auth is false MUST be rejected on RX.
+        let mut forged_multihop = ZCPacket::new_with_payload(b"forged");
+        forged_multihop.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        forged_multihop
+            .mut_peer_manager_header()
+            .unwrap()
+            .forward_counter = 2;
+        assert!(rx_filter.after_received(Ok(forged_multihop)).is_none());
+
+        tls_auth_flag.store(false, Ordering::Release);
+        let mut unauth_plain = ZCPacket::new_with_payload(b"plain-on-tcp");
+        unauth_plain.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(rx_filter.after_received(Ok(unauth_plain)).is_none());
     }
 }

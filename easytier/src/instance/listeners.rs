@@ -4,13 +4,25 @@ use async_trait::async_trait;
 use easytier_core::listener::{
     ExternalListenerFactory, ExternalListenerRequest, transport::AcceptedTransport,
 };
+#[cfg(feature = "quic")]
+use easytier_core::socket::ListenerConnectionCounter;
 use easytier_core::socket::SocketListener;
 
+use crate::common::global_ctx::ArcGlobalCtx;
 #[cfg(feature = "faketcp")]
 use crate::common::netns::NetNS;
 use crate::socket::tcp::RuntimeTcpSocket;
 
-pub(crate) struct RuntimeExternalListenerFactory;
+pub(crate) struct RuntimeExternalListenerFactory {
+    #[cfg_attr(not(feature = "quic"), allow(dead_code))]
+    global_ctx: ArcGlobalCtx,
+}
+
+impl RuntimeExternalListenerFactory {
+    pub(crate) fn new(global_ctx: ArcGlobalCtx) -> Self {
+        Self { global_ctx }
+    }
+}
 
 impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
     for RuntimeExternalListenerFactory
@@ -19,6 +31,7 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
     fn supports_scheme(&self, scheme: &str) -> bool {
         match scheme {
             "faketcp" => cfg!(feature = "faketcp"),
+            "quic-hy2" => cfg!(feature = "quic"),
             "unix" => cfg!(unix),
             _ => false,
         }
@@ -33,6 +46,14 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
             "faketcp" => Box::new(RuntimeFakeTcpSocketListener::new(
                 request.url,
                 NetNS::from_socket_context(&request.socket_context),
+            )),
+            #[cfg(feature = "quic")]
+            "quic-hy2" => Box::new(RuntimeQuicHy2SocketListener::new(
+                request.url,
+                crate::tunnel::quic_hy2::QuicHy2Options::from_global_ctx(
+                    &self.global_ctx,
+                    request.socket_context,
+                ),
             )),
             #[cfg(unix)]
             "unix" => Box::new(RuntimeUnixStreamListener::new(request.url)),
@@ -164,18 +185,61 @@ impl SocketListener for RuntimeFakeTcpSocketListener {
     }
 }
 
+#[cfg(feature = "quic")]
+#[derive(Debug)]
+struct RuntimeQuicHy2SocketListener {
+    inner: crate::tunnel::quic_hy2::QuicHy2TunnelListener,
+}
+
+#[cfg(feature = "quic")]
+impl RuntimeQuicHy2SocketListener {
+    fn new(url: url::Url, options: crate::tunnel::quic_hy2::QuicHy2Options) -> Self {
+        Self {
+            inner: crate::tunnel::quic_hy2::QuicHy2TunnelListener::new(url, options),
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+#[async_trait]
+impl SocketListener for RuntimeQuicHy2SocketListener {
+    type Accepted = AcceptedTransport<RuntimeTcpSocket>;
+
+    async fn listen(&mut self) -> anyhow::Result<()> {
+        SocketListener::listen(&mut self.inner).await
+    }
+
+    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+        let tunnel = SocketListener::accept(&mut self.inner).await?;
+        Ok(AcceptedTransport::Tunnel {
+            tunnel,
+            local_url: SocketListener::local_url(&self.inner),
+        })
+    }
+
+    fn local_url(&self) -> url::Url {
+        SocketListener::local_url(&self.inner)
+    }
+
+    fn connection_counter(&self) -> std::sync::Arc<dyn ListenerConnectionCounter> {
+        SocketListener::connection_counter(&self.inner)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::global_ctx::tests::get_mock_global_ctx;
 
     #[test]
     fn external_listener_capabilities_follow_native_build() {
-        let factory = RuntimeExternalListenerFactory;
+        let factory = RuntimeExternalListenerFactory::new(get_mock_global_ctx());
 
         assert_eq!(
             factory.supports_scheme("faketcp"),
             cfg!(feature = "faketcp")
         );
+        assert_eq!(factory.supports_scheme("quic-hy2"), cfg!(feature = "quic"));
         assert_eq!(factory.supports_scheme("unix"), cfg!(unix));
         assert!(!factory.supports_scheme("tcp"));
     }

@@ -160,7 +160,11 @@ where
     if external_factory.is_some_and(|factory| factory.supports_scheme("unix")) {
         schemes = schemes.support("unix", ListenerKind::External);
     }
+    if external_factory.is_some_and(|factory| factory.supports_scheme("quic-hy2")) {
+        schemes = schemes.support("quic-hy2", ListenerKind::External);
+    }
     schemes = schemes.disable_ipv6_shadow("faketcp");
+    schemes = schemes.disable_ipv6_shadow("quic-hy2");
 
     let plan = plan_listeners(config.request(self_id), &schemes);
     let mut transports = Vec::new();
@@ -471,5 +475,58 @@ mod tests {
         let url = "udp://0.0.0.0:11010/eth%2Btest".parse().unwrap();
 
         assert_eq!(listener_url_bind_device(&url), Some("eth+test".to_owned()));
+    }
+
+    #[test]
+    fn prepare_listener_plan_registers_quic_hy2_external_listener_without_ipv6_shadow() {
+        struct QuicHy2ExternalFactory {
+            enabled: bool,
+        }
+
+        impl ExternalListenerFactory<()> for QuicHy2ExternalFactory {
+            fn supports_scheme(&self, scheme: &str) -> bool {
+                self.enabled && scheme == "quic-hy2"
+            }
+
+            fn create(
+                &self,
+                _request: crate::listener::ExternalListenerRequest,
+            ) -> Box<dyn crate::socket::SocketListener<Accepted = ()>> {
+                unreachable!("prepare_listener_plan only inspects supported schemes")
+            }
+        }
+
+        let self_id = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000042").unwrap();
+        let config = ListenerRuntimeConfig {
+            urls: vec!["quic-hy2://0.0.0.0:11014".parse().unwrap()],
+            enable_ipv6: true,
+            socket_context: SocketContext::default(),
+        };
+
+        let enabled_plan = prepare_listener_plan::<(), ()>(
+            Some(&config),
+            self_id,
+            None,
+            Some(&QuicHy2ExternalFactory { enabled: true }),
+        )
+        .unwrap();
+        assert!(enabled_plan.failures.is_empty());
+        assert_eq!(enabled_plan.transports.len(), 1);
+        assert_eq!(enabled_plan.external.len(), 1);
+        assert_eq!(
+            enabled_plan.external[0].0.url,
+            "quic-hy2://0.0.0.0:11014".parse().unwrap()
+        );
+        assert_eq!(enabled_plan.external[0].0.kind, ListenerKind::External);
+
+        let disabled_plan = prepare_listener_plan::<(), ()>(
+            Some(&config),
+            self_id,
+            None,
+            Some(&QuicHy2ExternalFactory { enabled: false }),
+        )
+        .unwrap();
+        assert!(disabled_plan.external.is_empty());
+        assert_eq!(disabled_plan.failures.len(), 1);
     }
 }
