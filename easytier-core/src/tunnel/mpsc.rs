@@ -326,7 +326,7 @@ impl<T: Tunnel> MpscTunnel<T> {
 
         // Bound each flush/timeout round; a large RPC must not own one
         // seven-second send future. Check for Ping/Pong between every fragment.
-        let limit = if connection { 8 } else { usize::MAX };
+        let limit = if connection { 64 } else { usize::MAX };
         for _ in 1..limit {
             let Some(item) = rx.try_recv() else {
                 break;

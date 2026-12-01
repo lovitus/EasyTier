@@ -37,6 +37,7 @@ pub(crate) const fn protocol_transport(scheme: &str) -> Option<ProtocolTransport
 
 pub(crate) const fn protocol_uses_udp(scheme: &str) -> bool {
     matches!(protocol_transport(scheme), Some(ProtocolTransport::Udp(_)))
+        || matches!(scheme.as_bytes(), b"quic-hy2")
 }
 
 /// Returns the listener-port offset used when expanding a single base port
@@ -47,6 +48,7 @@ pub const fn protocol_port_offset(scheme: &str) -> Option<u16> {
         b"wg" | b"ws" => Some(1),
         b"quic" | b"wss" => Some(2),
         b"faketcp" => Some(3),
+        b"quic-hy2" => Some(4),
         _ => None,
     }
 }
@@ -474,6 +476,7 @@ mod tests {
             ("ws", 1, 80),
             ("wss", 2, 443),
             ("faketcp", 3, 11013),
+            ("quic-hy2", 4, 11014),
         ];
 
         for (scheme, offset, port) in cases {

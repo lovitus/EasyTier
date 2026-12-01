@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::{
     config::{
         EncryptionAlgorithm, IpPrefix, NodeConfig, ProxyNetworkConfig, RouteConfig,
-        gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig},
+        gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig, Socks5AuthConfig},
         peers::{AclRuleConfig, HostRoutingPolicy, PublicIpv6ProviderConfig},
         runtime::CoreRuntimeConfig,
         toml::{ConfigLoader as _, Flags, TomlConfig},
@@ -301,21 +301,52 @@ impl CoreInstanceConfig {
             flags.enable_ipv6,
             socket_context.clone(),
         ));
-        let socks5_bind = (!host.ignore_unsupported_config || host.gateway_enabled)
+        let (socks5_bind, socks5_auth) = match (!host.ignore_unsupported_config
+            || host.gateway_enabled)
             .then(|| config.get_socks5_portal())
             .flatten()
-            .map(|url| {
+        {
+            Some(url) => {
                 let host = url
                     .host_str()
                     .ok_or_else(|| anyhow::anyhow!("SOCKS5 portal host is missing"))?;
                 let port = url
                     .port()
                     .ok_or_else(|| anyhow::anyhow!("SOCKS5 portal port is missing"))?;
-                format!("{host}:{port}")
+                let bind = format!("{host}:{port}")
                     .parse()
-                    .map_err(|error| anyhow::anyhow!("invalid SOCKS5 portal address: {error}"))
-            })
-            .transpose()?;
+                    .map_err(|error| anyhow::anyhow!("invalid SOCKS5 portal address: {error}"))?;
+                let auth = if !url.username().is_empty() || url.password().is_some() {
+                    let username = percent_encoding::percent_decode_str(url.username())
+                        .decode_utf8()
+                        .map_err(|error| {
+                            anyhow::anyhow!("invalid SOCKS5 portal username encoding: {error}")
+                        })?
+                        .into_owned();
+                    let password = url
+                        .password()
+                        .map(|raw| {
+                            percent_encoding::percent_decode_str(raw)
+                                .decode_utf8()
+                                .map(|cow| cow.into_owned())
+                        })
+                        .transpose()
+                        .map_err(|error| {
+                            anyhow::anyhow!("invalid SOCKS5 portal password encoding: {error}")
+                        })?
+                        .unwrap_or_default();
+                    anyhow::ensure!(
+                        (1..=255).contains(&username.len()) && (1..=255).contains(&password.len()),
+                        "SOCKS5 portal username and password must both be 1..=255 bytes"
+                    );
+                    Some(Socks5AuthConfig { username, password })
+                } else {
+                    None
+                };
+                (Some(bind), auth)
+            }
+            None => (None, None),
+        };
         let runtime = CoreRuntimeConfig {
             acl: AclRuleConfig {
                 acl,
@@ -329,6 +360,7 @@ impl CoreInstanceConfig {
             dhcp_ipv6_cidr: config.get_dhcpv6_config().cidr(),
             gateway: GatewayRuntimeConfig {
                 socks5_bind,
+                socks5_auth,
                 port_forwards: if host.ignore_unsupported_config && !host.gateway_enabled {
                     Vec::new()
                 } else {
@@ -844,6 +876,47 @@ data_compress_algo = "Zstd"
             } else {
                 CompressionAlgoPb::None as i32
             }
+        );
+    }
+
+    #[test]
+    fn socks5_url_credentials_normalize_into_gateway_runtime_config() {
+        let config = TomlConfig::new_from_str(
+            r#"
+socks5_portal = "socks5://alice:p%40ss%3A1@0.0.0.0:1080"
+"#,
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        let gateway = &normalized.connectivity.runtime.services.gateway;
+        assert_eq!(gateway.socks5_bind, Some("0.0.0.0:1080".parse().unwrap()));
+        assert_eq!(
+            gateway.socks5_auth,
+            Some(crate::config::gateway::Socks5AuthConfig {
+                username: "alice".to_owned(),
+                password: "p@ss:1".to_owned(),
+            })
+        );
+
+        let no_auth_cfg = TomlConfig::new_from_str(
+            r#"
+socks5_portal = "socks5://127.0.0.1:1080"
+"#,
+        )
+        .unwrap();
+        let no_auth = CoreInstanceConfig::from_toml(&no_auth_cfg).unwrap();
+        assert_eq!(
+            no_auth.connectivity.runtime.services.gateway.socks5_bind,
+            Some("127.0.0.1:1080".parse().unwrap())
+        );
+        assert!(
+            no_auth
+                .connectivity
+                .runtime
+                .services
+                .gateway
+                .socks5_auth
+                .is_none()
         );
     }
 }

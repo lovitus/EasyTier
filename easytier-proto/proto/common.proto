@@ -92,6 +92,12 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+
+  string transport_priority = 180 [(easytier.flag) = { default: "", form: true }];
+  string stealth_mode = 181 [(easytier.flag) = { default: "", form: true }];
+  string stealth_sni = 182 [(easytier.flag) = { default: "", form: true }];
+  uint32 quic_tx_mbps = 183 [(easytier.flag) = { default: "0", form: true }];
+  uint32 quic_rx_mbps = 184 [(easytier.flag) = { default: "0", form: true }];
 }
 
 

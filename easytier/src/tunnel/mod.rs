@@ -17,6 +17,9 @@ pub mod wireguard;
 #[cfg(feature = "quic")]
 pub mod quic;
 
+#[cfg(feature = "quic")]
+pub mod quic_hy2;
+
 #[cfg(feature = "websocket")]
 pub mod websocket;
 
@@ -155,11 +158,24 @@ impl IpScheme {
     }
 }
 
+/// Returns all endpoint URL schemes supported by the native runtime, including explicit
+/// opt-in schemes such as `quic-hy2` that are intentionally omitted from [`IpScheme::VARIANTS`]
+/// so bare `-l 11010` listener expansion stays 100% vanilla.
+pub fn supported_endpoint_schemes() -> Vec<String> {
+    let mut schemes: Vec<String> = IpScheme::VARIANTS.iter().map(ToString::to_string).collect();
+    #[cfg(feature = "quic")]
+    schemes.push("quic-hy2".to_owned());
+    schemes
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, EnumString, From, TryInto)]
 #[strum(serialize_all = "lowercase")]
 pub enum TunnelScheme {
     #[strum(disabled)]
     Ip(IpScheme),
+    #[cfg(feature = "quic")]
+    #[strum(serialize = "quic-hy2")]
+    QuicHy2,
     #[cfg(unix)]
     Unix,
     // Only for connector
