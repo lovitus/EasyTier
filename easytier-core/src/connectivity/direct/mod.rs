@@ -23,6 +23,10 @@ use crate::{
             ClientProtocolUpgrader, ProtocolTransport, protocol_transport, protocol_uses_udp,
         },
         transport::{self, ConnectedTransport, UdpSessionMode},
+        transport_priority::{
+            TransportPriority, TransportScope, UpgradeCooldownTracker, classify_url_scope,
+            fingerprint_local_ips,
+        },
     },
     foundation::expiring_set::ExpiringSet,
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
@@ -176,6 +180,7 @@ where
     options: DirectConnectorOptions,
     listener_blacklist: ExpiringSet<ListenerBlacklistKey>,
     peer_blacklist: ExpiringSet<PeerId>,
+    upgrade_cooldowns: parking_lot::Mutex<UpgradeCooldownTracker>,
 }
 
 impl<H> std::fmt::Debug for DirectConnectorData<H>
@@ -226,6 +231,7 @@ where
             options,
             listener_blacklist: ExpiringSet::default(),
             peer_blacklist: ExpiringSet::default(),
+            upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
         });
         let client = PeerTaskManager::new_with_external_signal(
             DirectConnectorLauncher(data.clone()),
@@ -325,13 +331,18 @@ where
         data.peer_blacklist.cleanup();
         let my_peer_id = data.peer_manager.my_peer_id();
         let policy = data.peer_manager.p2p_policy_flags();
+        let priority = data.peer_manager.transport_priority();
         let now = Instant::now();
+        let time_now = crate::foundation::time::Instant::now();
         data.peer_manager
             .get_route()
             .list_routes()
             .await
             .into_iter()
             .filter(|route| {
+                if route.peer_id == my_peer_id || data.peer_blacklist.contains(&route.peer_id) {
+                    return false;
+                }
                 let static_allowed = should_background_p2p_with_peer(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
@@ -339,16 +350,29 @@ where
                     policy.disable_p2p,
                     policy.need_p2p,
                 );
-                let dynamic_allowed = should_try_p2p_with_peer(
+                let p2p_allowed = should_try_p2p_with_peer(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
                     policy.disable_p2p,
                     policy.need_p2p,
-                ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
-                route.peer_id != my_peer_id
-                    && (static_allowed || dynamic_allowed)
-                    && !data.peer_manager.has_directly_connected_conn(route.peer_id)
-                    && !data.peer_blacklist.contains(&route.peer_id)
+                );
+                let dynamic_allowed =
+                    p2p_allowed && data.peer_manager.has_recent_traffic(route.peer_id, now);
+                if !data.peer_manager.has_directly_connected_conn(route.peer_id) {
+                    return static_allowed || dynamic_allowed;
+                }
+                p2p_allowed
+                    && !priority.is_empty()
+                    && data
+                        .peer_manager
+                        .peer_needs_priority_upgrade(route.peer_id, &priority)
+                    && data
+                        .peer_manager
+                        .has_recent_upgrade_traffic(route.peer_id, now)
+                    && !data
+                        .upgrade_cooldowns
+                        .lock()
+                        .is_peer_in_holdoff(route.peer_id, time_now)
             })
             .map(|route| route.peer_id)
             .collect()
@@ -368,7 +392,31 @@ impl<H> DirectConnectorData<H>
 where
     H: DirectConnectorHost,
 {
+    async fn refresh_upgrade_context(&self) -> Vec<Ipv4Addr> {
+        let local_addrs =
+            self.host
+                .interface_addrs()
+                .await
+                .unwrap_or(super::manual::ManualInterfaceAddrs {
+                    interface_ipv4s: Vec::new(),
+                    interface_ipv6s: Vec::new(),
+                    public_ipv6: None,
+                });
+        let mut ipv6s = local_addrs.interface_ipv6s.clone();
+        ipv6s.extend(local_addrs.public_ipv6);
+        let fp = fingerprint_local_ips(&local_addrs.interface_ipv4s, &ipv6s);
+        let priority_spec = self.peer_manager.transport_priority_spec();
+        self.upgrade_cooldowns
+            .lock()
+            .sync_context(&priority_spec, fp);
+        local_addrs.interface_ipv4s
+    }
+
     async fn try_direct_connect(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
+        if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            return self.try_upgrade_direct_connect_once(dst_peer_id).await;
+        }
+
         let backoffs_ms = [1000, 2000, 2000, 5000, 5000, 10000, 30000, 60000];
         let mut backoff_index = 0usize;
         let mut attempt = 0usize;
@@ -417,6 +465,165 @@ where
         }
     }
 
+    async fn try_upgrade_direct_connect_once(
+        self: &Arc<Self>,
+        dst_peer_id: PeerId,
+    ) -> anyhow::Result<()> {
+        let local_lan_ipv4s = self.refresh_upgrade_context().await;
+        let priority = self.peer_manager.transport_priority();
+        let current_rank = self
+            .peer_manager
+            .peer_best_direct_priority_rank(dst_peer_id, &priority);
+        if priority.is_empty() || current_rank == 0 {
+            return Ok(());
+        }
+
+        let rpc_stub = self
+            .peer_manager
+            .get_peer_rpc_mgr()
+            .rpc_client()
+            .scoped_client::<DirectConnectorRpcClientFactory<BaseController>>(
+            self.peer_manager.my_peer_id(),
+            dst_peer_id,
+            self.peer_manager.network_name().to_owned(),
+        );
+        let ip_list = match rpc_stub
+            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .await
+        {
+            Ok(ip_list) => ip_list,
+            Err(error) => {
+                if matches!(error, rpc_types::error::Error::InvalidServiceKey(_, _)) {
+                    self.peer_blacklist
+                        .insert(dst_peer_id, INVALID_SERVICE_BLACKLIST_TIMEOUT);
+                }
+                let now = crate::foundation::time::Instant::now();
+                let mut cooldowns = self.upgrade_cooldowns.lock();
+                cooldowns.record_failure(dst_peer_id, "__upgrade_rpc__", now);
+                cooldowns.refresh_peer_holdoff_from_candidates(dst_peer_id, now);
+                return Err(error.into());
+            }
+        };
+
+        self.try_upgrade_direct_connect_with_ip_list(
+            dst_peer_id,
+            ip_list,
+            &priority,
+            current_rank,
+            local_lan_ipv4s,
+        )
+        .await
+    }
+
+    async fn try_upgrade_direct_connect_with_ip_list(
+        self: &Arc<Self>,
+        dst_peer_id: PeerId,
+        ip_list: GetIpListResponse,
+        priority: &TransportPriority,
+        current_rank: usize,
+        local_lan_ipv4s: Vec<Ipv4Addr>,
+    ) -> anyhow::Result<()> {
+        let listeners = ip_list
+            .listeners
+            .clone()
+            .into_iter()
+            .map(Into::<Url>::into)
+            .filter(|listener| listener.scheme() != "ring")
+            .filter(|listener| {
+                mapped_listener_port(listener).is_some() && listener.host().is_some()
+            })
+            .filter(|listener| {
+                self.options.enable_ipv6 || !matches!(listener.host(), Some(Host::Ipv6(_)))
+            })
+            .collect::<Vec<_>>();
+
+        let mut raw_candidates = Vec::new();
+        for listener in &listeners {
+            self.collect_direct_connect_candidates(&ip_list, listener, &mut raw_candidates)
+                .await;
+        }
+
+        let mut ranked_higher = Vec::new();
+        for candidate in raw_candidates {
+            let scope = classify_url_scope(&candidate, Some(&local_lan_ipv4s));
+            let rank = priority.effective_rank(scope, candidate.scheme());
+            if rank < current_rank && !ranked_higher.iter().any(|(_, url)| url == &candidate) {
+                ranked_higher.push((rank, candidate));
+            }
+        }
+
+        if ranked_higher.is_empty() {
+            let now = crate::foundation::time::Instant::now();
+            let mut cooldowns = self.upgrade_cooldowns.lock();
+            cooldowns.record_failure(dst_peer_id, "__no_higher_listener__", now);
+            cooldowns.refresh_peer_holdoff_from_candidates(dst_peer_id, now);
+            return Ok(());
+        }
+
+        ranked_higher.sort_by_key(|(rank, _)| *rank);
+        let now = crate::foundation::time::Instant::now();
+        let uncooled = {
+            let cooldowns = self.upgrade_cooldowns.lock();
+            ranked_higher
+                .into_iter()
+                .filter(|(_, url)| {
+                    !cooldowns.is_candidate_cooled_down(dst_peer_id, url.as_str(), now)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        if uncooled.is_empty() {
+            self.upgrade_cooldowns
+                .lock()
+                .refresh_peer_holdoff_from_candidates(dst_peer_id, now);
+            return Ok(());
+        }
+
+        for (target_rank, url) in uncooled {
+            if !self
+                .peer_manager
+                .peer_needs_priority_upgrade(dst_peer_id, priority)
+            {
+                return Ok(());
+            }
+            match self.connect_to_url_once(dst_peer_id, url.as_str()).await {
+                Ok(()) => {
+                    self.upgrade_cooldowns
+                        .lock()
+                        .record_success(dst_peer_id, url.as_str());
+                    if self
+                        .peer_manager
+                        .peer_best_direct_priority_rank(dst_peer_id, priority)
+                        <= target_rank
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(error) => {
+                    let fail_now = crate::foundation::time::Instant::now();
+                    let delay = self.upgrade_cooldowns.lock().record_failure(
+                        dst_peer_id,
+                        url.to_string(),
+                        fail_now,
+                    );
+                    tracing::debug!(
+                        ?error,
+                        dst_peer_id,
+                        %url,
+                        ?delay,
+                        "priority upgrade probe failed; entering exponential cooldown"
+                    );
+                }
+            }
+        }
+
+        let finish_now = crate::foundation::time::Instant::now();
+        self.upgrade_cooldowns
+            .lock()
+            .refresh_peer_holdoff_from_candidates(dst_peer_id, finish_now);
+        Ok(())
+    }
+
     async fn try_direct_connect_with_ip_list(
         self: &Arc<Self>,
         dst_peer_id: PeerId,
@@ -440,15 +647,58 @@ where
             anyhow::bail!("peer {dst_peer_id} has no valid listener");
         }
 
-        available_listeners.sort_by_key(|listener| {
-            if listener.scheme() == self.options.default_protocol {
-                3
-            } else if listener.scheme() == "udp" {
-                2
-            } else {
-                1
-            }
-        });
+        let priority = self.peer_manager.transport_priority();
+        if priority.is_empty() {
+            available_listeners.sort_by_key(|listener| {
+                if listener.scheme() == self.options.default_protocol {
+                    3
+                } else if listener.scheme() == "udp" {
+                    2
+                } else {
+                    1
+                }
+            });
+        } else {
+            let local_lan_ipv4s = self.refresh_upgrade_context().await;
+            let peer_has_local_lan = ip_list.interface_ipv4s.iter().copied().any(|raw| {
+                let peer_ip = Ipv4Addr::from(raw);
+                local_lan_ipv4s.iter().any(|local| {
+                    local.octets()[0] == peer_ip.octets()[0]
+                        && local.octets()[1] == peer_ip.octets()[1]
+                })
+            });
+            let peer_has_wan = ip_list.public_ipv4.is_some() || ip_list.public_ipv6.is_some();
+            available_listeners.sort_by_key(|listener| {
+                let legacy_tie = if listener.scheme() == self.options.default_protocol {
+                    3u8
+                } else if listener.scheme() == "udp" {
+                    2u8
+                } else {
+                    1u8
+                };
+                let rank = if listener
+                    .host_str()
+                    .and_then(|h| h.parse::<IpAddr>().ok())
+                    .is_some_and(|ip| !ip.is_unspecified())
+                {
+                    let scope = classify_url_scope(listener, Some(&local_lan_ipv4s));
+                    priority.effective_rank(scope, listener.scheme())
+                } else {
+                    let wan_rank = if peer_has_wan || !peer_has_local_lan {
+                        priority.effective_rank(TransportScope::Wan, listener.scheme())
+                    } else {
+                        usize::MAX
+                    };
+                    let lan_rank = if peer_has_local_lan {
+                        priority.effective_rank(TransportScope::Lan, listener.scheme())
+                    } else {
+                        usize::MAX
+                    };
+                    wan_rank.min(lan_rank)
+                };
+                (usize::MAX - rank, legacy_tie)
+            });
+        }
 
         let interface_ipv4s: HashSet<Ipv4Addr> = ip_list
             .interface_ipv4s
@@ -562,7 +812,8 @@ where
             return;
         };
         let listener_host = addrs.pop();
-        let is_udp = protocol_uses_udp(listener.scheme());
+        let is_udp = protocol_uses_udp(listener.scheme())
+            || matches!(listener.scheme(), "wg" | "quic" | "quic-hy2");
         let local_listeners = self.running_listeners.local_listener_urls();
         let port_has_local_listener = |port: u16| {
             local_listeners.iter().any(|local| {
@@ -708,6 +959,48 @@ where
         dst_peer_id: PeerId,
         url: Url,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        if self.host.supports_external_tunnel(url.scheme()) {
+            let normalized = convert_idn_to_ascii(url.clone())?;
+            let default_port = mapped_listener_port(&normalized)
+                .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
+            let remote_addr = resolve_remote_addr(
+                self.peer_manager.as_ref(),
+                self.host.as_ref(),
+                self.dns.as_ref(),
+                &normalized,
+                default_port,
+                self.options
+                    .udp_bind
+                    .context
+                    .clone()
+                    .with_ip_version(IpVersion::Both),
+            )
+            .await?;
+            let mut resolved_url = normalized;
+            if let Some(domain) = url.domain().filter(|host| host.parse::<IpAddr>().is_err())
+                && !resolved_url.query_pairs().any(|(k, _)| k == "sni")
+            {
+                resolved_url.query_pairs_mut().append_pair("sni", domain);
+            }
+            resolved_url
+                .set_ip_host(remote_addr.ip())
+                .map_err(|_| anyhow::anyhow!("failed to set resolved IP host on {url}"))?;
+            resolved_url
+                .set_port(Some(remote_addr.port()))
+                .map_err(|_| anyhow::anyhow!("failed to set resolved port on {url}"))?;
+            return crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
+                let tunnel = self
+                    .host
+                    .connect_external_tunnel(&resolved_url)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("host did not provide external tunnel for {resolved_url}")
+                    })?;
+                self.admit(tunnel, dst_peer_id).await
+            })
+            .await?;
+        }
+
         let transport = DirectTransport::from_url(&url)?;
         let normalized = convert_idn_to_ascii(url.clone())?;
         let default_port = mapped_listener_port(&normalized)
@@ -1424,6 +1717,7 @@ mod tests {
             options: DirectConnectorOptions::default(),
             listener_blacklist: ExpiringSet::default(),
             peer_blacklist: ExpiringSet::default(),
+            upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
         };
 
         let error = data

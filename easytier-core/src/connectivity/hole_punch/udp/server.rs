@@ -862,6 +862,16 @@ where
     Ok(cur_port_idx % ports.len())
 }
 
+pub(crate) const MAX_BOTH_EASY_SYM_UDP_SOCKETS: usize = 128;
+
+pub(crate) fn clamp_both_easy_sym_socket_count(requested: u32) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        requested > 0,
+        "invalid udp_socket_count in both_easy_sym hole punch request: 0"
+    );
+    Ok((requested as usize).min(MAX_BOTH_EASY_SYM_UDP_SOCKETS))
+}
+
 pub struct UdpBothEasySymPunchServer<R, T>
 where
     R: UdpHolePunchRuntime,
@@ -898,6 +908,7 @@ where
         request: SendPunchPacketBothEasySym,
     ) -> anyhow::Result<SendPunchPacketBothEasySymResponse> {
         tracing::info!("send_punch_packet_both_easy_sym start");
+        let socket_count = clamp_both_easy_sym_socket_count(request.udp_socket_count)?;
         let busy_resp = Ok(SendPunchPacketBothEasySymResponse {
             is_busy: true,
             base_mapped_addr: None,
@@ -917,7 +928,6 @@ where
             .with_context(|| "failed to get udp port mapping")?;
 
         tracing::info!("send_punch_packet_hard_sym start");
-        let socket_count = request.udp_socket_count as usize;
         let transaction_id = request.transaction_id;
 
         let udp_array = UdpSocketArray::new_with_context(
@@ -1102,12 +1112,14 @@ mod tests {
 
     struct MockRuntime {
         listeners: StdMutex<VecDeque<UdpPunchListener<MockSocket>>>,
+        bound_sockets: AtomicUsize,
     }
 
     impl MockRuntime {
         fn new(listeners: Vec<UdpPunchListener<MockSocket>>) -> Self {
             Self {
                 listeners: StdMutex::new(listeners.into()),
+                bound_sockets: AtomicUsize::new(0),
             }
         }
     }
@@ -1117,8 +1129,10 @@ mod tests {
         type Socket = MockSocket;
 
         async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            let idx = self.bound_sockets.fetch_add(1, Ordering::Relaxed);
+            let port = 30_000u16.wrapping_add(idx as u16);
             Ok(Arc::new(MockSocket {
-                local_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                local_addr: SocketAddr::from(([127, 0, 0, 1], port)),
                 sent: tokio::sync::Mutex::new(Vec::new()),
                 fail_next_send: AtomicUsize::new(0),
                 incoming: StdMutex::new(VecDeque::new()),
@@ -1815,5 +1829,62 @@ mod tests {
             .unwrap();
         assert!(busy_response.is_busy);
         assert!(busy_response.base_mapped_addr.is_none());
+    }
+
+    #[tokio::test]
+    async fn both_easy_sym_rejects_zero_and_clamps_socket_count_to_128() {
+        assert!(clamp_both_easy_sym_socket_count(0).is_err());
+        for (requested, expected) in [
+            (1, 1),
+            (80, 80),
+            (128, MAX_BOTH_EASY_SYM_UDP_SOCKETS),
+            (129, MAX_BOTH_EASY_SYM_UDP_SOCKETS),
+            (5_000, MAX_BOTH_EASY_SYM_UDP_SOCKETS),
+            (u32::MAX, MAX_BOTH_EASY_SYM_UDP_SOCKETS),
+        ] {
+            assert_eq!(
+                clamp_both_easy_sym_socket_count(requested).unwrap(),
+                expected
+            );
+        }
+
+        let runtime = Arc::new(MockRuntime::new(Vec::new()));
+        let sink = Arc::new(MockSink::default());
+        let common = Arc::new(UdpHolePunchServerCommon::new(
+            runtime.clone(),
+            mock_stun(),
+            sink,
+        ));
+        let server = UdpBothEasySymPunchServer::new(common);
+
+        let zero_err = server
+            .send_punch_packet_both_easy_sym(SendPunchPacketBothEasySym {
+                udp_socket_count: 0,
+                public_ip: Ipv4Addr::new(198, 51, 100, 1),
+                transaction_id: 41,
+                dst_port_num: 20000,
+                wait_time_ms: 100,
+            })
+            .await
+            .unwrap_err();
+        assert!(zero_err.to_string().contains("udp_socket_count"));
+        assert_eq!(runtime.bound_sockets.load(Ordering::Relaxed), 0);
+
+        let clamped_resp = server
+            .send_punch_packet_both_easy_sym(SendPunchPacketBothEasySym {
+                udp_socket_count: 5_000,
+                public_ip: Ipv4Addr::new(198, 51, 100, 1),
+                transaction_id: 42,
+                dst_port_num: 20000,
+                wait_time_ms: 50,
+            })
+            .await
+            .unwrap();
+        assert!(!clamped_resp.is_busy);
+        assert_eq!(
+            runtime.bound_sockets.load(Ordering::Relaxed),
+            MAX_BOTH_EASY_SYM_UDP_SOCKETS
+        );
+        server.stop().await;
     }
 }

@@ -1,9 +1,19 @@
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    io::Write as _,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+use anyhow::Context as _;
 use easytier_core::{
     connectivity::composite::{ConnectorEnvironment, ConnectorHostAdapter},
+    instance::CoreInstance,
     socket::{NetNamespace, SocketContext},
+    tunnel::Tunnel,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     common::global_ctx::ArcGlobalCtx,
@@ -12,10 +22,215 @@ use crate::{
 
 pub type NativeInstanceHost = ConnectorHostAdapter<NativeHostRuntime, NativeInstanceEnvironment>;
 
-/// Instance facts queried by portable connector policy.
-///
-/// This Adapter never creates or operates sockets. Mechanical network I/O is
-/// owned by the process-wide [`NativeHostRuntime`] composed beside it.
+const MAX_PERSISTED_BOOTSTRAP_PEERS: usize = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedBootstrapPeers {
+    pub version: u32,
+    pub urls: Vec<url::Url>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PersistedBootstrapPeersCompat {
+    Versioned(PersistedBootstrapPeers),
+    LegacyList(Vec<url::Url>),
+}
+
+fn sanitize_instance_key(instance_key: &str) -> String {
+    let sanitized: String = instance_key
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "default".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn is_persistable_peer_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "tcp"
+            | "udp"
+            | "ws"
+            | "wss"
+            | "wg"
+            | "quic"
+            | "quic-hy2"
+            | "faketcp"
+            | "http"
+            | "https"
+            | "txt"
+            | "srv"
+    )
+}
+
+pub fn bootstrap_peers_snapshot_path(state_dir: &Path, instance_key: &str) -> PathBuf {
+    let sanitized = sanitize_instance_key(instance_key);
+    state_dir.join(format!("bootstrap_peers_{sanitized}.json"))
+}
+
+pub fn normalize_bootstrap_peer_urls(urls: &[url::Url]) -> Vec<url::Url> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for url in urls {
+        if !is_persistable_peer_scheme(url.scheme()) {
+            continue;
+        }
+        if seen.insert(url.as_str().to_owned()) {
+            normalized.push(url.clone());
+            if normalized.len() >= MAX_PERSISTED_BOOTSTRAP_PEERS {
+                break;
+            }
+        }
+    }
+    normalized
+}
+
+/// Atomically persists live outbound peer URLs to `<state_dir>/bootstrap_peers_<instance>.json`.
+/// Does not overwrite an existing non-empty snapshot when `urls` is empty.
+pub fn save_bootstrap_peers_snapshot(
+    state_dir: &Path,
+    instance_key: &str,
+    urls: &[url::Url],
+) -> anyhow::Result<Option<PathBuf>> {
+    let normalized = normalize_bootstrap_peer_urls(urls);
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+
+    std::fs::create_dir_all(state_dir)
+        .with_context(|| format!("failed to create state_dir {}", state_dir.display()))?;
+
+    let target = bootstrap_peers_snapshot_path(state_dir, instance_key);
+    let sanitized = sanitize_instance_key(instance_key);
+    let tmp_path = state_dir.join(format!(
+        ".bootstrap_peers_{sanitized}.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+
+    let payload = serde_json::to_vec_pretty(&PersistedBootstrapPeers {
+        version: 1,
+        urls: normalized,
+    })
+    .context("failed to serialize bootstrap peers snapshot")?;
+
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to open temp file {}", tmp_path.display()))?;
+        file.write_all(&payload)
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to move bootstrap peers snapshot into {}",
+                target.display()
+            )
+        });
+    }
+
+    Ok(Some(target))
+}
+
+/// Loads persisted bootstrap peer URLs from `<state_dir>/bootstrap_peers_<instance>.json`.
+pub fn load_bootstrap_peers_snapshot(state_dir: &Path, instance_key: &str) -> Vec<url::Url> {
+    let path = bootstrap_peers_snapshot_path(state_dir, instance_key);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "ignoring unreadable bootstrap peers snapshot"
+            );
+            return Vec::new();
+        }
+    };
+
+    match serde_json::from_str::<PersistedBootstrapPeersCompat>(&raw) {
+        Ok(PersistedBootstrapPeersCompat::Versioned(v)) => normalize_bootstrap_peer_urls(&v.urls),
+        Ok(PersistedBootstrapPeersCompat::LegacyList(urls)) => normalize_bootstrap_peer_urls(&urls),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "ignoring malformed bootstrap peers snapshot"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Feeds persisted bootstrap peer URLs from `state_dir` into `add_runtime_bootstrap_helper`
+/// when starting an instance.
+pub fn restore_instance_bootstrap_peers(
+    instance: &CoreInstance<NativeInstanceHost>,
+    state_dir: &Path,
+) -> usize {
+    let urls = load_bootstrap_peers_snapshot(state_dir, instance.instance_name());
+    let mut loaded = 0usize;
+    for url in urls {
+        match instance.add_runtime_bootstrap_helper(url.clone()) {
+            Ok(()) => loaded += 1,
+            Err(err) => {
+                tracing::debug!(
+                    instance = instance.instance_name(),
+                    %url,
+                    ?err,
+                    "skipping persisted bootstrap helper url"
+                );
+            }
+        }
+    }
+    if loaded > 0 {
+        tracing::info!(
+            instance = instance.instance_name(),
+            loaded,
+            "restored persisted bootstrap peer helpers"
+        );
+    }
+    loaded
+}
+
+/// Snapshots live outbound peer URLs from `instance` to `<state_dir>/bootstrap_peers_<instance>.json`.
+pub fn persist_instance_bootstrap_peers(
+    instance: &CoreInstance<NativeInstanceHost>,
+    state_dir: &Path,
+) {
+    let live_urls = instance.live_outbound_peer_urls();
+    if live_urls.is_empty() {
+        return;
+    }
+    if let Err(err) = save_bootstrap_peers_snapshot(state_dir, instance.instance_name(), &live_urls)
+    {
+        tracing::warn!(
+            instance = instance.instance_name(),
+            ?err,
+            "failed to persist bootstrap peers snapshot"
+        );
+    }
+}
+
+/// Instance facts and native external tunnel connectors queried by portable connector policy.
 pub struct NativeInstanceEnvironment {
     global_ctx: ArcGlobalCtx,
     runtime: Arc<NativeHostRuntime>,
@@ -43,6 +258,7 @@ pub(crate) fn native_instance_host(global_ctx: ArcGlobalCtx) -> Arc<NativeInstan
     ))
 }
 
+#[async_trait::async_trait]
 impl ConnectorEnvironment for NativeInstanceEnvironment {
     fn socket_context(&self) -> SocketContext {
         self.socket_context.clone()
@@ -55,5 +271,93 @@ impl ConnectorEnvironment for NativeInstanceEnvironment {
     fn is_local_ip(&self, ip: &IpAddr) -> bool {
         self.global_ctx.is_ip_local_virtual_ip(ip)
             || self.runtime.is_local_ip(ip, &self.socket_context)
+    }
+
+    #[allow(clippy::match_like_matches_macro)]
+    fn supports_external_tunnel(&self, scheme: &str) -> bool {
+        match scheme {
+            "quic-hy2" => cfg!(feature = "quic"),
+            _ => false,
+        }
+    }
+
+    async fn connect_external_tunnel(
+        &self,
+        url: &url::Url,
+    ) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
+        match url.scheme() {
+            #[cfg(feature = "quic")]
+            "quic-hy2" => {
+                let opts = crate::tunnel::quic_hy2::QuicHy2Options::from_global_ctx(
+                    &self.global_ctx,
+                    self.socket_context.clone(),
+                );
+                let connector =
+                    crate::tunnel::quic_hy2::QuicHy2TunnelConnector::new(url.clone(), opts);
+                let tunnel = connector.connect_tunnel().await?;
+                Ok(Some(tunnel))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::global_ctx::tests::get_mock_global_ctx;
+
+    #[test]
+    fn bootstrap_peers_snapshot_roundtrips_deduplicates_and_preserves_existing_on_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let urls: Vec<url::Url> = vec![
+            "quic-hy2://198.51.100.10:11014?stealth=salamander"
+                .parse()
+                .unwrap(),
+            "tcp://203.0.113.20:11010".parse().unwrap(),
+            "quic-hy2://198.51.100.10:11014?stealth=salamander"
+                .parse()
+                .unwrap(),
+            "ring://00000000-0000-0000-0000-000000000001"
+                .parse()
+                .unwrap(),
+        ];
+
+        let saved_path = save_bootstrap_peers_snapshot(dir.path(), "prod/mesh:1", &urls)
+            .unwrap()
+            .expect("non-empty persistable peers must be written");
+        assert!(
+            saved_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq("bootstrap_peers_prod_mesh_1.json")
+        );
+
+        let loaded = load_bootstrap_peers_snapshot(dir.path(), "prod/mesh:1");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], urls[0]);
+        assert_eq!(loaded[1], urls[1]);
+
+        // Empty shutdown list must not wipe out previously persisted good peers.
+        assert!(
+            save_bootstrap_peers_snapshot(dir.path(), "prod/mesh:1", &[])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            load_bootstrap_peers_snapshot(dir.path(), "prod/mesh:1"),
+            loaded
+        );
+    }
+
+    #[test]
+    fn native_environment_advertises_quic_hy2_external_tunnel_per_feature() {
+        let env = NativeInstanceEnvironment::new(get_mock_global_ctx(), native_host_runtime());
+        assert_eq!(
+            env.supports_external_tunnel("quic-hy2"),
+            cfg!(feature = "quic")
+        );
+        assert!(!env.supports_external_tunnel("tcp"));
     }
 }

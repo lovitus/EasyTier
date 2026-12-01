@@ -497,6 +497,7 @@ async fn peer_channel_uses_admission_origin_instead_of_packet_header() {
             peer_id: 1,
             conn_id: server_conn_id,
             origin: PeerConnectionOrigin::Attached,
+            transport_authenticated_aead: false,
         }
     );
 }

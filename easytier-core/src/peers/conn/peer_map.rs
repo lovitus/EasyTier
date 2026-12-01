@@ -136,6 +136,18 @@ impl PeerMap {
         self.alive_client_urls.lock().contains_key(url)
     }
 
+    pub fn live_client_urls(&self) -> Vec<url::Url> {
+        let mut urls: Vec<url::Url> = self.alive_client_urls.lock().keys().cloned().collect();
+        urls.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        urls
+    }
+
+    pub fn has_any_live_peer(&self) -> bool {
+        self.peer_map
+            .iter()
+            .any(|entry| entry.value().has_live_conns())
+    }
+
     pub fn get_peer_by_id(&self, peer_id: PeerId) -> Option<Arc<Peer>> {
         self.peer_map.get(&peer_id).map(|v| v.clone())
     }

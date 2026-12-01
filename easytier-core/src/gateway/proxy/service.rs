@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn listener_protocol_classification_matches_native_proxy_guard() {
-        for scheme in ["udp", "wg", "quic"] {
+        for scheme in ["udp", "wg", "quic", "quic-hy2"] {
             assert!(protocol_uses_udp(scheme));
         }
         for scheme in ["tcp", "ws", "wss", "faketcp"] {
