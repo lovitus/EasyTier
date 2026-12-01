@@ -63,6 +63,7 @@ pub(crate) enum ManualTransport {
     Tcp(TcpSocketPurpose),
     Udp(UdpSessionMode),
     ByteStream,
+    External,
 }
 
 impl ManualTransport {
@@ -72,18 +73,19 @@ impl ManualTransport {
             Some(ProtocolTransport::FakeTcp) => Ok(Self::Tcp(TcpSocketPurpose::FakeTcp)),
             Some(ProtocolTransport::Udp(mode)) => Ok(Self::Udp(mode)),
             None if matches!(url.scheme(), "ring" | "unix") => Ok(Self::ByteStream),
+            None if url.scheme().eq_ignore_ascii_case("quic-hy2") => Ok(Self::External),
             None => anyhow::bail!("unsupported core manual connector URL: {url}"),
         }
     }
 
     fn is_udp(self) -> bool {
-        matches!(self, Self::Udp(_))
+        matches!(self, Self::Udp(_) | Self::External)
     }
 
     fn supports_interface_bind(self) -> bool {
         !matches!(
             self,
-            Self::Tcp(TcpSocketPurpose::FakeTcp) | Self::ByteStream
+            Self::Tcp(TcpSocketPurpose::FakeTcp) | Self::ByteStream | Self::External
         )
     }
 }
@@ -333,7 +335,7 @@ impl ManualConnectorOptions {
     ) -> SocketContext {
         let context = match transport {
             ManualTransport::Tcp(_) => self.tcp_bind.context.clone(),
-            ManualTransport::Udp(_) => self.udp_bind.context.clone(),
+            ManualTransport::Udp(_) | ManualTransport::External => self.udp_bind.context.clone(),
             ManualTransport::ByteStream => SocketContext::default(),
         };
         context.with_ip_version(ip_version)
@@ -360,6 +362,7 @@ impl RetryBackoff {
 #[derive(Default)]
 struct ManualConnectorState {
     connectors: DashSet<Url>,
+    bootstrap_helpers: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
     // The same lock guards the retry schedule and transitions between the sets.
@@ -502,6 +505,27 @@ where
         validate_manual_url(&url)?;
         let _state_guard = self.data.state.state_lock.lock().unwrap();
         self.data.state.removed.remove(&url);
+        self.data.state.bootstrap_helpers.remove(&url);
+        if !self.data.state.reconnecting.contains(&url) {
+            self.data.state.connectors.insert(url);
+        }
+        Ok(())
+    }
+
+    /// Registers a runtime bootstrap helper URL whose reconnect loop pauses whenever
+    /// either the primary peer map or the foreign network client peer map has any
+    /// live connection, and resumes automatically once disconnected.
+    pub fn add_runtime_bootstrap_helper(&self, url: Url) -> anyhow::Result<()> {
+        validate_manual_url(&url)?;
+        let _state_guard = self.data.state.state_lock.lock().unwrap();
+        let already_permanent = (self.data.state.connectors.contains(&url)
+            || self.data.state.reconnecting.contains(&url))
+            && !self.data.state.bootstrap_helpers.contains(&url);
+        if already_permanent {
+            return Ok(());
+        }
+        self.data.state.removed.remove(&url);
+        self.data.state.bootstrap_helpers.insert(url.clone());
         if !self.data.state.reconnecting.contains(&url) {
             self.data.state.connectors.insert(url);
         }
@@ -511,6 +535,7 @@ where
     pub fn remove_connector(&self, url: &Url) -> bool {
         let mut retries = self.data.state.state_lock.lock().unwrap();
         retries.remove(url);
+        self.data.state.bootstrap_helpers.remove(url);
         if self.data.state.connectors.remove(url).is_some() {
             tracing::warn!(%url, "manual connector removed");
             return true;
@@ -525,6 +550,7 @@ where
     pub fn clear_connectors(&self) {
         let mut retries = self.data.state.state_lock.lock().unwrap();
         retries.clear();
+        self.data.state.bootstrap_helpers.clear();
         self.data.state.connectors.clear();
         for url in self.data.state.reconnecting.iter() {
             self.data.state.removed.insert(url.key().clone());
@@ -574,7 +600,12 @@ where
                     let Some(peer_manager) = data.peer_manager.upgrade() else {
                         break;
                     };
-                    for url in take_dead_connectors_for_reconnect(&data.state, |url| client_url_is_alive(&peer_manager, url)) {
+                    let network_has_live_conn = peer_manager.has_any_live_network_conn();
+                    for url in take_dead_connectors_for_reconnect_with_pause(
+                        &data.state,
+                        network_has_live_conn,
+                        |url| client_url_is_alive(&peer_manager, url),
+                    ) {
                         let task_data = data.clone();
                         let reservation =
                             ReconnectReservation::new(data.state.clone(), url.clone());
@@ -622,8 +653,17 @@ fn restore_interrupted_connectors(state: &ManualConnectorState) {
     }
 }
 
+#[cfg(test)]
 fn take_dead_connectors_for_reconnect(
     state: &ManualConnectorState,
+    is_alive: impl Fn(&Url) -> bool,
+) -> BTreeSet<Url> {
+    take_dead_connectors_for_reconnect_with_pause(state, false, is_alive)
+}
+
+fn take_dead_connectors_for_reconnect_with_pause(
+    state: &ManualConnectorState,
+    network_has_live_conn: bool,
     is_alive: impl Fn(&Url) -> bool,
 ) -> BTreeSet<Url> {
     let mut retries = state.state_lock.lock().unwrap();
@@ -634,6 +674,9 @@ fn take_dead_connectors_for_reconnect(
         .filter_map(|entry| {
             let url = entry.key();
             if is_alive(url) {
+                retries.remove(url);
+                None
+            } else if network_has_live_conn && state.bootstrap_helpers.contains(url) {
                 retries.remove(url);
                 None
             } else {
@@ -827,6 +870,14 @@ async fn reconnect_with_ip_version<H>(
 where
     H: ManualConnectorHost,
 {
+    if data.state.bootstrap_helpers.contains(&requested_url)
+        && data
+            .peer_manager
+            .upgrade()
+            .is_some_and(|peer_manager| peer_manager.has_any_live_network_conn())
+    {
+        return Ok(());
+    }
     let endpoint = with_timeout_budget(
         "discover",
         started_at,
@@ -975,6 +1026,11 @@ where
         }
         ManualTransport::ByteStream => {
             anyhow::bail!("external byte streams do not use an IP transport address")
+        }
+        ManualTransport::External => {
+            anyhow::bail!(
+                "external tunnels are connected via ManualConnectorHost::connect_external_tunnel"
+            )
         }
     }
 }
@@ -1333,6 +1389,7 @@ mod tests {
                 "quic://127.0.0.1:1",
                 ManualTransport::Udp(UdpSessionMode::Classified(UdpSessionProtocol::Quic)),
             ),
+            ("quic-hy2://127.0.0.1:11014", ManualTransport::External),
             ("ring://local", ManualTransport::ByteStream),
             ("unix:///tmp/easytier.sock", ManualTransport::ByteStream),
         ];
@@ -1637,5 +1694,63 @@ mod tests {
         assert!(!state.connectors.contains(&url));
         assert!(!state.reconnecting.contains(&url));
         assert!(!state.removed.contains(&url));
+    }
+
+    #[test]
+    fn bootstrap_helpers_pause_while_network_connected_and_resume_on_disconnect() {
+        let quic_hy2_helper: Url = "quic-hy2://198.51.100.10:11014?stealth=salamander"
+            .parse()
+            .unwrap();
+        let permanent_peer: Url = "tcp://203.0.113.20:11010".parse().unwrap();
+        validate_manual_url(&quic_hy2_helper).expect("quic-hy2 must be accepted as manual URL");
+
+        let state = Arc::new(ManualConnectorState::default());
+        state.connectors.insert(quic_hy2_helper.clone());
+        state.bootstrap_helpers.insert(quic_hy2_helper.clone());
+        state.connectors.insert(permanent_peer.clone());
+
+        // Seed a future retry backoff on the helper to verify pausing clears stale backoff state.
+        {
+            let reservation = reserve_pending_connector(&state, &quic_hy2_helper);
+            reservation.record_result(Err(anyhow::anyhow!("offline")), Duration::from_secs(30));
+            drop(reservation);
+        }
+        assert!(
+            state
+                .state_lock
+                .lock()
+                .unwrap()
+                .contains_key(&quic_hy2_helper)
+        );
+
+        // While the mesh has any live connection, the bootstrap helper is NOT scheduled for
+        // reconnect (and its retry backoff is cleared), whereas permanent connectors still run.
+        let scheduled_when_connected =
+            take_dead_connectors_for_reconnect_with_pause(&state, true, |_| false);
+        assert_eq!(
+            scheduled_when_connected,
+            BTreeSet::from([permanent_peer.clone()])
+        );
+        assert!(state.connectors.contains(&quic_hy2_helper));
+        assert!(!state.reconnecting.contains(&quic_hy2_helper));
+        assert!(
+            !state
+                .state_lock
+                .lock()
+                .unwrap()
+                .contains_key(&quic_hy2_helper)
+        );
+
+        // Return permanent_peer from its reconnect reservation.
+        finish_reconnect_attempt(&state, &permanent_peer);
+
+        // Once the mesh loses its last live connection, the bootstrap helper immediately resumes!
+        let scheduled_when_disconnected =
+            take_dead_connectors_for_reconnect_with_pause(&state, false, |_| false);
+        assert_eq!(
+            scheduled_when_disconnected,
+            BTreeSet::from([quic_hy2_helper.clone(), permanent_peer])
+        );
+        assert!(state.reconnecting.contains(&quic_hy2_helper));
     }
 }

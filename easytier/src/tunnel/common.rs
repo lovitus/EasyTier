@@ -5,6 +5,9 @@ use crate::common::netns::NetNS;
 use easytier_core::tunnel::TunnelError;
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 
+/// Default target kernel socket buffer size (2 MiB) for UDP/QUIC datagram sockets.
+pub const DEFAULT_UDP_SOCKET_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+
 pub(crate) fn get_interface_name_by_ip(local_ip: &IpAddr) -> Option<String> {
     if local_ip.is_unspecified() || local_ip.is_multicast() {
         return None;
@@ -27,6 +30,209 @@ pub(crate) fn get_interface_name_by_ip(local_ip: &IpAddr) -> Option<String> {
 
     tracing::error!(?local_ip, "can not find interface name by ip");
     None
+}
+
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    all(target_os = "macos", not(feature = "macos-ne")),
+    target_os = "freebsd"
+))]
+fn is_virtual_or_tunnel_iface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "lo",
+        "tun",
+        "tap",
+        "utun",
+        "wg",
+        "ppp",
+        "ipsec",
+        "gif",
+        "stf",
+        "awdl",
+        "llw",
+        "anpi",
+        "bridge",
+        "docker",
+        "veth",
+        "br-",
+        "virbr",
+        "vmnet",
+        "vboxnet",
+        "tailscale",
+        "easytier",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+fn linux_is_tun_device(name: &str) -> bool {
+    std::path::Path::new(&format!("/sys/class/net/{name}/tun_flags")).exists()
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+fn linux_default_route_physical_iface() -> Option<String> {
+    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in content.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let Some(iface) = fields.next() else {
+            continue;
+        };
+        let Some(dest) = fields.next() else {
+            continue;
+        };
+        let _gateway = fields.next();
+        let Some(flags_hex) = fields.next() else {
+            continue;
+        };
+        let Ok(flags) = u32::from_str_radix(flags_hex, 16) else {
+            continue;
+        };
+        let mask = fields.nth(3).unwrap_or("");
+        // Match main default route (0.0.0.0/0, RTF_UP) on a physical non-TUN NIC;
+        // split-tunnel VPNs use 0.0.0.0/1 (mask 00000080) or policy tables.
+        if dest == "00000000"
+            && mask == "00000000"
+            && (flags & 0x1) != 0
+            && !is_virtual_or_tunnel_iface_name(iface)
+            && !linux_is_tun_device(iface)
+        {
+            return Some(iface.to_owned());
+        }
+    }
+    None
+}
+
+/// Resolves the active physical underlay interface for `0.0.0.0` / `[::]` outbound sockets
+/// so underlay packets bypass default-route VPN/TUN self-capture loops.
+pub(crate) fn get_default_physical_interface(is_ipv6: bool) -> Option<String> {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    if !is_ipv6 && let Some(iface) = linux_default_route_physical_iface() {
+        return Some(iface);
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        all(target_os = "macos", not(feature = "macos-ne")),
+        target_os = "freebsd"
+    ))]
+    {
+        use nix::net::if_::InterfaceFlags;
+
+        let Ok(addrs) = nix::ifaddrs::getifaddrs() else {
+            return None;
+        };
+        let mut fallback: Option<String> = None;
+        for ifaddr in addrs {
+            let name = &ifaddr.interface_name;
+            if is_virtual_or_tunnel_iface_name(name) {
+                continue;
+            }
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            if linux_is_tun_device(name) {
+                continue;
+            }
+            let flags = ifaddr.flags;
+            if flags.contains(InterfaceFlags::IFF_LOOPBACK)
+                || flags.contains(InterfaceFlags::IFF_POINTOPOINT)
+                || !flags.contains(InterfaceFlags::IFF_UP)
+            {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if !flags.contains(InterfaceFlags::IFF_LOWER_UP) {
+                continue;
+            }
+            let Some(storage) = ifaddr.address else {
+                continue;
+            };
+            let has_routable_ip = if !is_ipv6 {
+                storage.as_sockaddr_in().is_some_and(|sin| {
+                    let ip = sin.ip();
+                    !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && !ip.is_link_local()
+                })
+            } else {
+                storage.as_sockaddr_in6().is_some_and(|sin6| {
+                    let ip = sin6.ip();
+                    !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && !ip.is_unicast_link_local()
+                })
+            };
+            if !has_routable_ip {
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if name == "en0" {
+                return Some(name.clone());
+            }
+            if fallback.is_none() {
+                fallback = Some(name.clone());
+            }
+        }
+        fallback
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        all(target_os = "macos", not(feature = "macos-ne")),
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = is_ipv6;
+        None
+    }
+}
+
+fn try_set_socket_buffer_sizes(
+    socket: &socket2::Socket,
+    recv_buffer_size: Option<usize>,
+    send_buffer_size: Option<usize>,
+) {
+    const FALLBACK_SIZES: [usize; 3] = [1024 * 1024, 512 * 1024, 256 * 1024];
+
+    if let Some(requested) = recv_buffer_size.filter(|&size| size > 0) {
+        if socket.set_recv_buffer_size(requested).is_err() {
+            for &fallback in FALLBACK_SIZES.iter().filter(|&&s| s < requested) {
+                if socket.set_recv_buffer_size(fallback).is_ok() {
+                    break;
+                }
+            }
+        }
+        if let Ok(actual) = socket.recv_buffer_size()
+            && actual < requested
+        {
+            tracing::debug!(
+                requested,
+                actual,
+                "OS capped socket recv_buffer_size below requested target"
+            );
+        }
+    }
+
+    if let Some(requested) = send_buffer_size.filter(|&size| size > 0) {
+        if socket.set_send_buffer_size(requested).is_err() {
+            for &fallback in FALLBACK_SIZES.iter().filter(|&&s| s < requested) {
+                if socket.set_send_buffer_size(fallback).is_ok() {
+                    break;
+                }
+            }
+        }
+        if let Ok(actual) = socket.send_buffer_size()
+            && actual < requested
+        {
+            tracing::debug!(
+                requested,
+                actual,
+                "OS capped socket send_buffer_size below requested target"
+            );
+        }
+    }
 }
 
 // region bind
@@ -71,23 +277,37 @@ impl Bindable for UdpSocket {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup_socket2_ext(
     socket2_socket: &socket2::Socket,
     bind_addr: &SocketAddr,
     #[allow(unused_variables)] bind_dev: Option<String>,
+    #[allow(unused_variables)] bind_dev_strict: bool,
     only_v6: bool,
     reuse_addr: bool,
     reuse_port: bool,
+    recv_buffer_size: Option<usize>,
+    send_buffer_size: Option<usize>,
 ) -> Result<(), TunnelError> {
+    let is_udp = matches!(socket2_socket.r#type()?, socket2::Type::DGRAM);
+
     #[cfg(target_os = "windows")]
     {
-        let is_udp = matches!(socket2_socket.r#type()?, socket2::Type::DGRAM);
-        crate::arch::windows::setup_socket_for_win(socket2_socket, bind_addr, bind_dev, is_udp)?;
+        crate::arch::windows::setup_socket_for_win(
+            socket2_socket,
+            bind_addr,
+            bind_dev.clone(),
+            is_udp,
+        )?;
     }
 
     if bind_addr.is_ipv6() {
         socket2_socket.set_only_v6(only_v6)?;
     }
+
+    let recv_buf = recv_buffer_size.or_else(|| is_udp.then_some(DEFAULT_UDP_SOCKET_BUFFER_SIZE));
+    let send_buf = send_buffer_size.or_else(|| is_udp.then_some(DEFAULT_UDP_SOCKET_BUFFER_SIZE));
+    try_set_socket_buffer_sizes(socket2_socket, recv_buf, send_buf);
 
     socket2_socket.set_nonblocking(true)?;
     socket2_socket.set_reuse_address(reuse_addr)?;
@@ -103,26 +323,32 @@ fn setup_socket2_ext(
     socket2_socket.bind(&socket2::SockAddr::from(*bind_addr))?;
 
     // linux/mac does not use interface of bind_addr to send packet, so we need to bind device
-    // win can handle this with bind correctly
+    // even when bind_addr.ip().is_unspecified() (0.0.0.0 / [::]) to avoid TUN self-capture loops.
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if let Some(dev_name) = bind_dev {
-        // use IP_BOUND_IF to bind device
+        // use IP_BOUND_IF / IPV6_BOUND_IF to bind device
         let c_dev_name = std::ffi::CString::new(dev_name.clone()).map_err(|err| {
             TunnelError::InvalidAddr(format!("invalid interface name {dev_name}: {err}"))
         })?;
         let dev_idx = unsafe { nix::libc::if_nametoindex(c_dev_name.as_ptr()) };
-        let Some(dev_idx) = std::num::NonZeroU32::new(dev_idx) else {
+        if let Some(dev_idx) = std::num::NonZeroU32::new(dev_idx) {
+            tracing::debug!(?dev_idx, ?dev_name, ?bind_addr, "bind device");
+            let res = if bind_addr.is_ipv4() {
+                socket2_socket.bind_device_by_index_v4(Some(dev_idx))
+            } else {
+                socket2_socket.bind_device_by_index_v6(Some(dev_idx))
+            };
+            if let Err(err) = res {
+                if bind_dev_strict {
+                    return Err(err.into());
+                }
+                tracing::debug!(?err, ?dev_name, "auto bind_device_by_index skipped");
+            }
+        } else if bind_dev_strict {
             return Err(TunnelError::InvalidAddr(format!(
                 "network interface not found: {dev_name}"
             )));
-        };
-        tracing::warn!(?dev_idx, ?dev_name, "bind device");
-        if bind_addr.is_ipv4() {
-            socket2_socket.bind_device_by_index_v4(Some(dev_idx))?;
-        } else {
-            socket2_socket.bind_device_by_index_v6(Some(dev_idx))?;
         }
-        tracing::warn!(?dev_idx, ?dev_name, "bind device done");
     }
 
     #[cfg(any(
@@ -132,8 +358,13 @@ fn setup_socket2_ext(
         target_env = "ohos"
     ))]
     if let Some(dev_name) = bind_dev {
-        tracing::trace!(dev_name = ?dev_name, "bind device");
-        socket2_socket.bind_device(Some(dev_name.as_bytes()))?;
+        tracing::trace!(dev_name = ?dev_name, ?bind_addr, "bind device");
+        if let Err(err) = socket2_socket.bind_device(Some(dev_name.as_bytes())) {
+            if bind_dev_strict {
+                return Err(err.into());
+            }
+            tracing::debug!(?err, ?dev_name, "auto SO_BINDTODEVICE skipped");
+        }
     }
 
     Ok(())
@@ -215,6 +446,10 @@ impl From<&str> for BindDev {
 pub async fn bind<B: Bindable>(
     addr: SocketAddr,
     #[builder(default, into)] dev: BindDev,
+    /// Optional peer address for outbound unspecified (`0.0.0.0:0` / `[::]:0`) binds:
+    /// when `dev` is `BindDev::Auto` and `remote_addr` is non-loopback, resolves the
+    /// default physical underlay interface so packets never loop into EasyTier's own TUN.
+    remote_addr: Option<SocketAddr>,
     net_ns: Option<NetNS>,
     #[builder(default)] only_v6: bool,
     #[builder(default = !cfg!(target_os = "windows"))] reuse_addr: bool,
@@ -223,25 +458,47 @@ pub async fn bind<B: Bindable>(
     /// untouched; `Some(mark)` applies that exact value, including `Some(0)`.
     socket_mark: Option<u32>,
     #[builder(default)] need_protect: bool,
+    recv_buffer_size: Option<usize>,
+    send_buffer_size: Option<usize>,
 ) -> Result<B, TunnelError> {
-    let (socket, dev) = {
+    let (socket, dev, bind_dev_strict) = {
         let _g = net_ns.as_ref().map(|n| n.guard());
-        let dev = match dev {
-            BindDev::Auto => get_interface_name_by_ip(&addr.ip()),
-            BindDev::Disabled => None,
-            BindDev::Custom(s) => Some(s),
+        let (dev, bind_dev_strict) = match dev {
+            BindDev::Auto => {
+                if !addr.ip().is_unspecified() {
+                    (get_interface_name_by_ip(&addr.ip()), true)
+                } else if remote_addr.is_some_and(|r| {
+                    !r.ip().is_loopback() && !r.ip().is_unspecified() && !r.ip().is_multicast()
+                }) {
+                    (get_default_physical_interface(addr.is_ipv6()), false)
+                } else {
+                    (None, false)
+                }
+            }
+            BindDev::Disabled => (None, false),
+            BindDev::Custom(s) => (Some(s), true),
         };
         let socket =
             socket2::Socket::new(socket2::Domain::for_address(addr), B::TYPE, B::PROTOCOL)?;
         // A platform protector may set its own routing mark. Never overwrite
         // that mark with caller options after its acknowledgement.
         apply_socket_mark(&socket, socket_mark)?;
-        (socket, dev)
+        (socket, dev, bind_dev_strict)
     };
     crate::socket_protector::protect_native_socket(&socket, need_protect).await?;
     // Restore the requested namespace for synchronous bind/device lookup only.
     let _g = net_ns.as_ref().map(|n| n.guard());
-    setup_socket2_ext(&socket, &addr, dev, only_v6, reuse_addr, reuse_port)?;
+    setup_socket2_ext(
+        &socket,
+        &addr,
+        dev,
+        bind_dev_strict,
+        only_v6,
+        reuse_addr,
+        reuse_port,
+        recv_buffer_size,
+        send_buffer_size,
+    )?;
     B::finalize(socket)
 }
 
@@ -457,7 +714,9 @@ pub(crate) mod tests {
     #[cfg(any(
         target_os = "android",
         target_os = "fuchsia",
+        target_os = "ios",
         target_os = "linux",
+        target_os = "macos",
         target_env = "ohos"
     ))]
     #[tokio::test]
@@ -472,6 +731,21 @@ pub(crate) mod tests {
             .call()
             .await
             .expect_err("custom device must not be skipped for unspecified bind addr");
+    }
+
+    #[tokio::test]
+    async fn udp_bind_requests_large_buffers_without_failing_on_os_clamp() {
+        let sock = super::bind::<UdpSocket>()
+            .addr("127.0.0.1:0".parse().unwrap())
+            .dev(super::BindDev::Disabled)
+            .recv_buffer_size(super::DEFAULT_UDP_SOCKET_BUFFER_SIZE)
+            .send_buffer_size(super::DEFAULT_UDP_SOCKET_BUFFER_SIZE)
+            .call()
+            .await
+            .expect("UDP bind must succeed even if kernel clamps 2 MiB buffer");
+        let sock_ref = socket2::SockRef::from(&sock);
+        assert!(sock_ref.recv_buffer_size().unwrap() > 0);
+        assert!(sock_ref.send_buffer_size().unwrap() > 0);
     }
 
     pub async fn _tunnel_echo_server(tunnel: Box<dyn Tunnel>, once: bool) {

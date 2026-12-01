@@ -21,8 +21,10 @@ use crate::config::{
 };
 
 fn parse_mapped_listener_urls(mapped_listeners: &[String]) -> Result<Vec<url::Url>, anyhow::Error> {
-    MappedListenerPolicy::new(["tcp", "udp", "wg", "quic", "ws", "wss", "faketcp"])
-        .parse_urls(mapped_listeners)
+    MappedListenerPolicy::new([
+        "tcp", "udp", "wg", "quic", "quic-hy2", "ws", "wss", "faketcp",
+    ])
+    .parse_urls(mapped_listeners)
 }
 
 pub fn add_proxy_network_to_config(
@@ -88,6 +90,11 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.enable_udp_fec = flags.enable_udp_fec;
     result.enable_udp_fec_kcp = flags.enable_udp_fec_kcp;
     result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
+    result.transport_priority = flags.transport_priority;
+    result.stealth_mode = flags.stealth_mode;
+    result.stealth_sni = flags.stealth_sni;
+    result.quic_tx_mbps = flags.quic_tx_mbps;
+    result.quic_rx_mbps = flags.quic_rx_mbps;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
     result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
@@ -560,6 +567,11 @@ impl NetworkConfigExt for NetworkConfig {
             enable_udp_fec: self.enable_udp_fec,
             enable_udp_fec_kcp: self.enable_udp_fec_kcp,
             enable_udp_fec_quic: self.enable_udp_fec_quic,
+            transport_priority: self.transport_priority.clone(),
+            stealth_mode: self.stealth_mode.clone(),
+            stealth_sni: self.stealth_sni.clone(),
+            quic_tx_mbps: self.quic_tx_mbps,
+            quic_rx_mbps: self.quic_rx_mbps,
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
@@ -1449,5 +1461,72 @@ disableP2p = false
             Some(false)
         );
         assert!(flags.get("disableP2p").is_none());
+    }
+
+    #[test]
+    fn quic_hy2_and_transport_priority_flags_round_trip_through_api_and_toml() {
+        let default_network = manage::NetworkConfig::default();
+        let default_cfg = default_network.gen_config().unwrap();
+        let default_flags = default_cfg.get_flags();
+        assert_eq!(default_flags.transport_priority, "");
+        assert_eq!(default_flags.stealth_mode, "");
+        assert_eq!(default_flags.stealth_sni, "");
+        assert_eq!(default_flags.quic_tx_mbps, 0);
+        assert_eq!(default_flags.quic_rx_mbps, 0);
+
+        let mut configured = manage::NetworkConfig {
+            mapped_listeners: vec!["quic-hy2://203.0.113.10:11014".to_owned()],
+            transport_priority: Some("wan:quic-hy2,quic,wss,tcp;lan:udp,tcp".to_owned()),
+            stealth_mode: Some("salamander".to_owned()),
+            stealth_sni: Some("cdn.example.com".to_owned()),
+            quic_tx_mbps: Some(300),
+            quic_rx_mbps: Some(500),
+            ..Default::default()
+        };
+        let toml_cfg = configured.gen_config().unwrap();
+        let flags = toml_cfg.get_flags();
+        assert_eq!(
+            flags.transport_priority,
+            "wan:quic-hy2,quic,wss,tcp;lan:udp,tcp"
+        );
+        assert_eq!(flags.stealth_mode, "salamander");
+        assert_eq!(flags.stealth_sni, "cdn.example.com");
+        assert_eq!(flags.quic_tx_mbps, 300);
+        assert_eq!(flags.quic_rx_mbps, 500);
+        assert_eq!(
+            toml_cfg.get_mapped_listeners(),
+            vec!["quic-hy2://203.0.113.10:11014".parse().unwrap()]
+        );
+
+        let round_tripped_api = manage::NetworkConfig::new_from_config(&toml_cfg).unwrap();
+        assert_eq!(
+            round_tripped_api.transport_priority.as_deref(),
+            Some("wan:quic-hy2,quic,wss,tcp;lan:udp,tcp")
+        );
+        assert_eq!(
+            round_tripped_api.stealth_mode.as_deref(),
+            Some("salamander")
+        );
+        assert_eq!(
+            round_tripped_api.stealth_sni.as_deref(),
+            Some("cdn.example.com")
+        );
+        assert_eq!(round_tripped_api.quic_tx_mbps, Some(300));
+        assert_eq!(round_tripped_api.quic_rx_mbps, Some(500));
+
+        #[cfg(feature = "config-write")]
+        {
+            let reloaded = TomlConfigLoader::new_from_str(&toml_cfg.dump()).unwrap();
+            let reloaded_flags = reloaded.get_flags();
+            assert_eq!(reloaded_flags.transport_priority, flags.transport_priority);
+            assert_eq!(reloaded_flags.stealth_mode, flags.stealth_mode);
+            assert_eq!(reloaded_flags.stealth_sni, flags.stealth_sni);
+            assert_eq!(reloaded_flags.quic_tx_mbps, flags.quic_tx_mbps);
+            assert_eq!(reloaded_flags.quic_rx_mbps, flags.quic_rx_mbps);
+        }
+
+        configured.transport_priority = None;
+        let cleared = configured.gen_config().unwrap();
+        assert_eq!(cleared.get_flags().transport_priority, "");
     }
 }

@@ -14,10 +14,7 @@ use std::{
 use dashmap::DashMap;
 use easytier_proto::common::Flags;
 use guarden::defer;
-use tokio::sync::{
-    Mutex, RwLock, RwLockReadGuard,
-    mpsc::{self, UnboundedReceiver, UnboundedSender},
-};
+use tokio::sync::{Mutex, RwLock, RwLockReadGuard, mpsc};
 use tokio::task::JoinSet;
 
 use crate::{
@@ -241,11 +238,13 @@ impl RouteInterface for ForeignNetworkRouteInterface {
     }
 }
 
+const FOREIGN_PEER_RPC_INGRESS_CAPACITY: usize = 2048;
+
 struct RpcTransport {
     my_peer_id: PeerId,
     peer_map: Weak<PeerMap>,
 
-    packet_recv: Mutex<UnboundedReceiver<ZCPacket>>,
+    packet_recv: Mutex<mpsc::Receiver<ZCPacket>>,
 }
 
 #[async_trait::async_trait]
@@ -349,7 +348,7 @@ struct ForeignNetworkEntry {
     pm_packet_sender: Mutex<Option<PacketRecvChan>>,
 
     peer_rpc: Arc<PeerRpcManager>,
-    rpc_sender: UnboundedSender<ZCPacket>,
+    rpc_sender: mpsc::Sender<ZCPacket>,
 
     packet_recv: Mutex<Option<PacketRecvChanReceiver>>,
 
@@ -457,7 +456,8 @@ impl ForeignNetworkEntry {
             peer_session_store.clone(),
         );
 
-        let (rpc_transport_sender, rpc_packet_recv) = mpsc::unbounded_channel();
+        let (rpc_transport_sender, rpc_packet_recv) =
+            mpsc::channel(FOREIGN_PEER_RPC_INGRESS_CAPACITY);
         let peer_rpc = Arc::new(PeerRpcManager::new(RpcTransport {
             my_peer_id,
             peer_map: Arc::downgrade(&peer_map),
@@ -1382,7 +1382,7 @@ struct ForeignNetworkForwardCounters {
 pub(crate) struct ForeignNetworkPacketRouter {
     my_node_id: PeerId,
     packet_recv: PacketRecvChanReceiver,
-    rpc_sender: UnboundedSender<ZCPacket>,
+    rpc_sender: mpsc::Sender<ZCPacket>,
     peer_map: Arc<PeerMap>,
     relay_peer_map: Arc<RelayPeerMap>,
     traffic_metrics: Arc<TrafficMetricRecorder>,
@@ -1399,7 +1399,7 @@ impl ForeignNetworkPacketRouter {
     pub fn new(
         my_node_id: PeerId,
         packet_recv: PacketRecvChanReceiver,
-        rpc_sender: UnboundedSender<ZCPacket>,
+        rpc_sender: mpsc::Sender<ZCPacket>,
         peer_map: Arc<PeerMap>,
         relay_peer_map: Arc<RelayPeerMap>,
         traffic_metrics: Arc<TrafficMetricRecorder>,
@@ -1514,7 +1514,12 @@ impl ForeignNetworkPacketRouter {
                     {
                         counters.rx_bytes.add(buf_len as u64);
                         counters.rx_packets.inc();
-                        rpc_sender.send(zc_packet).unwrap();
+                        if let Err(error) = rpc_sender.try_send(zc_packet) {
+                            tracing::debug!(
+                                ?error,
+                                "dropping foreign network rpc packet because bounded ingress queue is full"
+                            );
+                        }
                         continue;
                     }
                     tracing::trace!(

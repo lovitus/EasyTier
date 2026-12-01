@@ -26,29 +26,132 @@ use crate::peers::{
 };
 use crate::{
     config::PeerId,
+    connectivity::transport_priority::{
+        SUPERSEDED_DIRECT_CONN_PRUNE_AGE, TransportPriority, classify_tunnel_scope,
+        is_latency_severely_degraded,
+    },
     foundation::small_map_shard_amount,
-    packet::{FlowKey, ZCPacket},
-    peers::error::Error,
+    foundation::time::Instant as TimeInstant,
+    packet::{FlowKey, PacketType, ZCPacket},
+    peers::{PeerConnectionOrigin, error::Error},
     proto::{core_peer::peer::PeerConnInfo, peer_rpc::PeerIdentityType},
+    tunnel::encrypt::Encryptor,
 };
 use tokio_util::task::AbortOnDropHandle;
 
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
-fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
-    let latency = conn.get_stats().latency_us;
-    (
-        if latency > 0 {
-            0
-        } else if conn.is_hole_punched() {
-            // Prefer regular connections until hole punching has a measured RTT.
-            2
-        } else {
-            1
-        },
+fn conn_selection_key(
+    conn: &PeerConn,
+    priority: &TransportPriority,
+    min_positive_latency_us: u64,
+) -> (u8, usize, u64) {
+    let latency = u64::from(conn.get_stats().latency_us);
+    if priority.is_empty() {
+        return (
+            if latency > 0 {
+                0
+            } else if conn.is_hole_punched() {
+                // Prefer regular connections until hole punching has a measured RTT.
+                2
+            } else {
+                1
+            },
+            usize::MAX,
+            latency,
+        );
+    }
+
+    let scope = classify_tunnel_scope(conn.tunnel_info());
+    priority.conn_selection_key(
+        scope,
+        conn.tunnel_scheme(),
         latency,
+        conn.is_hole_punched(),
+        min_positive_latency_us,
     )
+}
+
+fn min_measured_latency_us(conns: &ConnMap) -> u64 {
+    conns
+        .iter()
+        .filter(|entry| !entry.value().is_closed())
+        .map(|entry| u64::from(entry.value().get_stats().latency_us))
+        .filter(|latency| *latency > 0)
+        .min()
+        .unwrap_or(0)
+}
+
+pub(crate) fn collect_superseded_direct_conns(
+    conns: &ConnMap,
+    priority: &TransportPriority,
+    now: TimeInstant,
+) -> Vec<PeerConnId> {
+    if priority.is_empty() || conns.len() <= 1 {
+        return Vec::new();
+    }
+
+    let min_latency_us = min_measured_latency_us(conns);
+    let best_mature_rank = conns
+        .iter()
+        .filter_map(|entry| {
+            let conn = entry.value();
+            if conn.is_closed() || conn.is_hole_punched() || conn.is_attached() {
+                return None;
+            }
+            let scope = classify_tunnel_scope(conn.tunnel_info());
+            if !priority.is_configured_for(scope) {
+                return None;
+            }
+            let rank = priority.effective_rank(scope, conn.tunnel_scheme());
+            if rank == usize::MAX {
+                return None;
+            }
+            let mature = now.saturating_duration_since(conn.established_at())
+                >= SUPERSEDED_DIRECT_CONN_PRUNE_AGE;
+            let degraded = is_latency_severely_degraded(
+                u64::from(conn.get_stats().latency_us),
+                min_latency_us,
+            );
+            (mature && !degraded).then_some(rank)
+        })
+        .min();
+
+    let Some(best_rank) = best_mature_rank else {
+        return Vec::new();
+    };
+
+    conns
+        .iter()
+        .filter_map(|entry| {
+            let conn = entry.value();
+            if conn.is_closed() || conn.origin() != PeerConnectionOrigin::Direct {
+                return None;
+            }
+            let scope = classify_tunnel_scope(conn.tunnel_info());
+            let rank = priority.effective_rank(scope, conn.tunnel_scheme());
+            (rank > best_rank).then_some(conn.get_conn_id())
+        })
+        .collect()
+}
+
+fn can_skip_inner_aead_on_conn(msg: &ZCPacket, conn: &PeerConn) -> bool {
+    if !conn.is_transport_authenticated_aead() {
+        return false;
+    }
+    let my_peer_id = conn.get_my_peer_id();
+    let dst_peer_id = conn.get_peer_id();
+    msg.all_packets(|pkt| {
+        pkt.peer_manager_header().is_some_and(|hdr| {
+            hdr.packet_type == PacketType::Data as u8
+                && !hdr.is_encrypted()
+                && hdr.from_peer_id.get() != 0
+                && hdr.from_peer_id.get() == my_peer_id
+                && hdr.to_peer_id.get() == dst_peer_id
+                && hdr.forward_counter <= 1
+        })
+    })
 }
 
 pub struct Peer {
@@ -156,11 +259,20 @@ impl Peer {
         let conns_copy = conns.clone();
         let default_conn_copy = default_conn.clone();
         let data_active_copy = data_active.clone();
+        let context_for_clear = context.clone();
+        let close_event_sender_for_clear = close_event_sender.clone();
         let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(5)).await;
                 if conns_copy.len() > 1 {
                     default_conn_copy.store(None);
+                    let priority =
+                        TransportPriority::parse(&context_for_clear.flags().transport_priority);
+                    for conn_id in
+                        collect_superseded_direct_conns(&conns_copy, &priority, TimeInstant::now())
+                    {
+                        let _ = close_event_sender_for_clear.try_send(conn_id);
+                    }
                 }
                 let active = data_active_copy.swap(false, Ordering::Relaxed);
                 let fast_ping = conns_copy.len() > 1 && active;
@@ -225,7 +337,13 @@ impl Peer {
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
-        self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        {
+            let _update_guard = self.default_conn_update_lock.lock();
+            self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+            if self.conns.len() > 1 {
+                self.default_conn.store(None);
+            }
+        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -251,13 +369,20 @@ impl Peer {
             return Some(conn);
         }
 
+        let priority = TransportPriority::parse(&self.context.flags().transport_priority);
+        let min_latency_us = if priority.is_empty() {
+            0
+        } else {
+            min_measured_latency_us(&self.conns)
+        };
+
         // Unmeasured paths are usable for startup/recovery, but cannot outrank a
         // measured path merely because their RTT is still zero.
         let selected = self
             .conns
             .iter()
             .filter(|conn| !conn.is_closed())
-            .min_by_key(|conn| conn_selection_key(conn.value()))
+            .min_by_key(|conn| conn_selection_key(conn.value(), &priority, min_latency_us))
             .map(|conn| conn.value().clone());
 
         if let Some(conn) = selected.as_ref() {
@@ -297,31 +422,84 @@ impl Peer {
 
     /// Returns the unsent packet only when no usable connection can be selected.
     pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
+        self.try_send_msg_with_encryptor(msg, None).await
+    }
+
+    /// Selects the concrete outbound `PeerConn` first, and only skips inner AEAD
+    /// when the actually chosen connection is mutually TLS-authenticated (`quic-hy2`
+    /// with `et-tls-auth-v1`) and `msg` is a 1-hop direct `Data` packet.
+    pub(crate) async fn try_send_msg_with_encryptor(
+        &self,
+        mut msg: ZCPacket,
+        deferred_encryptor: Option<&dyn Encryptor>,
+    ) -> Result<Option<ZCPacket>, Error> {
         if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
             self.data_active.store(true, Ordering::Relaxed);
         }
-        if let Some(key) = msg.flow_key {
-            let Some(conn) = self.select_flow_conn(key) else {
-                return Ok(Some(msg));
-            };
-            conn.send_msg(msg).await?;
-            return Ok(None);
-        }
-        let default_conn = self.default_conn.load();
-        if let Some(conn) = default_conn.as_ref()
-            && !conn.is_closed()
-        {
-            conn.send_msg(msg).await?;
-            return Ok(None);
-        }
-        drop(default_conn);
-
-        let Some(conn) = self.select_conn() else {
+        let selected_conn = if let Some(key) = msg.flow_key {
+            self.select_flow_conn(key)
+        } else {
+            let cached = self
+                .default_conn
+                .load_full()
+                .filter(|conn| !conn.is_closed());
+            cached.or_else(|| self.select_conn())
+        };
+        let Some(conn) = selected_conn else {
             return Ok(Some(msg));
         };
+        if let Some(encryptor) = deferred_encryptor
+            && !can_skip_inner_aead_on_conn(&msg, &conn)
+        {
+            msg.try_for_each_packet_mut(|packet| {
+                if packet
+                    .peer_manager_header()
+                    .is_some_and(|hdr| !hdr.is_encrypted())
+                {
+                    encryptor.encrypt(packet)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|error| anyhow::anyhow!("encrypt failed: {error}"))?;
+        }
         conn.send_msg(msg).await?;
-
         Ok(None)
+    }
+
+    pub(crate) fn best_direct_priority_rank(&self, priority: &TransportPriority) -> usize {
+        if priority.is_empty() {
+            return 0;
+        }
+        let min_latency_us = min_measured_latency_us(&self.conns);
+        self.conns
+            .iter()
+            .filter_map(|entry| {
+                let conn = entry.value();
+                if conn.is_closed() || conn.is_hole_punched() {
+                    return None;
+                }
+                let scope = classify_tunnel_scope(conn.tunnel_info());
+                if !priority.is_configured_for(scope) {
+                    return Some(0);
+                }
+                let degraded = is_latency_severely_degraded(
+                    u64::from(conn.get_stats().latency_us),
+                    min_latency_us,
+                );
+                if degraded {
+                    return None;
+                }
+                Some(priority.effective_rank(scope, conn.tunnel_scheme()))
+            })
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn needs_priority_upgrade(&self, priority: &TransportPriority) -> bool {
+        !priority.is_empty()
+            && self.has_directly_connected_conn()
+            && self.best_direct_priority_rank(priority) > 0
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
@@ -590,9 +768,16 @@ mod tests {
                 Arc::new(PeerSessionStore::new()),
                 origin,
             );
-            assert!(conn_selection_key(&regular) < conn_selection_key(&hole_punched));
+            let default_priority = TransportPriority::default();
+            assert!(
+                conn_selection_key(&regular, &default_priority, 0)
+                    < conn_selection_key(&hole_punched, &default_priority, 0)
+            );
             hole_punched.record_latency_for_test(1_000);
-            assert!(conn_selection_key(&hole_punched) < conn_selection_key(&regular));
+            assert!(
+                conn_selection_key(&hole_punched, &default_priority, 0)
+                    < conn_selection_key(&regular, &default_priority, 0)
+            );
         }
     }
 
@@ -701,5 +886,310 @@ mod tests {
                 old
             );
         }
+    }
+
+    fn wrap_tunnel_with_scheme_url(
+        tunnel: Box<dyn crate::tunnel::Tunnel>,
+        scheme: &str,
+        remote_url: &str,
+    ) -> Box<dyn crate::tunnel::Tunnel> {
+        let (reader, writer) = tunnel.split();
+        Box::new(crate::tunnel::wrapper::TunnelWrapper::new(
+            reader,
+            writer,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: scheme.to_owned(),
+                local_addr: None,
+                remote_addr: Some(remote_url.parse::<url::Url>().unwrap().into()),
+                resolved_remote_addr: None,
+            }),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_typed_connection(
+        peer: &Peer,
+        client_ctx: Arc<NoopPeerContext>,
+        server_ctx: Arc<NoopPeerContext>,
+        recv: PacketRecvChan,
+        scheme: &str,
+        remote_url: &str,
+        origin: PeerConnectionOrigin,
+        rtt_us: u32,
+    ) -> (PeerConnId, PeerConn) {
+        let (left, right) = create_ring_tunnel_pair();
+        let left = wrap_tunnel_with_scheme_url(left, scheme, remote_url);
+        let right = wrap_tunnel_with_scheme_url(right, scheme, remote_url);
+        let sessions = Arc::new(PeerSessionStore::new());
+        let mut client = PeerConn::new_with_peer_id_hint_and_origin(
+            1,
+            client_ctx,
+            left,
+            None,
+            sessions.clone(),
+            origin,
+        );
+        let mut server = PeerConn::new_with_peer_id_hint_and_origin(
+            2,
+            server_ctx,
+            right,
+            None,
+            sessions,
+            PeerConnectionOrigin::Listener,
+        );
+        let (c_res, s_res) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        c_res.unwrap();
+        s_res.unwrap();
+        server.start_recv_loop(recv).await;
+        client.record_latency_for_test(rtt_us);
+        let id = client.get_conn_id();
+        peer.add_peer_conn(client).await.unwrap();
+        (id, server)
+    }
+
+    #[tokio::test]
+    async fn transport_priority_hysteresis_and_superseded_direct_conn_pruning() {
+        let flags = easytier_proto::common::Flags {
+            transport_priority: "wan:quic-hy2,tcp".to_owned(),
+            ..Default::default()
+        };
+        let ctx = Arc::new(NoopPeerContext::default().with_flags(flags));
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender.clone(), ctx.clone());
+
+        let (tcp_direct_id, _tcp_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender.clone(),
+            "tcp",
+            "tcp://203.0.113.9:11010",
+            PeerConnectionOrigin::Direct,
+            25_000,
+        )
+        .await;
+        let (tcp_manual_id, _tcp_manual_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender.clone(),
+            "tcp",
+            "tcp://203.0.113.9:11010",
+            PeerConnectionOrigin::Manual,
+            26_000,
+        )
+        .await;
+        let (hy2_id, _hy2_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender,
+            "quic-hy2",
+            "quic-hy2://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            90_000,
+        )
+        .await;
+
+        // Hysteresis keeps quic-hy2 selected at 90ms vs 25ms TCP (threshold = max(75ms, 175ms) = 175ms).
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), hy2_id);
+
+        let priority = TransportPriority::parse("wan:quic-hy2,tcp");
+        let hy2_established = peer.conns.get(&hy2_id).unwrap().established_at();
+
+        // Not yet mature at 14s -> do not prune lower-priority direct TCP yet.
+        assert!(
+            collect_superseded_direct_conns(
+                &peer.conns,
+                &priority,
+                hy2_established + Duration::from_secs(14),
+            )
+            .is_empty()
+        );
+
+        // Mature at 15s and healthy -> prunes superseded Direct TCP, but NEVER prunes Manual TCP.
+        let pruned = collect_superseded_direct_conns(
+            &peer.conns,
+            &priority,
+            hy2_established + SUPERSEDED_DIRECT_CONN_PRUNE_AGE,
+        );
+        assert_eq!(pruned, vec![tcp_direct_id]);
+        assert!(!pruned.contains(&tcp_manual_id));
+
+        // Severely degraded quic-hy2 (220ms > 175ms) fails over to TCP and stops pruning TCP.
+        for _ in 0..20 {
+            peer.conns
+                .get(&hy2_id)
+                .unwrap()
+                .record_latency_for_test(220_000);
+        }
+        let selected_after_degrade = peer.select_conn().unwrap().get_conn_id();
+        assert!(selected_after_degrade == tcp_direct_id || selected_after_degrade == tcp_manual_id);
+        assert!(
+            collect_superseded_direct_conns(
+                &peer.conns,
+                &priority,
+                hy2_established + Duration::from_secs(30),
+            )
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_authenticated_aead_skips_inner_cipher_only_on_selected_quic_hy2_one_hop_data() {
+        let client_flags = easytier_proto::common::Flags {
+            transport_priority: "wan:quic-hy2,tcp".to_owned(),
+            quic_rx_mbps: 100,
+            ..Default::default()
+        };
+        let server_flags = easytier_proto::common::Flags {
+            quic_rx_mbps: 250,
+            ..Default::default()
+        };
+
+        let client_ctx = Arc::new(NoopPeerContext::default().with_flags(client_flags));
+        let server_ctx = Arc::new(NoopPeerContext::default().with_flags(server_flags));
+        let (sender, mut receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender.clone(), client_ctx.clone());
+
+        let (hy2_id, _hy2_server) = add_typed_connection(
+            &peer,
+            client_ctx.clone(),
+            server_ctx.clone(),
+            sender.clone(),
+            "quic-hy2",
+            "quic-hy2://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            10_000,
+        )
+        .await;
+        let (tcp_id, _tcp_server) = add_typed_connection(
+            &peer,
+            client_ctx,
+            server_ctx,
+            sender,
+            "tcp",
+            "tcp://203.0.113.9:11010",
+            PeerConnectionOrigin::Direct,
+            15_000,
+        )
+        .await;
+
+        {
+            let hy2_conn = peer.conns.get(&hy2_id).unwrap();
+            assert!(hy2_conn.is_transport_authenticated_aead());
+            assert_eq!(hy2_conn.peer_brutal_rx_bps(), 250_000_000);
+            let tcp_conn = peer.conns.get(&tcp_id).unwrap();
+            assert!(!tcp_conn.is_transport_authenticated_aead());
+        }
+
+        let cipher = crate::tunnel::encrypt::xor::XorCipher::new(&[0x5a; 16]);
+        peer.default_conn.store(None);
+
+        // 1. Direct 1-hop Data selected onto quic-hy2 skips inner encryption.
+        let mut one_hop_data = ZCPacket::new_with_payload(b"zero-double-aead");
+        one_hop_data.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(
+            peer.try_send_msg_with_encryptor(one_hop_data, Some(&cipher))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (rx_pkt, rx_ingress) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert!(!rx_pkt.peer_manager_header().unwrap().is_encrypted());
+        assert_eq!(rx_pkt.payload(), b"zero-double-aead");
+        assert!(rx_ingress.is_transport_authenticated_direct_from(1));
+        assert!(
+            crate::peers::peer_manager::can_accept_unencrypted_local_data(
+                2, 1, 2, 1, rx_ingress, true, false,
+            )
+        );
+        // Multi-hop (forward_counter = 2) or spoofed sender (from_peer_id != conn_peer_id) is rejected!
+        assert!(
+            !crate::peers::peer_manager::can_accept_unencrypted_local_data(
+                2, 1, 2, 2, rx_ingress, true, false,
+            )
+        );
+        assert!(
+            !crate::peers::peer_manager::can_accept_unencrypted_local_data(
+                2, 99, 2, 1, rx_ingress, true, false,
+            )
+        );
+
+        // 2. Relayed / multi-hop Data (forward_counter = 2) over quic-hy2 MUST retain E2E encryption.
+        let mut relayed_data = ZCPacket::new_with_payload(b"multihop-e2e");
+        relayed_data.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        relayed_data
+            .mut_peer_manager_header()
+            .unwrap()
+            .forward_counter = 2;
+        assert!(
+            peer.try_send_msg_with_encryptor(relayed_data, Some(&cipher))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (rx_relayed, _) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert!(rx_relayed.peer_manager_header().unwrap().is_encrypted());
+        assert_ne!(rx_relayed.payload(), b"multihop-e2e");
+
+        // 3. When quic-hy2 degrades and selection falls back to TCP, 1-hop Data MUST be encrypted before send!
+        for _ in 0..20 {
+            peer.conns
+                .get(&hy2_id)
+                .unwrap()
+                .record_latency_for_test(400_000);
+        }
+        peer.default_conn.store(None);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), tcp_id);
+
+        let mut fallback_data = ZCPacket::new_with_payload(b"tcp-fallback-must-encrypt");
+        fallback_data.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(
+            peer.try_send_msg_with_encryptor(fallback_data, Some(&cipher))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (mut rx_tcp, tcp_ingress) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert!(!tcp_ingress.is_transport_authenticated_direct_from(1));
+        assert!(
+            !crate::peers::peer_manager::can_accept_unencrypted_local_data(
+                2,
+                1,
+                2,
+                1,
+                tcp_ingress,
+                true,
+                false,
+            )
+        );
+        assert!(rx_tcp.peer_manager_header().unwrap().is_encrypted());
+        cipher.decrypt(&mut rx_tcp).unwrap();
+        assert_eq!(rx_tcp.payload(), b"tcp-fallback-must-encrypt");
     }
 }

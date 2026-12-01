@@ -23,7 +23,7 @@ use tokio::net::UdpSocket;
 use crate::host_runtime::{NativeHostRuntime, native_host_runtime};
 use crate::{
     common::netns::NetNS,
-    tunnel::common::{BindDev, bind},
+    tunnel::common::{BindDev, DEFAULT_UDP_SOCKET_BUFFER_SIZE, bind},
 };
 
 use super::udp_src;
@@ -177,6 +177,8 @@ pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Resul
         .reuse_port(options.reuse_port)
         .maybe_socket_mark(options.context.socket_mark)
         .need_protect(options.need_protect)
+        .recv_buffer_size(DEFAULT_UDP_SOCKET_BUFFER_SIZE)
+        .send_buffer_size(DEFAULT_UDP_SOCKET_BUFFER_SIZE)
         .call()
         .await?)
 }

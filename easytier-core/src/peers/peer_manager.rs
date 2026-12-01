@@ -13,10 +13,7 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use quanta::Instant;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{
-    Mutex, RwLock,
-    mpsc::{self, UnboundedReceiver, UnboundedSender},
-};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -111,12 +108,14 @@ pub struct NodeSnapshot {
     pub ipv6_public_addr_prefix: Option<cidr::Ipv6Inet>,
 }
 
+const PEER_RPC_INGRESS_CAPACITY: usize = 2048;
+
 struct RpcTransport {
     my_peer_id: PeerId,
     peers: Weak<PeerMap>,
 
-    packet_recv: Mutex<UnboundedReceiver<ZCPacket>>,
-    peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
+    packet_recv: Mutex<mpsc::Receiver<ZCPacket>>,
+    peer_rpc_tspt_sender: mpsc::Sender<ZCPacket>,
 
     encryptor: Arc<dyn Encryptor>,
     is_secure_mode_enabled: bool,
@@ -129,7 +128,7 @@ impl RpcTransport {
         encryptor: Arc<dyn Encryptor>,
         is_secure_mode_enabled: bool,
     ) -> Arc<Self> {
-        let (peer_rpc_tspt_sender, peer_rpc_tspt_recv) = mpsc::unbounded_channel();
+        let (peer_rpc_tspt_sender, peer_rpc_tspt_recv) = mpsc::channel(PEER_RPC_INGRESS_CAPACITY);
         Arc::new(Self {
             my_peer_id,
             peers,
@@ -140,7 +139,7 @@ impl RpcTransport {
         })
     }
 
-    pub fn packet_sender(&self) -> UnboundedSender<ZCPacket> {
+    pub fn packet_sender(&self) -> mpsc::Sender<ZCPacket> {
         self.peer_rpc_tspt_sender.clone()
     }
 }
@@ -487,7 +486,7 @@ impl PeerPacketFilter for NicPacketProcessor {
 }
 
 struct PeerRpcPacketProcessor {
-    peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
+    peer_rpc_tspt_sender: mpsc::Sender<ZCPacket>,
 }
 
 #[async_trait::async_trait]
@@ -498,7 +497,12 @@ impl PeerPacketFilter for PeerRpcPacketProcessor {
             || hdr.packet_type == PacketType::RpcReq as u8
             || hdr.packet_type == PacketType::RpcResp as u8
         {
-            self.peer_rpc_tspt_sender.send(packet).unwrap();
+            if let Err(error) = self.peer_rpc_tspt_sender.try_send(packet) {
+                tracing::debug!(
+                    ?error,
+                    "dropping peer rpc packet because bounded ingress queue is full"
+                );
+            }
             PeerPacketFilterResult::Consumed
         } else {
             PeerPacketFilterResult::Pass(packet)
@@ -697,7 +701,7 @@ fn append_nic_pipeline(pipeline: &NicPacketPipeline, entry: NicPipelineEntry) {
 async fn init_packet_process_pipeline(
     peer_packet_process_pipeline: &PeerPacketPipeline,
     nic_channel: HostPacketSender,
-    peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
+    peer_rpc_tspt_sender: mpsc::Sender<ZCPacket>,
 ) {
     // for tun/tap ip/eth packet.
     append_peer_pipeline(
@@ -1567,16 +1571,78 @@ impl PeerManagerCore {
 
     pub fn mark_recent_traffic(&self, dst_peer_id: PeerId) {
         let flags = self.context.flags();
-        self.recent_traffic
-            .mark(dst_peer_id, flags.disable_p2p, flags.lazy_p2p, |peer_id| {
-                self.has_directly_connected_conn(peer_id)
-            });
+        let priority = crate::connectivity::transport_priority::TransportPriority::parse(
+            &flags.transport_priority,
+        );
+        self.recent_traffic.mark_with_upgrade(
+            dst_peer_id,
+            flags.disable_p2p,
+            flags.lazy_p2p,
+            |peer_id| self.has_directly_connected_conn(peer_id),
+            |peer_id| self.peer_needs_priority_upgrade(peer_id, &priority),
+        );
     }
 
     pub fn has_recent_traffic(&self, peer_id: PeerId, now: Instant) -> bool {
         self.recent_traffic.has(peer_id, now, |peer_id| {
             self.has_directly_connected_conn(peer_id)
         })
+    }
+
+    pub fn has_recent_upgrade_traffic(&self, peer_id: PeerId, now: Instant) -> bool {
+        self.recent_traffic.has_any(peer_id, now)
+    }
+
+    pub fn transport_priority(&self) -> crate::connectivity::transport_priority::TransportPriority {
+        crate::connectivity::transport_priority::TransportPriority::parse(
+            &self.context.flags().transport_priority,
+        )
+    }
+
+    pub fn transport_priority_spec(&self) -> String {
+        self.context.flags().transport_priority
+    }
+
+    pub fn peer_best_direct_priority_rank(
+        &self,
+        peer_id: PeerId,
+        priority: &crate::connectivity::transport_priority::TransportPriority,
+    ) -> usize {
+        self.peers
+            .get_peer_by_id(peer_id)
+            .map_or(usize::MAX, |peer| peer.best_direct_priority_rank(priority))
+    }
+
+    pub fn peer_needs_priority_upgrade(
+        &self,
+        peer_id: PeerId,
+        priority: &crate::connectivity::transport_priority::TransportPriority,
+    ) -> bool {
+        self.peers
+            .get_peer_by_id(peer_id)
+            .is_some_and(|peer| peer.needs_priority_upgrade(priority))
+    }
+
+    pub fn has_any_live_network_conn(&self) -> bool {
+        self.peers.has_any_live_peer()
+            || self
+                .foreign_network_client
+                .get_peer_map()
+                .has_any_live_peer()
+    }
+
+    pub fn live_outbound_peer_urls(&self) -> Vec<Url> {
+        let mut urls = self.peers.live_client_urls();
+        for url in self
+            .foreign_network_client
+            .get_peer_map()
+            .live_client_urls()
+        {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        urls
     }
 
     pub fn clear_recent_traffic(&self, peer_id: PeerId) {
@@ -1588,8 +1654,10 @@ impl PeerManagerCore {
     }
 
     pub fn gc_recent_traffic(&self) {
+        let priority = self.transport_priority();
         self.recent_traffic.gc(Instant::now(), |peer_id| {
             self.has_directly_connected_conn(peer_id)
+                && !self.peer_needs_priority_upgrade(peer_id, &priority)
         });
     }
 
@@ -2042,7 +2110,16 @@ impl PeerConnectionAdmission {
                 peer,
             )
             .await?;
-            self.recent_traffic.clear(peer_id);
+            let priority = crate::connectivity::transport_priority::TransportPriority::parse(
+                &self.context.flags().transport_priority,
+            );
+            let still_needs_upgrade = self
+                .peers
+                .get_peer_by_id(peer_id)
+                .is_some_and(|p| p.needs_priority_upgrade(&priority));
+            if !still_needs_upgrade {
+                self.recent_traffic.clear(peer_id);
+            }
         } else {
             self.foreign_network_client.add_new_peer_conn(peer).await?;
         }
@@ -2158,7 +2235,17 @@ impl PeerConnectionAdmission {
             .await
             {
                 Ok(peer_id) => {
-                    self.recent_traffic.clear(peer_id);
+                    let priority =
+                        crate::connectivity::transport_priority::TransportPriority::parse(
+                            &self.context.flags().transport_priority,
+                        );
+                    let still_needs_upgrade = self
+                        .peers
+                        .get_peer_by_id(peer_id)
+                        .is_some_and(|p| p.needs_priority_upgrade(&priority));
+                    if !still_needs_upgrade {
+                        self.recent_traffic.clear(peer_id);
+                    }
                     Ok(())
                 }
                 Err(err) => Err(err),
@@ -2232,15 +2319,38 @@ impl RecentTrafficTracker {
         dst_peer_id: PeerId,
         disable_p2p: bool,
         lazy_p2p: bool,
-        mut has_directly_connected_conn: F,
+        has_directly_connected_conn: F,
     ) where
         F: FnMut(PeerId) -> bool,
     {
-        if dst_peer_id == self.my_peer_id {
+        self.mark_with_upgrade(
+            dst_peer_id,
+            disable_p2p,
+            lazy_p2p,
+            has_directly_connected_conn,
+            |_| false,
+        );
+    }
+
+    pub fn mark_with_upgrade<F, U>(
+        &self,
+        dst_peer_id: PeerId,
+        disable_p2p: bool,
+        lazy_p2p: bool,
+        mut has_directly_connected_conn: F,
+        mut needs_priority_upgrade: U,
+    ) where
+        F: FnMut(PeerId) -> bool,
+        U: FnMut(PeerId) -> bool,
+    {
+        if dst_peer_id == self.my_peer_id || disable_p2p {
             return;
         }
 
-        if disable_p2p || !lazy_p2p || has_directly_connected_conn(dst_peer_id) {
+        let has_direct = has_directly_connected_conn(dst_peer_id);
+        let track_for_lazy = lazy_p2p && !has_direct;
+        let track_for_upgrade = has_direct && needs_priority_upgrade(dst_peer_id);
+        if !track_for_lazy && !track_for_upgrade {
             return;
         }
 
@@ -2265,6 +2375,10 @@ impl RecentTrafficTracker {
             return false;
         }
 
+        self.has_any(peer_id, now)
+    }
+
+    pub fn has_any(&self, peer_id: PeerId, now: Instant) -> bool {
         self.recent_have_traffic
             .get(&peer_id)
             .map(|last_seen| now.saturating_duration_since(*last_seen) <= RECENT_HAVE_TRAFFIC_TTL)
@@ -2355,11 +2469,16 @@ impl PeerMaintenanceTasks {
         let recent_traffic = self.recent_traffic.clone();
         let peers = self.peer_map.clone();
         let foreign_network_client = self.foreign_network_client.clone();
+        let context = self.context.clone();
         tasks.lock().await.spawn(async move {
             loop {
+                let priority = crate::connectivity::transport_priority::TransportPriority::parse(
+                    &context.flags().transport_priority,
+                );
                 recent_traffic.gc(Instant::now(), |peer_id| {
                     if let Some(peer) = peers.get_peer_by_id(peer_id) {
                         peer.has_directly_connected_conn()
+                            && !peer.needs_priority_upgrade(&priority)
                     } else {
                         foreign_network_client.get_peer_map().has_peer(peer_id)
                     }
@@ -2537,11 +2656,19 @@ impl PeerOutboundPacketRouter {
         dst_peer_id: PeerId,
         packet_policy: PeerPacketPolicy,
     ) {
-        self.recent_traffic.mark(
+        let priority = crate::connectivity::transport_priority::TransportPriority::parse(
+            &self.context.flags().transport_priority,
+        );
+        self.recent_traffic.mark_with_upgrade(
             dst_peer_id,
             packet_policy.disable_p2p,
             packet_policy.lazy_p2p,
             |peer_id| self.has_directly_connected_conn(peer_id),
+            |peer_id| {
+                self.peers
+                    .get_peer_by_id(peer_id)
+                    .is_some_and(|peer| peer.needs_priority_upgrade(&priority))
+            },
         );
     }
 
@@ -2657,20 +2784,20 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-        )
-        .await?;
+        let compressor = DefaultCompressor {};
+        compressor
+            .compress(&mut msg, self.data_compress_algo)
+            .await
+            .with_context(|| "compress failed")?;
+
+        let deferred_encryptor = (!self.is_secure_mode_enabled).then_some(self.encryptor.as_ref());
 
         self.counters
             .compress_tx_bytes_after
             .add(msg.buf_len() as u64);
 
         let msg_len = msg.buf_len() as u64;
-        let result = send_msg_internal(
+        let result = send_msg_internal_with_encryptor(
             self.peers.as_ref(),
             &self.foreign_network_client,
             &self.relay_peer_map,
@@ -2678,6 +2805,7 @@ impl PeerOutboundPacketRouter {
             msg,
             dst_peer_id,
             packet_policy.p2p_only,
+            deferred_encryptor,
         )
         .await;
         if result.is_ok() {
@@ -2855,13 +2983,13 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-        )
-        .await?;
+        let compressor = DefaultCompressor {};
+        compressor
+            .compress(&mut msg, self.data_compress_algo)
+            .await
+            .with_context(|| "compress failed")?;
+
+        let deferred_encryptor = (!self.is_secure_mode_enabled).then_some(self.encryptor.as_ref());
 
         self.counters
             .compress_tx_bytes_after
@@ -2908,7 +3036,7 @@ impl PeerOutboundPacketRouter {
             self.counters.self_tx_bytes.add(msg.buf_len() as u64);
             self.counters.self_tx_packets.inc();
 
-            if let Err(e) = send_msg_internal(
+            if let Err(e) = send_msg_internal_with_encryptor(
                 self.peers.as_ref(),
                 &self.foreign_network_client,
                 &self.relay_peer_map,
@@ -2916,6 +3044,7 @@ impl PeerOutboundPacketRouter {
                 msg,
                 *peer_id,
                 packet_policy.p2p_only,
+                deferred_encryptor,
             )
             .await
             {
@@ -3206,21 +3335,44 @@ impl PeerPacketRouter {
             }
         } else {
             for packet in ret.into_batch() {
-                self.handle_local_packet(packet).await;
+                self.handle_local_packet(packet, ingress).await;
             }
         }
     }
 
-    async fn handle_local_packet(&self, mut ret: ZCPacket) {
+    async fn handle_local_packet(&self, mut ret: ZCPacket, ingress: PeerPacketIngress) {
         let buf_len = ret.buf_len();
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
         let from_peer_id = header.from_peer_id.get();
+        let to_peer_id = header.to_peer_id.get();
+        let forward_counter = header.forward_counter;
         let is_encrypted = header.is_encrypted();
         if packet_type == PacketType::RelayHandshake as u8
             || packet_type == PacketType::RelayHandshakeAck as u8
         {
             let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
+            return;
+        }
+        if packet_type == PacketType::Data as u8
+            && !is_encrypted
+            && !can_accept_unencrypted_local_data(
+                self.my_peer_id,
+                from_peer_id,
+                to_peer_id,
+                forward_counter,
+                ingress,
+                self.context.flags().enable_encryption,
+                self.secure_mode_enabled,
+            )
+        {
+            tracing::warn!(
+                ?from_peer_id,
+                ?to_peer_id,
+                ?ingress,
+                forward_counter,
+                "dropping unencrypted Data packet because encryption is enabled without 1-hop TLS transport auth"
+            );
             return;
         }
         if !self.secure_mode_enabled {
@@ -3539,6 +3691,54 @@ impl RouteInterface for PeerManagerRouteInterface {
     }
 }
 
+pub(crate) fn can_accept_unencrypted_local_data(
+    my_peer_id: PeerId,
+    from_peer_id: PeerId,
+    to_peer_id: PeerId,
+    forward_counter: u8,
+    ingress: PeerPacketIngress,
+    enable_encryption: bool,
+    secure_mode_enabled: bool,
+) -> bool {
+    let local_loopback = matches!(ingress, PeerPacketIngress::Local) && from_peer_id == my_peer_id;
+    if secure_mode_enabled {
+        local_loopback
+            || matches!(
+                ingress,
+                PeerPacketIngress::Peer { peer_id, .. }
+                    if peer_id == from_peer_id && to_peer_id == my_peer_id
+            )
+    } else if enable_encryption {
+        local_loopback
+            || (ingress.is_transport_authenticated_direct_from(from_peer_id)
+                && to_peer_id == my_peer_id
+                && forward_counter <= 1)
+    } else {
+        true
+    }
+}
+
+fn ensure_batch_encrypted(
+    msg: &mut ZCPacket,
+    deferred_encryptor: Option<&dyn Encryptor>,
+) -> Result<(), Error> {
+    let Some(encryptor) = deferred_encryptor else {
+        return Ok(());
+    };
+    msg.try_for_each_packet_mut(|packet| {
+        if packet
+            .peer_manager_header()
+            .is_some_and(|hdr| !hdr.is_encrypted())
+        {
+            encryptor.encrypt(packet)
+        } else {
+            Ok(())
+        }
+    })
+    .with_context(|| "encrypt failed")
+    .map_err(Into::into)
+}
+
 pub(crate) async fn send_msg_internal(
     peers: &PeerMap,
     foreign_network_client: &Arc<ForeignNetworkClient>,
@@ -3548,10 +3748,33 @@ pub(crate) async fn send_msg_internal(
     dst_peer_id: PeerId,
     p2p_only: bool,
 ) -> Result<(), Error> {
+    send_msg_internal_with_encryptor(
+        peers,
+        foreign_network_client,
+        relay_peer_map,
+        direct_tx_metrics,
+        msg,
+        dst_peer_id,
+        p2p_only,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_msg_internal_with_encryptor(
+    peers: &PeerMap,
+    foreign_network_client: &Arc<ForeignNetworkClient>,
+    relay_peer_map: &Arc<RelayPeerMap>,
+    direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
+    mut msg: ZCPacket,
+    dst_peer_id: PeerId,
+    p2p_only: bool,
+    deferred_encryptor: Option<&dyn Encryptor>,
+) -> Result<(), Error> {
     let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
     let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
-    let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
     let latency_first_gateway = if is_latency_first {
         peers
@@ -3561,14 +3784,20 @@ pub(crate) async fn send_msg_internal(
     } else {
         None
     };
+    let mut msg_len = msg.batch_buf_len() as u64;
     let send_result = async {
         if let Some(gateway) = latency_first_gateway
             && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
         {
+            ensure_batch_encrypted(&mut msg, deferred_encryptor)?;
+            msg_len = msg.batch_buf_len() as u64;
             return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
         }
-        let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
-            match peer.try_send_msg(msg).await? {
+        let mut msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+            match peer
+                .try_send_msg_with_encryptor(msg, deferred_encryptor)
+                .await?
+            {
                 None => return Ok(()),
                 Some(_) if p2p_only => {
                     return Err(Error::PeerNoConnectionError(dst_peer_id));
@@ -3578,6 +3807,8 @@ pub(crate) async fn send_msg_internal(
         } else {
             msg
         };
+        ensure_batch_encrypted(&mut msg, deferred_encryptor)?;
+        msg_len = msg.batch_buf_len() as u64;
         if peers.is_self(dst_peer_id) {
             peers.send_msg_directly(msg, dst_peer_id).await
         } else if foreign_network_client.has_next_hop(dst_peer_id) {
@@ -4834,6 +5065,7 @@ mod tests {
                 peer_id: 2,
                 conn_id: PeerConnId::new_v4(),
                 origin,
+                transport_authenticated_aead: false,
             };
 
             assert!(should_drop_relay_data(
@@ -4853,11 +5085,13 @@ mod tests {
             peer_id: 2,
             conn_id: PeerConnId::new_v4(),
             origin: PeerConnectionOrigin::Attached,
+            transport_authenticated_aead: false,
         };
         let network_ingress = PeerPacketIngress::Peer {
             peer_id: 2,
             conn_id: PeerConnId::new_v4(),
             origin: PeerConnectionOrigin::Listener,
+            transport_authenticated_aead: false,
         };
 
         assert!(!should_drop_relay_data(

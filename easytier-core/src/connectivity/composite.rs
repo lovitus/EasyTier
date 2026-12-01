@@ -138,11 +138,23 @@ pub trait ConnectorRuntime: VirtualTcpSocketFactory + Send + Sync + 'static {
 ///
 /// Socket creation, route probing and host interface I/O are deliberately
 /// absent; those belong to the process-wide [`ConnectorRuntime`].
+#[async_trait]
 pub trait ConnectorEnvironment: Send + Sync + 'static {
     fn socket_context(&self) -> SocketContext;
 
     fn mapped_listeners(&self) -> Vec<Url>;
     fn is_local_ip(&self, ip: &IpAddr) -> bool;
+
+    fn supports_external_tunnel(&self, _scheme: &str) -> bool {
+        false
+    }
+
+    async fn connect_external_tunnel(
+        &self,
+        _url: &Url,
+    ) -> anyhow::Result<Option<Box<dyn crate::tunnel::Tunnel>>> {
+        Ok(None)
+    }
 }
 
 /// Deep adapter that combines one socket runtime with one instance environment.
@@ -219,13 +231,17 @@ where
     E: ConnectorEnvironment,
 {
     fn supports_external_tunnel(&self, scheme: &str) -> bool {
-        self.sockets.supports_external_tunnel(scheme)
+        self.environment.supports_external_tunnel(scheme)
+            || self.sockets.supports_external_tunnel(scheme)
     }
 
     async fn connect_external_tunnel(
         &self,
         url: &Url,
     ) -> anyhow::Result<Option<Box<dyn crate::tunnel::Tunnel>>> {
+        if let Some(tunnel) = self.environment.connect_external_tunnel(url).await? {
+            return Ok(Some(tunnel));
+        }
         self.sockets.connect_external_tunnel(url).await
     }
 

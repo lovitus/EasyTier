@@ -435,6 +435,7 @@ pub(crate) async fn connect_with_etq1(
 //endregion
 
 const QUIC_ACCEPT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIC_MAX_FRAME_SIZE: usize = 65_536;
 
 struct ConnWrapper {
     conn: Connection,
@@ -479,7 +480,11 @@ pub(crate) async fn upgrade_connected(
         ),
     };
     Ok(Box::new(TunnelWrapper::new(
-        FramedReader::new_with_associate_data(read, 4500, Some(Box::new(connection.clone()))),
+        FramedReader::new_with_associate_data(
+            read,
+            QUIC_MAX_FRAME_SIZE,
+            Some(Box::new(connection.clone())),
+        ),
         FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
         Some(info),
     )))
@@ -524,7 +529,11 @@ async fn finish_quic_session_tunnel(
         resolved_remote_addr: Some(remote_url.into()),
     };
     Ok(Box::new(TunnelWrapper::new(
-        FramedReader::new_with_associate_data(read, 2000, Some(Box::new(connection.clone()))),
+        FramedReader::new_with_associate_data(
+            read,
+            QUIC_MAX_FRAME_SIZE,
+            Some(Box::new(connection.clone())),
+        ),
         FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
         Some(info),
     )))
@@ -776,20 +785,16 @@ mod tests {
             first_connection.close(0u32.into(), b"first connection done");
 
             let echo_task = tokio::spawn(_tunnel_echo_server(second_server, false));
-            let mut recv = FramedReader::new(second_read, 4500);
+            let mut recv = FramedReader::new(second_read, QUIC_MAX_FRAME_SIZE);
             let ready = recv.next().await.unwrap().unwrap();
             assert_eq!(ready.payload(), b"second QUIC connection ready".as_slice());
+            let large_payload = vec![0x5Au8; 8_192];
             second_send
-                .send(ZCPacket::new_with_payload(
-                    b"second QUIC connection after first closed",
-                ))
+                .send(ZCPacket::new_with_payload(&large_payload))
                 .await
                 .unwrap();
             let packet = recv.next().await.unwrap().unwrap();
-            assert_eq!(
-                packet.payload(),
-                b"second QUIC connection after first closed".as_slice()
-            );
+            assert_eq!(packet.payload(), large_payload.as_slice());
             let _ = second_send.close().await;
             echo_task.await.unwrap();
             second_connection.close(0u32.into(), b"second connection done");

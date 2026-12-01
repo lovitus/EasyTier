@@ -6,7 +6,7 @@ on:
       sign_windows:
         description: Submit Windows artifacts for SignPath test signing
         type: boolean
-        default: true
+        default: false
   push:
     branches: [ "develop", "main", "releases/**" ]
   pull_request:
