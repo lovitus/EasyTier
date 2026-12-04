@@ -57,6 +57,7 @@ const SERVER_REPLY_FIXED_LEN: usize = SERVER_REPLY_HEADER.len() + CLIENT_AUTH_BO
 /// RFC 9114 / RFC 9204 compliant HTTP/3 `404 Not Found` response emitted on bidirectional Stream 0:
 /// - `HEADERS` (`0x01`, QPACK static `:status=404` `[0xdb]`, `content-type=text/plain;charset=utf-8` `[0xf4]`)
 /// - `DATA` (`0x00`, `"404 page not found\n"`)
+///
 /// Note: `SETTINGS` (`0x04`) is emitted exclusively on unidirectional Control Stream (`0x00`).
 pub const H3_DECOY_404_BODY: &[u8] = b"404 page not found\n";
 pub const H3_DECOY_404_RESPONSE: [u8; 27] = [

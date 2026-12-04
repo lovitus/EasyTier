@@ -3283,6 +3283,8 @@ impl PeerPacketRouter {
                 if packet_type == PacketType::Data as u8
                     || packet_type == PacketType::KcpSrc as u8
                     || packet_type == PacketType::KcpDst as u8
+                    || packet_type == PacketType::QuicSrc as u8
+                    || packet_type == PacketType::QuicDst as u8
                 {
                     let _ = try_compress_and_encrypt(
                         self.compress_algo,
@@ -3355,9 +3357,36 @@ impl PeerPacketRouter {
             let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
             return;
         }
-        if is_encrypted_payload_packet_type(packet_type)
-            && !is_encrypted
-            && !can_accept_unencrypted_local_packet(
+        if is_encrypted_payload_packet_type(packet_type) && !is_encrypted {
+            let allow_unencrypted_foreign_rpc = if is_peer_rpc_packet_type(packet_type) {
+                let ingress_from_foreign_client = matches!(
+                    ingress,
+                    PeerPacketIngress::Peer { peer_id, .. }
+                        if self.foreign_client.has_next_hop(peer_id)
+                );
+                if self.secure_mode_enabled {
+                    self.foreign_client.has_next_hop(from_peer_id)
+                        || self
+                            .peers
+                            .get_route_peer_info(from_peer_id)
+                            .await
+                            .and_then(|info| info.feature_flag.map(|flag| flag.is_public_server))
+                            .unwrap_or(
+                                ingress_from_foreign_client && !self.peers.has_peer(from_peer_id),
+                            )
+                } else {
+                    ingress_from_foreign_client
+                        || self
+                            .peers
+                            .get_route_peer_info(from_peer_id)
+                            .await
+                            .and_then(|info| info.feature_flag.map(|flag| flag.is_public_server))
+                            .unwrap_or(!self.peers.has_peer(from_peer_id))
+                }
+            } else {
+                false
+            };
+            if !can_accept_unencrypted_local_packet(
                 packet_type,
                 self.my_peer_id,
                 from_peer_id,
@@ -3366,17 +3395,18 @@ impl PeerPacketRouter {
                 ingress,
                 self.context.flags().enable_encryption,
                 self.secure_mode_enabled,
-            )
-        {
-            tracing::warn!(
-                packet_type,
-                ?from_peer_id,
-                ?to_peer_id,
-                ?ingress,
-                forward_counter,
-                "dropping unencrypted local packet because encryption is required"
-            );
-            return;
+                allow_unencrypted_foreign_rpc,
+            ) {
+                tracing::warn!(
+                    packet_type,
+                    ?from_peer_id,
+                    ?to_peer_id,
+                    ?ingress,
+                    forward_counter,
+                    "dropping unencrypted local packet because encryption is required"
+                );
+                return;
+            }
         }
         if !self.secure_mode_enabled {
             if let Err(e) = self.encryptor.decrypt(&mut ret) {
@@ -3694,18 +3724,22 @@ impl RouteInterface for PeerManagerRouteInterface {
     }
 }
 
+pub(crate) fn is_peer_rpc_packet_type(packet_type: u8) -> bool {
+    packet_type == PacketType::TaRpc as u8
+        || packet_type == PacketType::RpcReq as u8
+        || packet_type == PacketType::RpcResp as u8
+}
+
 pub(crate) fn is_encrypted_payload_packet_type(packet_type: u8) -> bool {
-    matches!(
-        packet_type,
-        x if x == PacketType::Data as u8
-            || x == PacketType::TaRpc as u8
-            || x == PacketType::RpcReq as u8
-            || x == PacketType::RpcResp as u8
-            || x == PacketType::KcpSrc as u8
-            || x == PacketType::KcpDst as u8
-            || x == PacketType::QuicSrc as u8
-            || x == PacketType::QuicDst as u8
-    )
+    is_peer_rpc_packet_type(packet_type)
+        || matches!(
+            packet_type,
+            x if x == PacketType::Data as u8
+                || x == PacketType::KcpSrc as u8
+                || x == PacketType::KcpDst as u8
+                || x == PacketType::QuicSrc as u8
+                || x == PacketType::QuicDst as u8
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3718,6 +3752,7 @@ pub(crate) fn can_accept_unencrypted_local_packet(
     ingress: PeerPacketIngress,
     enable_encryption: bool,
     secure_mode_enabled: bool,
+    allow_unencrypted_foreign_rpc: bool,
 ) -> bool {
     if packet_type == PacketType::Data as u8 {
         return can_accept_unencrypted_local_data(
@@ -3729,6 +3764,12 @@ pub(crate) fn can_accept_unencrypted_local_packet(
             enable_encryption,
             secure_mode_enabled,
         );
+    }
+    if allow_unencrypted_foreign_rpc
+        && is_peer_rpc_packet_type(packet_type)
+        && to_peer_id == my_peer_id
+    {
+        return true;
     }
     let local_loopback = matches!(ingress, PeerPacketIngress::Local) && from_peer_id == my_peer_id;
     if secure_mode_enabled {

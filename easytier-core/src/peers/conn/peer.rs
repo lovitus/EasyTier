@@ -1248,8 +1248,55 @@ mod tests {
                     auth_ingress,
                     true,
                     false,
+                    false,
                 ),
                 "{pkt_type:?} must retain inner encryption under PSK enable_encryption"
+            );
+        }
+
+        // Foreign / zero-knowledge public-server RPCs may arrive unencrypted, while wrapped proxy
+        // packets (KCP/QUIC) and non-transport-authenticated Data must still be rejected.
+        let foreign_ingress = crate::peers::PeerPacketIngress::Peer {
+            peer_id: 77,
+            conn_id: uuid::Uuid::from_u128(3),
+            origin: PeerConnectionOrigin::Direct,
+            transport_authenticated_aead: false,
+        };
+        for rpc_type in [PacketType::TaRpc, PacketType::RpcReq, PacketType::RpcResp] {
+            assert!(
+                crate::peers::peer_manager::can_accept_unencrypted_local_packet(
+                    rpc_type as u8,
+                    2,
+                    77,
+                    2,
+                    1,
+                    foreign_ingress,
+                    true,
+                    false,
+                    true,
+                )
+            );
+        }
+        for data_or_proxy_type in [
+            PacketType::Data,
+            PacketType::KcpSrc,
+            PacketType::KcpDst,
+            PacketType::QuicSrc,
+            PacketType::QuicDst,
+        ] {
+            assert!(
+                !crate::peers::peer_manager::can_accept_unencrypted_local_packet(
+                    data_or_proxy_type as u8,
+                    2,
+                    77,
+                    2,
+                    1,
+                    foreign_ingress,
+                    true,
+                    false,
+                    true,
+                ),
+                "{data_or_proxy_type:?} must never bypass encryption via foreign RPC allowance"
             );
         }
 
@@ -1270,6 +1317,7 @@ mod tests {
                 relayed_ingress,
                 true,
                 true,
+                false,
             )
         );
     }

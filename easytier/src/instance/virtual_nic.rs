@@ -74,11 +74,9 @@ pub(crate) fn is_tun_unavailable_io_error(err: &io::Error) -> bool {
 #[cfg(any(not(mobile), test))]
 pub(crate) fn is_tun_unavailable_error(err: &Error) -> bool {
     match err {
-        Error::IOError(io_err) => is_tun_unavailable_io_error(io_err),
-        Error::TunError(tun_err) => match tun_err {
-            tun::Error::Io(io_err) => is_tun_unavailable_io_error(io_err),
-            _ => false,
-        },
+        Error::IOError(io_err) | Error::TunError(tun::Error::Io(io_err)) => {
+            is_tun_unavailable_io_error(io_err)
+        }
         Error::AnyhowError(anyhow_err) => anyhow_err
             .chain()
             .filter_map(|cause| cause.downcast_ref::<io::Error>())
