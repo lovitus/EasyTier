@@ -93,7 +93,7 @@ jobs:
             OS: ubuntu-24.04
             FEATURES: jemalloc
           - TARGET: aarch64-apple-darwin
-            OS: macos-latest
+            OS: macos-15-intel
             FEATURES: jemalloc
           - TARGET: x86_64-pc-windows-msvc
             OS: windows-latest
@@ -191,10 +191,10 @@ jobs:
             BSD_VERSION: 13.2
 
           - TARGET: x86_64-apple-darwin
-            OS: macos-latest
+            OS: macos-15-intel
             ARTIFACT_NAME: macos-x86_64
           - TARGET: aarch64-apple-darwin
-            OS: macos-latest
+            OS: macos-15-intel
             ARTIFACT_NAME: macos-aarch64
 
           - TARGET: x86_64-pc-windows-msvc
