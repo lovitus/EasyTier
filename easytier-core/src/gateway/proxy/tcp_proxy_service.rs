@@ -318,15 +318,18 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         let peer_manager = self.peer_manager.clone();
         let _ = spawn_tcp_proxy_task(&self.lifecycle, generation, &self.tasks, async move {
             while let Some(data) = output_rx.recv().await {
-                tracing::trace!(?data, "receive from smoltcp stack and send to peer manager");
-                let dst = match output_dst_ip(&data) {
+                let packet = ZCPacket::new_from_buf(data, crate::packet::ZCPacketType::NIC);
+                tracing::trace!(
+                    ?packet,
+                    "receive from smoltcp stack and send to peer manager"
+                );
+                let dst = match output_dst_ip(packet.payload()) {
                     Ok(dst) => dst,
                     Err(err) => {
-                        tracing::error!(?err, ?data, "invalid smoltcp output packet");
+                        tracing::error!(?err, ?packet, "invalid smoltcp output packet");
                         continue;
                     }
                 };
-                let packet = ZCPacket::new_with_payload(&data);
                 if let Err(err) = peer_manager.send_msg_by_ip(packet, dst, false).await {
                     tracing::error!(?err, "send to peer failed in smoltcp sender");
                 }
@@ -520,7 +523,7 @@ async fn copy_bidirectional(
 ) -> Result<(), ProxyRuntimeError> {
     // Forward EOF to the opposite writer while continuing to relay its reply.
     // Returning on the first EOF would discard responses to half-closed requests.
-    tokio::io::copy_bidirectional(src, dst).await?;
+    tokio::io::copy_bidirectional_with_sizes(src, dst, 65_536, 65_536).await?;
     Ok(())
 }
 

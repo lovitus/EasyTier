@@ -39,6 +39,8 @@
 ### Network Optimization
 
 - 📊 **UDP Loss Resistance**: KCP/QUIC proxy optimizes latency and bandwidth in high packet loss environments  
+- 🛡️ **Anti-DPI `quic-hy2://` Transport**: Optional HTTP/3 TLS 1.3 (`ALPN="h3"`, RFC 9114 `404` active-probe decoy) & zero-alloc 8-byte Salamander GSO/GRO obfuscation (`--transport-priority`)  
+- 🧦 **Single-Binary High-BDP `SOCKS5`**: RFC 1929 auth + RFC 1928 `UDP ASSOCIATE`, `1 MiB` `smoltcp` Cubic windows, automatic `--no-tun` fallback in unprivileged containers, and clean chaining with external Clash/Mihomo/`sing-box`  
 - 🔧 **Web Management**: Easy configuration and monitoring through web interface  
 - 🛠️ **Zero Config**: Simple deployment with statically linked executables  
 
@@ -291,6 +293,31 @@ To run a public shared node:
 # No need to specify IPv4 address for public shared nodes
 sudo easytier-core --network-name mysharednode --network-secret mysharednode
 ```
+
+#### Anti-DPI `quic-hy2://`, Transport Priority & External Proxy (`SOCKS5`) Chaining
+
+EasyTier `v4` remains 100% wire-compatible with upstream `-l 11010` deployments by default while offering explicit `quic-hy2://` listeners (default port `11014`), scope-aware `--transport-priority`, and standard single-binary `SOCKS5` (`CONNECT` + RFC 1929 auth + `UDP ASSOCIATE`) for unprivileged containers and external proxy routers (`Mihomo` / `Clash`, `sing-box`):
+
+```bash
+# Node A (Exit / Server on 203.0.113.10): listen on vanilla 11010 + stealth quic-hy2 11014
+sudo easytier-core \
+  --network-name corp-mesh --network-secret strong-secret \
+  -i 10.144.144.1/24 \
+  -l 11010 -l quic-hy2://0.0.0.0:11014 \
+  --stealth-sni www.cloudflare.com
+
+# Node B (Client or unprivileged LXC/Docker container): prefer quic-hy2 on WAN and expose local SOCKS5
+easytier-core \
+  --network-name corp-mesh --network-secret strong-secret \
+  -i 10.144.144.2/24 \
+  -p quic-hy2://203.0.113.10:11014?sni=www.cloudflare.com \
+  --transport-priority "wan:quic-hy2,quic,tcp;lan:udp,tcp" \
+  --socks5 127.0.0.1:1080 --socks5-auth user:password
+```
+
+- On constrained containers where `/dev/net/tun` is unavailable (`EPERM` / `ENOENT` / `ENODEV`), `easytier-core` automatically falls back to `--no-tun` user-space `smoltcp` without aborting startup.
+- Append `?stealth=salamander` (or `--stealth-mode salamander`) on `quic-hy2://` URLs when full-packet UDP obfuscation with kernel GSO/GRO offload is needed, and `--quic-tx-mbps <N>` only when explicit Brutal rate pacing is desired over default BBR.
+- Detailed `v4` benchmarks, `v3 -> v4` flag migration, and external proxy loop-prevention rules: [`docs/v4-performance-and-migration.md`](docs/v4-performance-and-migration.md) (historical pre-`v4` archive index: [`docs/archive/v3-legacy/README.md`](docs/archive/v3-legacy/README.md)).
 
 ## Related Projects
 

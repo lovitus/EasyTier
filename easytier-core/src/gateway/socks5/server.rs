@@ -690,7 +690,9 @@ where
     I: AsyncRead + AsyncWrite + Unpin,
     O: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut inbound, &mut outbound, 65_536, 65_536)
+        .await
+    {
         Ok(res) => info!("transfer closed ({}, {})", res.0, res.1),
         Err(err) => error!("transfer error: {:?}", err),
     };

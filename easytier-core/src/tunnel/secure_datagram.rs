@@ -713,6 +713,12 @@ impl SecureDatagramSession {
         if !self.is_valid() {
             return Err(anyhow!("session invalidated"));
         }
+        let is_encrypted = ciphertext_with_tail
+            .peer_manager_header()
+            .is_some_and(|hdr| hdr.is_encrypted());
+        if !is_encrypted {
+            return Err(anyhow!("unencrypted packet rejected in secure session"));
+        }
         let nonce_bytes =
             Self::parse_tail(ciphertext_with_tail.payload()).ok_or_else(|| anyhow!("no tail"))?;
         let epoch = u32::from_be_bytes(nonce_bytes[..4].try_into().unwrap());
@@ -1036,5 +1042,57 @@ mod tests {
         s.sync_root_key(SecureDatagramSession::new_root_key(), 2, 2, true);
         assert!(s.check_replay_for_test(2, 0, SecureDatagramDirection::AToB, now + 2));
         assert!(!s.check_replay_for_test(1, 1, SecureDatagramDirection::AToB, now + 3));
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
+    fn decrypt_payload_rejects_unencrypted_header_without_advancing_replay_window() {
+        use crate::packet::PacketType;
+
+        let root_key = SecureDatagramSession::new_root_key();
+        let tx = SecureDatagramSession::new(
+            root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+        let rx = SecureDatagramSession::new(
+            root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+
+        // Forge an unencrypted packet carrying a valid-looking 28-byte tail for (epoch=0, seq=0).
+        let mut forged_body = vec![0xaa; 32];
+        forged_body.extend_from_slice(&[0u8; 16]); // fake tag
+        forged_body.extend_from_slice(&0u32.to_be_bytes()); // epoch = 0
+        forged_body.extend_from_slice(&0u64.to_be_bytes()); // seq = 0
+        let mut forged = ZCPacket::new_with_payload(&forged_body);
+        forged.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        assert!(!forged.peer_manager_header().unwrap().is_encrypted());
+
+        let err = rx
+            .decrypt_payload(SecureDatagramDirection::AToB, &mut forged)
+            .expect_err("unencrypted packet must be rejected by SecureDatagramSession");
+        assert!(
+            err.to_string().contains("unencrypted"),
+            "unexpected error: {err}"
+        );
+
+        // Genuine encrypted packet at (epoch=0, seq=0) must still decrypt cleanly (replay window untouched).
+        let mut genuine = ZCPacket::new_with_payload(b"authenticated-secret-payload");
+        genuine.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        tx.encrypt_payload(SecureDatagramDirection::AToB, &mut genuine)
+            .unwrap();
+        rx.decrypt_payload(SecureDatagramDirection::AToB, &mut genuine)
+            .unwrap();
+        assert_eq!(genuine.payload(), b"authenticated-secret-payload");
     }
 }

@@ -168,6 +168,7 @@ proxy-smoltcp-stack = [
     "proxy-packet",
     "smoltcp/medium-ip",
     "smoltcp/socket-tcp",
+    "smoltcp/socket-tcp-cubic",
     "smoltcp/socket-udp",
     "smoltcp/proto-ipv6",
     "smoltcp/async",

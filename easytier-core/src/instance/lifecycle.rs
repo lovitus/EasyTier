@@ -143,7 +143,7 @@ where
             wrapped_transport.start().await?;
         }
         #[cfg(feature = "proxy-packet")]
-        if self.startup_plan.packet_proxy {
+        if self.startup_plan.packet_proxy || self.runtime_config.snapshot().services.proxy.no_tun {
             self.start_packet_proxy().await?;
         }
         if let Some(udp_hole_punch) = &self.udp_hole_punch {

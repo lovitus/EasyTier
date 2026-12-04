@@ -22,7 +22,7 @@ impl TcpPackets {
         }
     }
 
-    fn packet(&self, src_addr: Ipv4Address, repr: TcpRepr<'_>) -> Vec<u8> {
+    fn packet(&self, src_addr: Ipv4Address, repr: TcpRepr<'_>) -> bytes::BytesMut {
         let ipv4_repr = Ipv4Repr {
             src_addr,
             dst_addr: self.local_addr,
@@ -30,7 +30,7 @@ impl TcpPackets {
             payload_len: repr.buffer_len(),
             hop_limit: 64,
         };
-        let mut packet = vec![0; ipv4_repr.buffer_len() + repr.buffer_len()];
+        let mut packet = bytes::BytesMut::zeroed(ipv4_repr.buffer_len() + repr.buffer_len());
         let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut packet);
         ipv4_repr.emit(&mut ipv4_packet, &ChecksumCapabilities::default());
         repr.emit(
@@ -42,7 +42,12 @@ impl TcpPackets {
         packet
     }
 
-    pub(crate) fn syn(&self, src_addr: Ipv4Address, src_port: u16, sequence: i32) -> Vec<u8> {
+    pub(crate) fn syn(
+        &self,
+        src_addr: Ipv4Address,
+        src_port: u16,
+        sequence: i32,
+    ) -> bytes::BytesMut {
         self.packet(
             src_addr,
             TcpRepr {
@@ -68,7 +73,7 @@ impl TcpPackets {
         src_port: u16,
         sequence: TcpSeqNumber,
         ack_number: TcpSeqNumber,
-    ) -> Vec<u8> {
+    ) -> bytes::BytesMut {
         self.control(src_addr, src_port, TcpControl::None, sequence, ack_number)
     }
 
@@ -78,7 +83,7 @@ impl TcpPackets {
         src_port: u16,
         sequence: TcpSeqNumber,
         ack_number: TcpSeqNumber,
-    ) -> Vec<u8> {
+    ) -> bytes::BytesMut {
         self.control(src_addr, src_port, TcpControl::Fin, sequence, ack_number)
     }
 
@@ -89,7 +94,7 @@ impl TcpPackets {
         control: TcpControl,
         sequence: TcpSeqNumber,
         ack_number: TcpSeqNumber,
-    ) -> Vec<u8> {
+    ) -> bytes::BytesMut {
         self.packet(
             src_addr,
             TcpRepr {
@@ -117,12 +122,19 @@ pub(crate) struct TcpPacketSummary {
     pub(crate) ack_number: Option<TcpSeqNumber>,
 }
 
-pub(crate) async fn recv_tcp(receiver: &mut mpsc::Receiver<Vec<u8>>) -> TcpPacketSummary {
+pub(crate) async fn recv_tcp(receiver: &mut mpsc::Receiver<bytes::BytesMut>) -> TcpPacketSummary {
     let packet = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
         .await
         .unwrap()
         .unwrap();
-    let ipv4_packet = Ipv4Packet::new_checked(&packet).unwrap();
+    let raw = if packet.first().is_some_and(|b| (b >> 4) != 4)
+        && packet.len() > crate::packet::PAYLOAD_OFFSET_FOR_NIC_PACKET
+    {
+        &packet[crate::packet::PAYLOAD_OFFSET_FOR_NIC_PACKET..]
+    } else {
+        &packet[..]
+    };
+    let ipv4_packet = Ipv4Packet::new_checked(raw).unwrap();
     let repr = TcpRepr::parse(
         &TcpPacket::new_checked(ipv4_packet.payload()).unwrap(),
         &IpAddress::Ipv4(ipv4_packet.src_addr()),
@@ -139,7 +151,7 @@ pub(crate) async fn recv_tcp(receiver: &mut mpsc::Receiver<Vec<u8>>) -> TcpPacke
 }
 
 pub(crate) async fn recv_tcp_for_port(
-    receiver: &mut mpsc::Receiver<Vec<u8>>,
+    receiver: &mut mpsc::Receiver<bytes::BytesMut>,
     dst_port: u16,
 ) -> TcpPacketSummary {
     loop {

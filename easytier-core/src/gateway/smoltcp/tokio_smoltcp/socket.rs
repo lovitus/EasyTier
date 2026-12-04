@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub(super) const TCP_LISTENER_MAX_PENDING: usize = 16;
+pub(super) const TCP_LISTENER_MAX_PENDING: usize = 8;
 
 /// A TCP socket server, listening for connections.
 ///
@@ -362,8 +362,8 @@ mod tests {
 
     type TestNet = (
         Net,
-        tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
-        tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
+        tokio::sync::mpsc::Receiver<bytes::BytesMut>,
     );
 
     fn test_net() -> TestNet {
@@ -384,8 +384,8 @@ mod tests {
     }
 
     async fn begin_handshake(
-        ingress: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
-        egress: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        ingress: &tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
+        egress: &mut tokio::sync::mpsc::Receiver<bytes::BytesMut>,
         client_addr: Ipv4Address,
         client_port: u16,
         client_sequence: i32,
@@ -400,7 +400,7 @@ mod tests {
     }
 
     async fn finish_handshake(
-        ingress: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+        ingress: &tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
         client_addr: Ipv4Address,
         client_port: u16,
         client_sequence: i32,
@@ -428,8 +428,8 @@ mod tests {
 
     async fn connected_stream(
         net: &Net,
-        ingress: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
-        egress: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        ingress: &tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
+        egress: &mut tokio::sync::mpsc::Receiver<bytes::BytesMut>,
     ) -> TcpStream {
         let mut listener = net
             .tcp_bind("10.126.126.1:34569".parse().unwrap())

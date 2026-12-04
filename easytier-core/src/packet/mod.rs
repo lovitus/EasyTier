@@ -470,7 +470,7 @@ pub enum ZCPacketType {
     DummyTunnel,
 }
 
-const PAYLOAD_OFFSET_FOR_NIC_PACKET: usize = max(
+pub(crate) const PAYLOAD_OFFSET_FOR_NIC_PACKET: usize = max(
     max(TCP_TUNNEL_HEADER_SIZE, UDP_TUNNEL_HEADER_SIZE),
     WG_TUNNEL_HEADER_SIZE,
 ) + PEER_MANAGER_HEADER_SIZE;

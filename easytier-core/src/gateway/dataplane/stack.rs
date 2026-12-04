@@ -13,8 +13,10 @@ use tokio::{
 
 use crate::{
     foundation::task::reap_joinset_background,
-    gateway::smoltcp::{BufferSize, Net, NetConfig, channel_device},
-    packet::ZCPacket,
+    gateway::smoltcp::{
+        BufferSize, DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE, Net, NetConfig, channel_device,
+    },
+    packet::{PAYLOAD_OFFSET_FOR_NIC_PACKET, ZCPacket, ZCPacketType},
     peers::peer_manager::PeerManagerCore,
 };
 
@@ -45,7 +47,7 @@ impl SmoltcpPlane {
             let mut packet_recv = packet_recv.lock().await;
             while let Some(packet) = packet_recv.recv().await {
                 tracing::trace!(?packet, "deliver peer packet to smoltcp");
-                if let Err(error) = stack_sink.send(Ok(packet.payload().to_vec())).await {
+                if let Err(error) = stack_sink.send(Ok(packet.payload_bytes())).await {
                     tracing::error!(?error, "deliver peer packet to smoltcp failed");
                 }
             }
@@ -54,8 +56,9 @@ impl SmoltcpPlane {
 
         forward_tasks.spawn(async move {
             while let Some(data) = stack_stream.recv().await {
-                let Ok(ipv4) = Ipv4Packet::new_checked(&data) else {
-                    tracing::error!(?data, "smoltcp emitted a non-IPv4 packet");
+                let packet = ZCPacket::new_from_buf(data, ZCPacketType::NIC);
+                let Ok(ipv4) = Ipv4Packet::new_checked(packet.payload()) else {
+                    tracing::error!(?packet, "smoltcp emitted a non-IPv4 packet");
                     continue;
                 };
                 let destination = ipv4.dst_addr();
@@ -64,11 +67,7 @@ impl SmoltcpPlane {
                     return;
                 };
                 if let Err(error) = peer_manager
-                    .send_msg_by_ip(
-                        ZCPacket::new_with_payload(&data),
-                        IpAddr::V4(destination),
-                        false,
-                    )
+                    .send_msg_by_ip(packet, IpAddr::V4(destination), false)
                     .await
                 {
                     tracing::error!(?error, "deliver smoltcp packet to peer failed");
@@ -95,14 +94,15 @@ impl SmoltcpPlane {
                         .expect("validated IPv4 address"),
                 ],
                 Some(BufferSize {
-                    tcp_rx_size: 1024 * 128,
-                    tcp_tx_size: 1024 * 128,
-                    udp_rx_size: 1024 * 128,
-                    udp_tx_size: 1024 * 128,
-                    udp_rx_meta_size: 128,
-                    udp_tx_meta_size: 128,
+                    tcp_rx_size: DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE,
+                    tcp_tx_size: DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE,
+                    udp_rx_size: 1024 * 256,
+                    udp_tx_size: 1024 * 256,
+                    udp_rx_meta_size: 256,
+                    udp_tx_meta_size: 256,
                 }),
-            ),
+            )
+            .with_tx_headroom(PAYLOAD_OFFSET_FOR_NIC_PACKET),
         );
 
         let forward_tasks = Arc::new(std::sync::Mutex::new(forward_tasks));

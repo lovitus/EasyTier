@@ -3355,9 +3355,10 @@ impl PeerPacketRouter {
             let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
             return;
         }
-        if packet_type == PacketType::Data as u8
+        if is_encrypted_payload_packet_type(packet_type)
             && !is_encrypted
-            && !can_accept_unencrypted_local_data(
+            && !can_accept_unencrypted_local_packet(
+                packet_type,
                 self.my_peer_id,
                 from_peer_id,
                 to_peer_id,
@@ -3368,11 +3369,12 @@ impl PeerPacketRouter {
             )
         {
             tracing::warn!(
+                packet_type,
                 ?from_peer_id,
                 ?to_peer_id,
                 ?ingress,
                 forward_counter,
-                "dropping unencrypted Data packet because encryption is enabled without 1-hop TLS transport auth"
+                "dropping unencrypted local packet because encryption is required"
             );
             return;
         }
@@ -3689,6 +3691,56 @@ impl RouteInterface for PeerManagerRouteInterface {
             );
         }
         ret
+    }
+}
+
+pub(crate) fn is_encrypted_payload_packet_type(packet_type: u8) -> bool {
+    matches!(
+        packet_type,
+        x if x == PacketType::Data as u8
+            || x == PacketType::TaRpc as u8
+            || x == PacketType::RpcReq as u8
+            || x == PacketType::RpcResp as u8
+            || x == PacketType::KcpSrc as u8
+            || x == PacketType::KcpDst as u8
+            || x == PacketType::QuicSrc as u8
+            || x == PacketType::QuicDst as u8
+    )
+}
+
+pub(crate) fn can_accept_unencrypted_local_packet(
+    packet_type: u8,
+    my_peer_id: PeerId,
+    from_peer_id: PeerId,
+    to_peer_id: PeerId,
+    forward_counter: u8,
+    ingress: PeerPacketIngress,
+    enable_encryption: bool,
+    secure_mode_enabled: bool,
+) -> bool {
+    if packet_type == PacketType::Data as u8 {
+        return can_accept_unencrypted_local_data(
+            my_peer_id,
+            from_peer_id,
+            to_peer_id,
+            forward_counter,
+            ingress,
+            enable_encryption,
+            secure_mode_enabled,
+        );
+    }
+    let local_loopback = matches!(ingress, PeerPacketIngress::Local) && from_peer_id == my_peer_id;
+    if secure_mode_enabled {
+        local_loopback
+            || matches!(
+                ingress,
+                PeerPacketIngress::Peer { peer_id, .. }
+                    if peer_id == from_peer_id && to_peer_id == my_peer_id
+            )
+    } else if enable_encryption {
+        local_loopback
+    } else {
+        true
     }
 }
 

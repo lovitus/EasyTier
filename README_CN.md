@@ -39,6 +39,8 @@
 ### 网络优化
 
 - 📊 **UDP 丢包抗性**：KCP/QUIC 代理在高丢包环境下优化延迟和带宽
+- 🛡️ **抗审查 `quic-hy2://` 传输**：可选真实 TLS 1.3 HTTP/3（`ALPN="h3"`，RFC 9114 `404` 主动探测诱饵）与零分配 8 字节 Salamander GSO/GRO 全包混淆（支持 `--transport-priority` 作用域选路）
+- 🧦 **单二进制高带宽时延积 `SOCKS5`**：内置 RFC 1929 账密鉴权与 RFC 1928 `UDP ASSOCIATE`、`1 MiB` `smoltcp` Cubic 窗口、受限容器无 `/dev/net/tun` 自动降级 `--no-tun`，可与外部 Clash/Mihomo/`sing-box` 标准串联
 - 🔧 **Web 管理**：通过 Web 界面轻松配置和监控
 - 🛠️ **零配置**：静态链接的可执行文件，简单部署
 
@@ -290,6 +292,31 @@ sudo easytier-core --network-name mysharednode --network-secret mysharednode
 ```
 
 网络设置成功后，您可以轻松配置它以在系统启动时自动启动。请参阅 [一键注册服务指南](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) 了解如何将 EasyTier 注册为系统服务。
+
+#### `quic-hy2://` 抗干扰传输、作用域优先级与外部代理（`SOCKS5`）串联
+
+EasyTier `v4` 在默认裸 `-l 11010` 下与上游节点保持 100% 协议兼容，同时提供显式 `quic-hy2://` 监听（默认端口 `11014`）、`--transport-priority` 作用域选路，以及面向无特权容器和外部代理核心（`Mihomo` / `Clash`、`sing-box`）的标准单二进制 `SOCKS5`（`CONNECT` + RFC 1929 鉴权 + `UDP ASSOCIATE`）：
+
+```bash
+# 节点 A（公网出口/服务端 203.0.113.10）：同时监听兼容端口 11010 与抗探测 quic-hy2 端口 11014
+sudo easytier-core \
+  --network-name corp-mesh --network-secret strong-secret \
+  -i 10.144.144.1/24 \
+  -l 11010 -l quic-hy2://0.0.0.0:11014 \
+  --stealth-sni www.cloudflare.com
+
+# 节点 B（客户端或受限 LXC/Docker 容器）：WAN 优先走 quic-hy2，并暴露本地 SOCKS5 入口
+easytier-core \
+  --network-name corp-mesh --network-secret strong-secret \
+  -i 10.144.144.2/24 \
+  -p quic-hy2://203.0.113.10:11014?sni=www.cloudflare.com \
+  --transport-priority "wan:quic-hy2,quic,tcp;lan:udp,tcp" \
+  --socks5 127.0.0.1:1080 --socks5-auth user:password
+```
+
+- 在缺少 `/dev/net/tun` 权限（`EPERM` / `ENOENT` / `ENODEV`）的 LXC/Docker 容器中，`easytier-core` 会自动输出告警并平滑降级至 `--no-tun` 用户态 `smoltcp` 协议栈，无需手工改写启动脚本。
+- 如需全包 UDP 混淆并保留内核 GSO/GRO 卸载，可在 `quic-hy2://` URL 追加 `?stealth=salamander`（或 `--stealth-mode salamander`）；默认使用调优版 Quinn BBR，仅在明确运营商限速场景按需设置 `--quic-tx-mbps <N>` 启用安全版 Brutal。
+- 完整 `v4` 实测吞吐/内存对比、`v3 -> v4` 参数迁移对照及外置 TUN 防回环规范请参阅 [`docs/v4-performance-and-migration.md`](docs/v4-performance-and-migration.md)（历史 `v3` 归档索引见 [`docs/archive/v3-legacy/README.md`](docs/archive/v3-legacy/README.md)）。
 
 ## 相关项目
 

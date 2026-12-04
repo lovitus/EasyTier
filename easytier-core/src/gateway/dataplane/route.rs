@@ -20,6 +20,7 @@ pub(super) enum DataPlaneTcpRoute {
     LocalHost,
     Smoltcp,
     Kcp,
+    Quic,
     Direct,
 }
 
@@ -33,6 +34,8 @@ pub(super) struct DataPlaneTcpRouteInput {
     pub smoltcp_ready: bool,
     pub kcp_ready: bool,
     pub kcp_allowed: bool,
+    pub quic_ready: bool,
+    pub quic_allowed: bool,
 }
 
 impl DataPlaneTcpRouteInput {
@@ -47,11 +50,13 @@ impl DataPlaneTcpRouteInput {
             return Ok(DataPlaneTcpRoute::LocalHost);
         }
         if self.overlay_destination {
-            if self.transport == DataPlaneTransportPreference::PreferKcp
-                && self.kcp_ready
-                && self.kcp_allowed
-            {
-                return Ok(DataPlaneTcpRoute::Kcp);
+            if self.transport == DataPlaneTransportPreference::PreferKcp {
+                if self.kcp_ready && self.kcp_allowed {
+                    return Ok(DataPlaneTcpRoute::Kcp);
+                }
+                if self.quic_ready && self.quic_allowed {
+                    return Ok(DataPlaneTcpRoute::Quic);
+                }
             }
             return self
                 .smoltcp_ready
@@ -89,6 +94,8 @@ mod tests {
             smoltcp_ready: true,
             kcp_ready: false,
             kcp_allowed: false,
+            quic_ready: false,
+            quic_allowed: false,
         }
     }
 
@@ -137,6 +144,18 @@ mod tests {
         };
 
         assert_eq!(input.select().unwrap(), DataPlaneTcpRoute::Kcp);
+    }
+
+    #[test]
+    fn gateway_preference_selects_allowed_ready_quic_when_kcp_unavailable() {
+        let input = DataPlaneTcpRouteInput {
+            transport: DataPlaneTransportPreference::PreferKcp,
+            quic_ready: true,
+            quic_allowed: true,
+            ..overlay()
+        };
+
+        assert_eq!(input.select().unwrap(), DataPlaneTcpRoute::Quic);
     }
 
     #[test]

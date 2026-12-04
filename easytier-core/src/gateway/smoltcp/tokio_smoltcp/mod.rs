@@ -20,7 +20,7 @@ use smoltcp::{
     wire::{IpAddress, IpCidr},
 };
 pub use socket::{TcpListener, TcpStream, UdpSocket};
-pub use socket_allocator::BufferSize;
+pub use socket_allocator::{BufferSize, DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE};
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -42,6 +42,7 @@ pub struct NetConfig {
     pub ip_addr: IpCidr,
     pub gateway: Vec<IpAddress>,
     pub buffer_size: BufferSize,
+    pub tx_headroom: usize,
 }
 
 impl NetConfig {
@@ -56,7 +57,13 @@ impl NetConfig {
             ip_addr,
             gateway,
             buffer_size: buffer_size.unwrap_or_default(),
+            tx_headroom: 0,
         }
+    }
+
+    pub fn with_tx_headroom(mut self, tx_headroom: usize) -> Self {
+        self.tx_headroom = tx_headroom;
+        self
     }
 }
 
@@ -91,7 +98,8 @@ impl Net {
     }
 
     fn new2<D: device::AsyncDevice + 'static>(device: D, config: NetConfig) -> Net {
-        let mut buffer_device = BufferDevice::new(device.capabilities().clone());
+        let mut buffer_device =
+            BufferDevice::with_tx_headroom(device.capabilities().clone(), config.tx_headroom);
         let mut iface = Interface::new(config.interface_config, &mut buffer_device, Instant::now());
         let ip_addr = config.ip_addr;
         iface.update_ip_addrs(|ip_addrs| {

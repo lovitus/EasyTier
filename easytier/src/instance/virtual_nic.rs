@@ -46,6 +46,71 @@ use crate::common::ifcfg::RegistryManager;
 
 use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicMember};
 
+pub(crate) fn is_tun_unavailable_io_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        use nix::errno::Errno;
+        return matches!(
+            Errno::from_raw(code),
+            Errno::EPERM
+                | Errno::EACCES
+                | Errno::ENOENT
+                | Errno::ENODEV
+                | Errno::ENXIO
+                | Errno::EOPNOTSUPP
+                | Errno::ENOSYS
+        );
+    }
+    false
+}
+
+pub(crate) fn is_tun_unavailable_error(err: &Error) -> bool {
+    match err {
+        Error::IOError(io_err) => is_tun_unavailable_io_error(io_err),
+        Error::TunError(tun_err) => match tun_err {
+            tun::Error::Io(io_err) => is_tun_unavailable_io_error(io_err),
+            _ => false,
+        },
+        Error::AnyhowError(anyhow_err) => anyhow_err
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<io::Error>())
+            .any(is_tun_unavailable_io_error),
+        _ => false,
+    }
+}
+
+#[cfg(any(all(target_os = "linux", not(mobile)), test))]
+pub(crate) fn probe_tun_device_path(path: &std::path::Path) -> io::Result<()> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(|_| ())
+}
+
+#[cfg(all(target_os = "linux", not(mobile)))]
+pub(crate) fn ensure_tun_device_node_sync() {
+    const TUN_DIR: &str = "/dev/net";
+    const TUN_DEV: &str = "/dev/net/tun";
+    if std::fs::metadata(TUN_DEV).is_ok() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(TUN_DIR);
+    let dev_node = nix::sys::stat::makedev(10, 200);
+    let _ = nix::sys::stat::mknod(
+        TUN_DEV,
+        nix::sys::stat::SFlag::S_IFCHR,
+        nix::sys::stat::Mode::from_bits(0o600).unwrap(),
+        dev_node,
+    );
+}
+
 pin_project! {
     pub struct TunStream {
         #[pin]
@@ -2066,5 +2131,48 @@ mod tests {
         //     let tmp = EthernetPacket::new(tmp.get_bytes());
         //     println!("ret: {:?}", tmp.unwrap());
         // }
+    }
+
+    #[test]
+    fn tun_unavailable_classifier_and_probe_detect_constrained_container_errors() {
+        assert!(is_tun_unavailable_io_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Operation not permitted"
+        )));
+        assert!(is_tun_unavailable_io_error(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "/dev/net/tun missing"
+        )));
+        assert!(is_tun_unavailable_io_error(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TUN unsupported"
+        )));
+        #[cfg(unix)]
+        {
+            for errno in [
+                nix::errno::Errno::EPERM,
+                nix::errno::Errno::EACCES,
+                nix::errno::Errno::ENOENT,
+                nix::errno::Errno::ENODEV,
+                nix::errno::Errno::ENXIO,
+                nix::errno::Errno::EOPNOTSUPP,
+                nix::errno::Errno::ENOSYS,
+            ] {
+                let raw_err = io::Error::from_raw_os_error(errno as i32);
+                assert!(
+                    is_tun_unavailable_io_error(&raw_err),
+                    "errno {errno:?} must trigger automatic --no-tun fallback"
+                );
+            }
+        }
+        assert!(!is_tun_unavailable_io_error(&io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "address in use"
+        )));
+
+        let missing_probe =
+            probe_tun_device_path(std::path::Path::new("/nonexistent-easytier-tun-probe-node"))
+                .expect_err("missing device node must fail probe");
+        assert!(is_tun_unavailable_io_error(&missing_probe));
     }
 }

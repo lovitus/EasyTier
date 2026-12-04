@@ -242,6 +242,17 @@ Core owns:
   scheduling, running-listener registry, and orderly shutdown.
 
 Native protocol Adapters own WebSocket/WSS, QUIC, WireGuard, and KCP engines.
+In addition to vanilla `quic://` (`ETQ1`), the native crate provides `quic-hy2://`
+(`easytier/src/tunnel/quic_hy2/`), an explicit opt-in HTTP/3-compatible QUIC
+transport (default port offset `+4` -> `11014`) with TLS 1.3 exporter-bound
+mutual authentication, RFC 9114 active-probe `404` decoy handling, optional
+zero-allocation 8-byte Salamander UDP obfuscation preserving kernel GSO/GRO
+strides, and Quinn BBR / storm-safe Brutal congestion control. Core `peers/`
+owns `TransportPriority` scope classification (`wan:` / `lan:`) and selection
+hysteresis, as well as the `PeerConn` 1-hop `transport_authenticated_aead`
+policy that skips redundant inner software AEAD only on direct 1-hop `Data`
+frames over mutually secret-authenticated `quic-hy2` links while enforcing
+end-to-end inner encryption on relayed and control traffic.
 Unix and FakeTCP are socket resources that feed a core protocol upgrader; they
 are not independent owners of EasyTier peer state.
 

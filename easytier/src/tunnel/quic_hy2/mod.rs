@@ -122,15 +122,22 @@ impl QuicHy2Options {
 
 struct QuicHy2ConnGuard {
     conn: Connection,
+    _local_ctrl_stream: SendStream,
     _endpoint: Endpoint,
     active_conns: Arc<AtomicUsize>,
 }
 
 impl QuicHy2ConnGuard {
-    fn new(conn: Connection, endpoint: Endpoint, active_conns: Arc<AtomicUsize>) -> Arc<Self> {
+    fn new(
+        conn: Connection,
+        local_ctrl_stream: SendStream,
+        endpoint: Endpoint,
+        active_conns: Arc<AtomicUsize>,
+    ) -> Arc<Self> {
         active_conns.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
             conn,
+            _local_ctrl_stream: local_ctrl_stream,
             _endpoint: endpoint,
             active_conns,
         })
@@ -289,10 +296,11 @@ fn build_quic_hy2_tunnel(
     endpoint: Endpoint,
     send: SendStream,
     recv: RecvStream,
+    local_ctrl_stream: SendStream,
     active_conns: Arc<AtomicUsize>,
     info: TunnelInfo,
 ) -> Box<dyn Tunnel> {
-    let guard = QuicHy2ConnGuard::new(conn.clone(), endpoint, active_conns);
+    let guard = QuicHy2ConnGuard::new(conn.clone(), local_ctrl_stream, endpoint, active_conns);
     let packet_stream = build_hybrid_packet_stream(recv, conn.clone(), guard.clone());
     let packet_sink =
         Box::pin(QuicHy2PacketSink::new(send, conn, guard)) as Pin<Box<dyn ZCPacketSink>>;
@@ -368,7 +376,7 @@ async fn run_accept_loop(
                                 }
                             };
                             let _permit = permit;
-                            let (send, recv, outcome) =
+                            let (send, recv, ctrl_send, outcome) =
                                 match server_authenticate_connection(&conn, &auth_secret, server_rx_bps).await {
                                     Ok(res) => res,
                                     Err(err) => {
@@ -391,6 +399,7 @@ async fn run_accept_loop(
                                 endpoint_clone,
                                 send,
                                 recv,
+                                ctrl_send,
                                 active_conns_clone,
                                 info,
                             ))
@@ -491,7 +500,8 @@ impl SocketListener for QuicHy2TunnelListener {
         let _ = bound_url.set_ip_host(actual_local.ip());
         let _ = bound_url.set_port(Some(actual_local.port()));
 
-        let server_crypto = build_server_quic_crypto()?;
+        let server_sni = resolve_client_sni(&self.listen_url, &self.options.stealth_sni);
+        let server_crypto = build_server_quic_crypto(&server_sni)?;
         let tx_mbps = resolve_mbps_param(&self.listen_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.listen_url, "rx_mbps", self.options.quic_rx_mbps);
         let default_transport = build_hy2_transport_config(actual_local.is_ipv6(), None);
@@ -679,7 +689,7 @@ impl QuicHy2TunnelConnector {
 
         let auth_secret =
             derive_auth_secret_key(&self.options.network_name, &self.options.network_secret);
-        let outcome = client_authenticate_stream0(
+        let (ctrl_send, outcome) = client_authenticate_stream0(
             &conn,
             &mut send,
             &mut recv,
@@ -709,6 +719,7 @@ impl QuicHy2TunnelConnector {
             endpoint,
             send,
             recv,
+            ctrl_send,
             self.active_conns.clone(),
             info,
         ))
@@ -884,6 +895,14 @@ mod tests {
                 .unwrap()
                 .await
                 .unwrap();
+
+            // RFC 9114 §6.2.1 / §7.2.4: server must eagerly open unidirectional Control Stream (0x00 || SETTINGS).
+            let mut server_uni = prober_conn.accept_uni().await.unwrap();
+            let mut ctrl_prefix = [0u8; 1 + H3_SETTINGS_FRAME.len()];
+            server_uni.read_exact(&mut ctrl_prefix).await.unwrap();
+            assert_eq!(ctrl_prefix[0], tls::H3_STREAM_TYPE_CONTROL);
+            assert_eq!(&ctrl_prefix[1..], &H3_SETTINGS_FRAME);
+
             let (mut prober_send, mut prober_recv) = prober_conn.open_bi().await.unwrap();
             // Send realistic HTTP/3 HEADERS frame (`GET /`, static QPACK `:method=GET` 0xd1, `:path=/` 0xc1).
             prober_send
@@ -894,7 +913,11 @@ mod tests {
 
             let response = prober_recv.read_to_end(4096).await.unwrap();
             assert_eq!(response.as_slice(), &H3_DECOY_404_RESPONSE);
-            assert!(response.starts_with(&H3_SETTINGS_FRAME));
+            assert_ne!(
+                response[0], 0x04,
+                "SETTINGS (0x04) is forbidden on bidirectional HTTP/3 request streams"
+            );
+            assert_eq!(&response[0..6], &[0x01, 0x04, 0x00, 0x00, 0xdb, 0xf4]);
             assert!(response.ends_with(H3_DECOY_404_BODY));
 
             // 2. Client with WRONG network secret is also rejected with HTTP/3 404 decoy
@@ -1117,5 +1140,108 @@ mod tests {
         let baseline = ctrl.window();
         ctrl.on_congestion_event(now, now, true, 14_000);
         assert_eq!(ctrl.window(), baseline / 2);
+    }
+
+    #[test]
+    fn salamander_whitened_salts_have_no_static_prefix_or_monotonic_step_and_kdf_is_length_prefixed()
+     {
+        use std::collections::HashSet;
+
+        assert_ne!(
+            derive_salamander_psk("alpha:beta", "gamma"),
+            derive_salamander_psk("alpha", "beta:gamma")
+        );
+        assert_ne!(
+            derive_auth_secret_key("alpha:beta", "gamma"),
+            derive_auth_secret_key("alpha", "beta:gamma")
+        );
+
+        let raw_socket = LoopbackBatchUdpSocket::new();
+        let psk = derive_salamander_psk("mesh-salt", "secret-salt");
+        let salamander = SalamanderUdpSocket::new(raw_socket.clone(), psk);
+        let dst: SocketAddr = "198.51.100.55:11014".parse().unwrap();
+
+        for _ in 0..16 {
+            quinn::AsyncUdpSocket::try_send(
+                salamander.as_ref(),
+                &Transmit {
+                    destination: dst,
+                    ecn: None,
+                    contents: &[0x42; 64],
+                    segment_size: None,
+                    src_ip: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let recorded = raw_socket.sent.lock().unwrap();
+        assert_eq!(recorded.len(), 16);
+        let mut prefixes = HashSet::new();
+        let mut salts = HashSet::new();
+        for window in recorded.windows(2) {
+            let s0: [u8; 8] = window[0].bytes[0..8].try_into().unwrap();
+            let s1: [u8; 8] = window[1].bytes[0..8].try_into().unwrap();
+            prefixes.insert([s0[0], s0[1], s0[2], s0[3]]);
+            prefixes.insert([s1[0], s1[1], s1[2], s1[3]]);
+            salts.insert(s0);
+            salts.insert(s1);
+            let tail0 = u32::from_be_bytes(s0[4..8].try_into().unwrap());
+            let tail1 = u32::from_be_bytes(s1[4..8].try_into().unwrap());
+            assert_ne!(
+                tail0.wrapping_add(1),
+                tail1,
+                "whitened 8B Salamander salt must not expose a +1 big-endian counter"
+            );
+        }
+        assert_eq!(salts.len(), 16);
+        assert!(
+            prefixes.len() > 8,
+            "whitened 8B Salamander salt must not share a static 4-byte per-socket prefix"
+        );
+    }
+
+    #[test]
+    fn ephemeral_server_cert_uses_configured_sni_random_serial_and_omits_rcgen_defaults() {
+        let (certs_a, _) = tls::generate_ephemeral_p256_cert("cdn.example.test").unwrap();
+        let (certs_b, _) = tls::generate_ephemeral_p256_cert("cdn.example.test").unwrap();
+        let der_a = certs_a[0].as_ref();
+        let der_b = certs_b[0].as_ref();
+
+        assert!(
+            der_a
+                .windows(b"cdn.example.test".len())
+                .any(|w| w == b"cdn.example.test"),
+            "DER must embed configured stealth_sni"
+        );
+        assert!(
+            !der_a
+                .windows(b"rcgen self signed cert".len())
+                .any(|w| w == b"rcgen self signed cert"),
+            "DER must not leak default rcgen CN"
+        );
+        assert!(
+            !der_a
+                .windows(b"750101000000Z".len())
+                .any(|w| w == b"750101000000Z"),
+            "DER must not leak default 1975 not_before"
+        );
+        assert!(
+            !der_a
+                .windows(b"40960101000000Z".len())
+                .any(|w| w == b"40960101000000Z"),
+            "DER must not leak default 4096 not_after"
+        );
+        assert_ne!(der_a, der_b, "ephemeral certs must randomize serials/keys");
+
+        let mut grease_small = Vec::new();
+        tls::append_h3_grease_frame_with_len(&mut grease_small, 0, &mut rand::thread_rng());
+        assert_eq!(grease_small, vec![tls::H3_GREASE_FRAME_TYPE, 0]);
+
+        let mut grease_large = Vec::new();
+        tls::append_h3_grease_frame_with_len(&mut grease_large, 128, &mut rand::thread_rng());
+        assert_eq!(grease_large[0], tls::H3_GREASE_FRAME_TYPE);
+        assert_eq!(&grease_large[1..3], &[0x40, 0x80]);
+        assert_eq!(grease_large.len(), 3 + 128);
     }
 }

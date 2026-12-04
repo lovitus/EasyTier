@@ -98,6 +98,22 @@ impl NativeTunRuntime {
                 };
                 if let Err(error) = result {
                     if let Some(output) = output.take() {
+                        if global_ctx.get_flags().dev_name.is_empty()
+                            && crate::instance::virtual_nic::is_tun_unavailable_error(&error)
+                        {
+                            tracing::warn!(
+                                ?error,
+                                "kernel TUN creation is unavailable in this environment; automatically falling back to --no-tun user-space smoltcp stack"
+                            );
+                            let mut flags = global_ctx.get_flags();
+                            flags.no_tun = true;
+                            flags.use_smoltcp = true;
+                            global_ctx.set_flags(flags);
+                            packet_plane.latch_no_tun_fallback();
+                            nic_state.drain().await;
+                            let _ = output.send(Ok(()));
+                            return;
+                        }
                         let _ = output.send(Err(error));
                         return;
                     }

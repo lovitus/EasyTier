@@ -388,6 +388,22 @@ where
             .is_some_and(|inet| IpAddr::V4(inet.address()) == ip)
     }
 
+    pub(crate) async fn has_overlay_udp_route(&self, dst_ip: Ipv4Addr) -> bool {
+        if self.runtime_guard.is_closed() {
+            return false;
+        }
+        if self.is_local_virtual_ip(IpAddr::V4(dst_ip)) {
+            return true;
+        }
+        let Some(peer_manager) = self.peer_manager.upgrade() else {
+            return false;
+        };
+        !peer_manager
+            .get_msg_dst_peer(&IpAddr::V4(dst_ip))
+            .await
+            .is_empty()
+    }
+
     async fn run_net_update_task(self: &Arc<Self>) {
         let net = self.net.clone();
         let runtime_config = self.runtime_config.clone();
@@ -613,9 +629,9 @@ where
             !peers.is_empty()
         };
 
-        let prefer_kcp = options.transport == DataPlaneTransportPreference::PreferKcp;
+        let prefer_wrapped = options.transport == DataPlaneTransportPreference::PreferKcp;
         let transport_proxy = self.transport_proxy.as_ref().and_then(Weak::upgrade);
-        let kcp_ready = if prefer_kcp && overlay_destination {
+        let kcp_ready = if prefer_wrapped && overlay_destination {
             match &transport_proxy {
                 Some(proxy) => {
                     options
@@ -632,12 +648,41 @@ where
         } else {
             false
         };
-        let kcp_allowed = if prefer_kcp && kcp_ready {
+        let kcp_allowed = if prefer_wrapped && kcp_ready {
             options
                 .deadline
                 .run(async {
                     Ok::<_, DataPlaneError>(
                         peer_manager.check_allow_kcp_to_dst(&dst_addr.ip()).await,
+                    )
+                })
+                .await?
+        } else {
+            false
+        };
+        let quic_ready = if prefer_wrapped && overlay_destination && !(kcp_ready && kcp_allowed) {
+            match &transport_proxy {
+                Some(proxy) => {
+                    options
+                        .deadline
+                        .run(async {
+                            Ok::<_, DataPlaneError>(
+                                proxy.source_connect_ready(WrappedTransportKind::Quic).await,
+                            )
+                        })
+                        .await?
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        let quic_allowed = if prefer_wrapped && quic_ready {
+            options
+                .deadline
+                .run(async {
+                    Ok::<_, DataPlaneError>(
+                        peer_manager.check_allow_quic_to_dst(&dst_addr.ip()).await,
                     )
                 })
                 .await?
@@ -654,6 +699,8 @@ where
             smoltcp_ready: self.net.lock().await.is_some(),
             kcp_ready,
             kcp_allowed,
+            quic_ready,
+            quic_allowed,
         })
     }
 
@@ -730,15 +777,19 @@ where
         ))
     }
 
-    async fn connect_kcp_tcp(
+    async fn connect_wrapped_tcp(
         &self,
+        kind: WrappedTransportKind,
         dst_addr: SocketAddr,
         options: DataPlaneTcpConnectOptions,
     ) -> DataPlaneResult<DataPlaneTcpStream> {
         let source_addr = options.source_hint.ok_or_else(|| {
             DataPlaneError::new(
                 DataPlaneErrorKind::PathNotReady,
-                "KCP gateway route requires a logical source address",
+                format!(
+                    "{} gateway route requires a logical source address",
+                    kind.as_str()
+                ),
             )
         })?;
         let transport_proxy = self
@@ -748,13 +799,13 @@ where
             .ok_or_else(|| {
                 DataPlaneError::new(
                     DataPlaneErrorKind::PathNotReady,
-                    "KCP source transport is not ready",
+                    format!("{} source transport is not ready", kind.as_str()),
                 )
             })?;
         let stream = self
             .runtime_guard
             .while_open(options.deadline.run(transport_proxy.connect_source(
-                WrappedTransportKind::Kcp,
+                kind,
                 source_addr,
                 dst_addr,
             )))
@@ -815,7 +866,14 @@ where
                 )
                 .await
             }
-            DataPlaneTcpRoute::Kcp => self.connect_kcp_tcp(dst_addr, options).await,
+            DataPlaneTcpRoute::Kcp => {
+                self.connect_wrapped_tcp(WrappedTransportKind::Kcp, dst_addr, options)
+                    .await
+            }
+            DataPlaneTcpRoute::Quic => {
+                self.connect_wrapped_tcp(WrappedTransportKind::Quic, dst_addr, options)
+                    .await
+            }
             DataPlaneTcpRoute::Direct => self.connect_host_tcp(dst_addr, options).await,
         }
     }

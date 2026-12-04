@@ -42,7 +42,7 @@ pub(crate) struct ProtectedTcpPortRegistry {
 }
 
 impl ProtectedTcpPortRegistry {
-    fn protect(self: &Arc<Self>, port: u16) -> ProtectedTcpPortLease {
+    pub(crate) fn protect(self: &Arc<Self>, port: u16) -> ProtectedTcpPortLease {
         let mut ports = self.ports.lock().unwrap();
         *ports.entry(port).or_default() += 1;
         ProtectedTcpPortLease {

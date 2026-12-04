@@ -83,6 +83,24 @@ impl CorePacketPlane {
         self.peer_manager.public_ipv6_addr().await
     }
 
+    pub fn latch_no_tun_fallback(&self) {
+        let mut next = (*self.runtime_config.snapshot()).clone();
+        next.services.proxy.no_tun = true;
+        #[cfg(feature = "proxy-smoltcp-stack")]
+        {
+            next.services.proxy.force_smoltcp = true;
+        }
+        self.runtime_config
+            .replace_with_current(next, |current, updated| {
+                updated.peer = current.peer.clone();
+                updated.services.proxy.no_tun = true;
+                #[cfg(feature = "proxy-smoltcp-stack")]
+                {
+                    updated.services.proxy.force_smoltcp = true;
+                }
+            });
+    }
+
     #[cfg(feature = "proxy-packet")]
     pub fn udp_broadcast_relay_stats(&self) -> UdpBroadcastRelayStats {
         let network_name = self

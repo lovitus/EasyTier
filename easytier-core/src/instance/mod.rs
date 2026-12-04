@@ -780,6 +780,7 @@ where
             runtime_config.clone(),
             data_plane_runtime.clone(),
             host.clone(),
+            protected_tcp_ports.clone(),
             dns.clone(),
             direct_options.tcp_bind.context.clone(),
         );

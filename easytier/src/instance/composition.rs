@@ -59,7 +59,35 @@ pub(super) fn compose_native_core_instance(
     } else {
         runtime_core_host_config()
     };
-    let normalized = CoreInstanceConfig::from_toml_with_host(&toml_config, &host_config)?;
+    let mut normalized = CoreInstanceConfig::from_toml_with_host(&toml_config, &host_config)?;
+    #[cfg(all(target_os = "linux", feature = "tun", not(mobile)))]
+    {
+        use crate::common::config::ConfigLoader as _;
+
+        let flags = toml_config.get_flags();
+        if !normalized.services.proxy.no_tun && flags.dev_name.is_empty() {
+            let net_ns = crate::common::netns::NetNS::new(toml_config.get_netns());
+            let probe_result = net_ns.run(|| {
+                crate::instance::virtual_nic::ensure_tun_device_node_sync();
+                crate::instance::virtual_nic::probe_tun_device_path(std::path::Path::new(
+                    "/dev/net/tun",
+                ))
+            });
+            if let Err(err) = probe_result
+                && crate::instance::virtual_nic::is_tun_unavailable_io_error(&err)
+            {
+                tracing::warn!(
+                    ?err,
+                    "/dev/net/tun is unavailable in this environment; automatically falling back to --no-tun user-space smoltcp stack"
+                );
+                let mut fallback_flags = flags;
+                fallback_flags.no_tun = true;
+                fallback_flags.use_smoltcp = true;
+                toml_config.set_flags(fallback_flags);
+                normalized = CoreInstanceConfig::from_toml_with_host(&toml_config, &host_config)?;
+            }
+        }
+    }
     let global_ctx = Arc::new(GlobalCtx::new_with_runtime_config(
         toml_config.clone(),
         &normalized,

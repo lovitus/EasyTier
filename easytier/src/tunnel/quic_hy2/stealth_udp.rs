@@ -3,12 +3,11 @@ use std::{
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     task::{Context, Poll},
 };
+
+use atomic_shim::AtomicU64;
 
 use blake2::{Blake2b, Digest as _, digest::consts::U32};
 use easytier_core::tunnel::TunnelError;
@@ -58,9 +57,10 @@ impl StealthMode {
 
 pub fn derive_salamander_psk(network_name: &str, network_secret: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"easytier-salamander-v1:");
+    hasher.update(b"easytier-salamander-v2:");
+    hasher.update((network_name.len() as u32).to_be_bytes());
     hasher.update(network_name.as_bytes());
-    hasher.update(b":");
+    hasher.update((network_secret.len() as u32).to_be_bytes());
     hasher.update(network_secret.as_bytes());
     hasher.finalize().into()
 }
@@ -125,13 +125,26 @@ pub fn xor_keystream_in_place(buf: &mut [u8], key: &[u8; 32]) {
     }
 }
 
+/// Bijective 64-bit SplitMix64 whitener keyed per socket so every emitted 8-byte Salamander
+/// salt is uniform pseudorandom over a full `2^64` non-repeating cycle without a static prefix
+/// or visible monotonic counter.
+#[inline]
+pub fn whiten_salamander_salt(seq: u64, key0: u64, key1: u64) -> [u8; SALAMANDER_SALT_LEN] {
+    let mut z = seq.wrapping_add(key0).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z = z ^ (z >> 31) ^ key1;
+    z.to_le_bytes()
+}
+
 /// Zero-allocation Hysteria2-compatible 8-byte Salamander UDP obfuscation wrapper that
 /// preserves full kernel GSO (`UDP_SEGMENT` / Windows USO) and GRO (`UDP_GRO` / Windows URO).
 pub struct SalamanderUdpSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     psk: [u8; 32],
-    seed: [u8; 4],
-    counter: AtomicU32,
+    salt_key0: u64,
+    salt_key1: u64,
+    counter: AtomicU64,
     tx_scratch: Mutex<Box<[u8; 65_536]>>,
 }
 
@@ -145,13 +158,16 @@ impl fmt::Debug for SalamanderUdpSocket {
 
 impl SalamanderUdpSocket {
     pub fn new(inner: Arc<dyn AsyncUdpSocket>, psk: [u8; 32]) -> Arc<Self> {
-        let mut seed = [0u8; 4];
-        rand::thread_rng().fill_bytes(&mut seed);
+        let mut rng = rand::thread_rng();
+        let salt_key0 = rng.next_u64();
+        let salt_key1 = rng.next_u64();
+        let initial_seq = rng.next_u64();
         Arc::new(Self {
             inner,
             psk,
-            seed,
-            counter: AtomicU32::new(0),
+            salt_key0,
+            salt_key1,
+            counter: AtomicU64::new(initial_seq),
             tx_scratch: Mutex::new(Box::new([0u8; 65_536])),
         })
     }
@@ -159,10 +175,7 @@ impl SalamanderUdpSocket {
     #[inline]
     fn next_salt(&self) -> [u8; SALAMANDER_SALT_LEN] {
         let seq = self.counter.fetch_add(1, Ordering::Relaxed);
-        let mut salt = [0u8; SALAMANDER_SALT_LEN];
-        salt[0..4].copy_from_slice(&self.seed);
-        salt[4..8].copy_from_slice(&seq.to_be_bytes());
-        salt
+        whiten_salamander_salt(seq, self.salt_key0, self.salt_key1)
     }
 
     #[inline]

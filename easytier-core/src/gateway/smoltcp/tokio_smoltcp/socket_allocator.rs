@@ -13,6 +13,13 @@ use std::{
 pub(super) const TCP_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const TCP_LISTENER_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default per-stream TCP RX/TX window size for `smoltcp` stacks (`1 MiB` on native 64-bit,
+/// `512 KiB` on 32-bit / WASI targets).
+#[cfg(all(target_pointer_width = "64", not(target_family = "wasm")))]
+pub const DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE: usize = 1024 * 1024;
+#[cfg(not(all(target_pointer_width = "64", not(target_family = "wasm"))))]
+pub const DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE: usize = 512 * 1024;
+
 /// `BufferSize` is used to configure the size of the socket buffer.
 #[derive(Debug, Clone, Copy)]
 pub struct BufferSize {
@@ -81,6 +88,8 @@ impl SocketAlloctor {
         let tx_buffer = tcp::SocketBuffer::new(vec![0; self.buffer_size.tcp_tx_size]);
         let mut tcp = tcp::Socket::new(rx_buffer, tx_buffer);
         tcp.set_nagle_enabled(false);
+        tcp.set_ack_delay(None);
+        tcp.set_congestion_control(tcp::CongestionControl::Cubic);
         tcp.set_keep_alive(Some(Duration::from_secs(10)));
         tcp.set_timeout(Some(TCP_TIMEOUT));
 

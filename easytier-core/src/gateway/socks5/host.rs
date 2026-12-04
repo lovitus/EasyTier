@@ -1,8 +1,12 @@
 use std::{
+    collections::HashMap,
     io,
-    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::{
     host::dns::{DnsQuery, DnsResolver},
@@ -17,6 +21,55 @@ use super::{
     server::{Socks5ServerRuntime, Socks5UdpAssociation},
 };
 
+const UDP_DNS_CACHE_CAPACITY: usize = 64;
+const UDP_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[async_trait::async_trait]
+pub(crate) trait Socks5OverlayUdpSocket: Send + Sync {
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize>;
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
+}
+
+#[async_trait::async_trait]
+pub(crate) trait Socks5OverlayUdpRouter: Send + Sync {
+    async fn has_overlay_route(&self, dst_ip: Ipv4Addr) -> bool;
+    async fn bind_overlay_udp(&self) -> anyhow::Result<Arc<dyn Socks5OverlayUdpSocket>>;
+}
+
+#[derive(Default)]
+struct BoundedDnsCache {
+    entries: Mutex<HashMap<String, (IpAddr, Instant)>>,
+}
+
+impl BoundedDnsCache {
+    fn get(&self, domain: &str) -> Option<IpAddr> {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap();
+        if let Some(&(ip, expires_at)) = guard.get(domain) {
+            if expires_at > now {
+                return Some(ip);
+            }
+            guard.remove(domain);
+        }
+        None
+    }
+
+    fn insert(&self, domain: String, ip: IpAddr) {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap();
+        guard.retain(|_, (_, expires_at)| *expires_at > now);
+        if guard.len() >= UDP_DNS_CACHE_CAPACITY
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, expires_at))| *expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(domain, (ip, now + UDP_DNS_CACHE_TTL));
+    }
+}
+
 /// Portable SOCKS command runtime backed exclusively by host capabilities.
 pub(crate) struct HostSocks5ServerRuntime<H>
 where
@@ -24,7 +77,9 @@ where
 {
     host: Arc<H>,
     dns: Arc<dyn DnsResolver>,
+    dns_cache: Arc<BoundedDnsCache>,
     socket_context: SocketContext,
+    overlay_router: Option<Arc<dyn Socks5OverlayUdpRouter>>,
 }
 
 impl<H> HostSocks5ServerRuntime<H>
@@ -35,14 +90,24 @@ where
         Self {
             host,
             dns,
+            dns_cache: Arc::new(BoundedDnsCache::default()),
             socket_context,
+            overlay_router: None,
         }
+    }
+
+    pub fn with_overlay_router(mut self, router: Arc<dyn Socks5OverlayUdpRouter>) -> Self {
+        self.overlay_router = Some(router);
+        self
     }
 
     async fn resolve_target(&self, target: TargetAddr) -> Result<SocketAddr> {
         match target {
             TargetAddr::Ip(address) => Ok(address),
             TargetAddr::Domain(domain, port) => {
+                if let Some(cached_ip) = self.dns_cache.get(&domain) {
+                    return Ok(SocketAddr::new(cached_ip, port));
+                }
                 tracing::debug!(%domain, "attempting SOCKS DNS resolution");
                 let address = self
                     .dns
@@ -59,6 +124,7 @@ where
                             "cannot resolve SOCKS domain {domain}"
                         ))))
                     })?;
+                self.dns_cache.insert(domain, address);
                 let address = SocketAddr::new(address, port);
                 tracing::debug!(%address, "SOCKS domain resolved");
                 Ok(address)
@@ -97,7 +163,12 @@ where
         Ok(Box::new(HostSocks5UdpAssociation {
             inbound,
             host: self.host.clone(),
+            dns: self.dns.clone(),
+            dns_cache: self.dns_cache.clone(),
             socket_context: self.socket_context.clone(),
+            overlay_router: self.overlay_router.clone(),
+            overlay_outbound: AsyncMutex::new(None),
+            overlay_bound: Notify::new(),
             client: Mutex::new(None),
         }))
     }
@@ -109,8 +180,60 @@ where
 {
     inbound: Arc<H::Socket>,
     host: Arc<H>,
+    dns: Arc<dyn DnsResolver>,
+    dns_cache: Arc<BoundedDnsCache>,
     socket_context: SocketContext,
+    overlay_router: Option<Arc<dyn Socks5OverlayUdpRouter>>,
+    overlay_outbound: AsyncMutex<Option<Arc<dyn Socks5OverlayUdpSocket>>>,
+    overlay_bound: Notify,
     client: Mutex<Option<SocketAddr>>,
+}
+
+impl<H> HostSocks5UdpAssociation<H>
+where
+    H: VirtualUdpSocketFactory,
+{
+    async fn resolve_udp_domain(&self, domain: &str, port: u16) -> Option<SocketAddr> {
+        if let Some(ip) = self.dns_cache.get(domain) {
+            return Some(SocketAddr::new(ip, port));
+        }
+        let ips = match self
+            .dns
+            .resolve(DnsQuery::new(
+                domain.to_owned(),
+                self.socket_context.clone(),
+            ))
+            .await
+        {
+            Ok(ips) => ips,
+            Err(error) => {
+                tracing::debug!(%domain, ?error, "SOCKS UDP DNS resolution failed; dropping datagram");
+                return None;
+            }
+        };
+        let ip = ips.into_iter().min_by_key(IpAddr::is_ipv6)?;
+        self.dns_cache.insert(domain.to_owned(), ip);
+        Some(SocketAddr::new(ip, port))
+    }
+
+    async fn get_or_bind_overlay_udp(&self) -> Option<Arc<dyn Socks5OverlayUdpSocket>> {
+        let router = self.overlay_router.as_ref()?;
+        let mut guard = self.overlay_outbound.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Some(existing.clone());
+        }
+        match router.bind_overlay_udp().await {
+            Ok(sock) => {
+                *guard = Some(sock.clone());
+                self.overlay_bound.notify_waiters();
+                Some(sock)
+            }
+            Err(error) => {
+                tracing::debug!(?error, "failed to bind overlay UDP socket for SOCKS5");
+                None
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -137,11 +260,11 @@ where
             )
             .await
             .map_err(SocksError::Other)?;
-        tokio::try_join!(
-            transfer_requests(self.as_ref(), outbound.as_ref()),
-            transfer_responses(self.as_ref(), outbound.as_ref()),
-        )?;
-        Ok(())
+        tokio::select! {
+            res = transfer_requests(self.as_ref(), outbound.as_ref()) => res,
+            res = transfer_responses(self.as_ref(), outbound.as_ref()) => res,
+            res = transfer_overlay_responses(self.as_ref()) => res,
+        }
     }
 }
 
@@ -164,21 +287,40 @@ where
             }
         }
 
-        let (fragment, target, data) = parse_udp_request(&buffer[..size]).await?;
+        let (fragment, target, data) = match parse_udp_request(&buffer[..size]).await {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                tracing::debug!(?error, "discarding malformed SOCKS UDP request");
+                continue;
+            }
+        };
         if fragment != 0 {
             tracing::debug!(fragment, "discarding fragmented SOCKS UDP request");
-            return Ok(());
+            continue;
         }
 
         let target = match target {
             TargetAddr::Ip(address) => address,
-            TargetAddr::Domain(_, _) => {
-                return Err(io::Error::other(
-                    "SOCKS UDP domain targets must be explicitly resolved by the client",
-                )
-                .into());
+            TargetAddr::Domain(domain, port) => {
+                let Some(resolved) = association.resolve_udp_domain(&domain, port).await else {
+                    continue;
+                };
+                resolved
             }
         };
+
+        if let IpAddr::V4(dst_ipv4) = target.ip()
+            && let Some(router) = &association.overlay_router
+            && router.has_overlay_route(dst_ipv4).await
+        {
+            if let Some(overlay_sock) = association.get_or_bind_overlay_udp().await {
+                if let Err(error) = overlay_sock.send_to(data, target).await {
+                    tracing::debug!(?error, %target, "overlay SOCKS UDP send failed");
+                }
+            }
+            continue;
+        }
+
         outbound.send_to(data, ipv4_mapped_addr(target)).await?;
     }
 }
@@ -198,6 +340,30 @@ where
             continue;
         };
         let mut data = new_udp_header(ipv4_mapped_addr(remote))?;
+        data.extend_from_slice(&buffer[..size]);
+        association.inbound.send_to(&data, client).await?;
+    }
+}
+
+async fn transfer_overlay_responses<H>(association: &HostSocks5UdpAssociation<H>) -> Result<()>
+where
+    H: VirtualUdpSocketFactory,
+{
+    let overlay_sock = loop {
+        let notified = association.overlay_bound.notified();
+        if let Some(sock) = association.overlay_outbound.lock().await.clone() {
+            break sock;
+        }
+        notified.await;
+    };
+    let mut buffer = vec![0u8; 0x10000];
+    loop {
+        let (size, remote) = overlay_sock.recv_from(&mut buffer).await?;
+        let client = *association.client.lock().unwrap();
+        let Some(client) = client else {
+            continue;
+        };
+        let mut data = new_udp_header(remote)?;
         data.extend_from_slice(&buffer[..size]);
         association.inbound.send_to(&data, client).await?;
     }
@@ -225,8 +391,9 @@ mod tests {
             let ipv6 = "2001:db8::8".parse().unwrap();
             match query.host.as_str() {
                 "peer.example" => Ok(vec![ipv6, "192.0.2.8".parse().unwrap()]),
+                "overlay.example" => Ok(vec!["198.51.100.44".parse().unwrap()]),
                 "ipv6-only.example" => Ok(vec![ipv6]),
-                host => panic!("unexpected DNS query for {host}"),
+                host => anyhow::bail!("unexpected DNS query for {host}"),
             }
         }
     }
@@ -249,9 +416,47 @@ mod tests {
         }
 
         async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            let (data, addr) = self.receives.lock().unwrap().pop_front().unwrap();
+            let Some((data, addr)) = self.receives.lock().unwrap().pop_front() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "mock socket queue exhausted",
+                ));
+            };
             buf[..data.len()].copy_from_slice(&data);
             Ok((data.len(), addr))
+        }
+    }
+
+    #[derive(Default)]
+    struct MockOverlayUdpSocket {
+        sends: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Socks5OverlayUdpSocket for MockOverlayUdpSocket {
+        async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+            self.sends.lock().unwrap().push((buf.to_vec(), addr));
+            Ok(buf.len())
+        }
+
+        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))
+        }
+    }
+
+    struct MockOverlayRouter {
+        overlay_ip: Ipv4Addr,
+        socket: Arc<MockOverlayUdpSocket>,
+    }
+
+    #[async_trait::async_trait]
+    impl Socks5OverlayUdpRouter for MockOverlayRouter {
+        async fn has_overlay_route(&self, dst_ip: Ipv4Addr) -> bool {
+            dst_ip == self.overlay_ip
+        }
+
+        async fn bind_overlay_udp(&self) -> anyhow::Result<Arc<dyn Socks5OverlayUdpSocket>> {
+            Ok(self.socket.clone())
         }
     }
 
@@ -269,6 +474,23 @@ mod tests {
             self.binds.fetch_add(1, Ordering::Relaxed);
             self.options.lock().unwrap().push(options);
             Ok(Arc::new(MockSocket::default()))
+        }
+    }
+
+    fn test_association(
+        inbound: Arc<MockSocket>,
+        overlay_router: Option<Arc<dyn Socks5OverlayUdpRouter>>,
+    ) -> HostSocks5UdpAssociation<MockHost> {
+        HostSocks5UdpAssociation {
+            inbound,
+            host: Arc::new(MockHost::default()),
+            dns: Arc::new(StaticDns),
+            dns_cache: Arc::new(BoundedDnsCache::default()),
+            socket_context: SocketContext::default(),
+            overlay_router,
+            overlay_outbound: AsyncMutex::new(None),
+            overlay_bound: Notify::new(),
+            client: Mutex::new(None),
         }
     }
 
@@ -310,7 +532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_requests_pin_the_first_client_and_map_ipv4_targets() {
+    async fn udp_requests_pin_first_client_and_keep_association_alive_after_fragments() {
         let client: SocketAddr = "192.0.2.1:1000".parse().unwrap();
         let other_client: SocketAddr = "192.0.2.2:1000".parse().unwrap();
         let target: SocketAddr = "198.51.100.3:53".parse().unwrap();
@@ -323,52 +545,73 @@ mod tests {
         ignored.extend_from_slice(b"ignored");
         let mut fragmented = new_udp_header(target).unwrap();
         fragmented[2] = 1;
+        fragmented.extend_from_slice(b"frag");
+        let mut post_frag = new_udp_header(target).unwrap();
+        post_frag.extend_from_slice(b"after-frag");
         inbound.receives.lock().unwrap().extend([
             (request, client),
             (ignored, other_client),
             (fragmented, client),
+            (post_frag, client),
         ]);
 
-        let association = HostSocks5UdpAssociation {
-            inbound,
-            host: Arc::new(MockHost::default()),
-            socket_context: SocketContext::default(),
-            client: Mutex::new(None),
-        };
-        transfer_requests(&association, &outbound).await.unwrap();
+        let association = test_association(inbound, None);
+        let err = transfer_requests(&association, &outbound)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SocksError::Io(ref io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof)
+        );
 
         assert_eq!(*association.client.lock().unwrap(), Some(client));
         let sends = outbound.sends.lock().unwrap();
-        assert_eq!(sends.len(), 1);
+        assert_eq!(sends.len(), 2);
         assert_eq!(sends[0].0, b"first");
         assert_eq!(sends[0].1, "[::ffff:198.51.100.3]:53".parse().unwrap());
+        assert_eq!(sends[1].0, b"after-frag");
+        assert_eq!(sends[1].1, "[::ffff:198.51.100.3]:53".parse().unwrap());
     }
 
     #[tokio::test]
-    async fn udp_requests_reject_domain_targets_without_dns() {
+    async fn udp_requests_resolve_domain_targets_and_route_overlay_destinations() {
         let client: SocketAddr = "192.0.2.1:1000".parse().unwrap();
         let inbound = Arc::new(MockSocket::default());
         let outbound = MockSocket::default();
-        let mut request = new_udp_header(("peer.example", 53)).unwrap();
-        request.extend_from_slice(b"query");
-        inbound
-            .receives
-            .lock()
-            .unwrap()
-            .push_back((request, client));
+        let overlay_socket = Arc::new(MockOverlayUdpSocket::default());
+        let router = Arc::new(MockOverlayRouter {
+            overlay_ip: "198.51.100.44".parse().unwrap(),
+            socket: overlay_socket.clone(),
+        });
 
-        let association = HostSocks5UdpAssociation {
-            inbound,
-            host: Arc::new(MockHost::default()),
-            socket_context: SocketContext::default(),
-            client: Mutex::new(None),
-        };
-        let error = transfer_requests(&association, &outbound)
+        let mut direct_domain = new_udp_header(("peer.example", 53)).unwrap();
+        direct_domain.extend_from_slice(b"dns-direct");
+        let mut bad_domain = new_udp_header(("missing.example", 53)).unwrap();
+        bad_domain.extend_from_slice(b"dns-miss");
+        let mut overlay_domain = new_udp_header(("overlay.example", 5353)).unwrap();
+        overlay_domain.extend_from_slice(b"dns-overlay");
+        inbound.receives.lock().unwrap().extend([
+            (direct_domain, client),
+            (bad_domain, client),
+            (overlay_domain, client),
+        ]);
+
+        let association = test_association(inbound, Some(router));
+        let err = transfer_requests(&association, &outbound)
             .await
             .unwrap_err();
+        assert!(
+            matches!(err, SocksError::Io(ref io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof)
+        );
 
-        assert!(error.to_string().contains("must be explicitly resolved"));
-        assert!(outbound.sends.lock().unwrap().is_empty());
+        let direct_sends = outbound.sends.lock().unwrap();
+        assert_eq!(direct_sends.len(), 1);
+        assert_eq!(direct_sends[0].0, b"dns-direct");
+        assert_eq!(direct_sends[0].1, "[::ffff:192.0.2.8]:53".parse().unwrap());
+
+        let overlay_sends = overlay_socket.sends.lock().unwrap();
+        assert_eq!(overlay_sends.len(), 1);
+        assert_eq!(overlay_sends[0].0, b"dns-overlay");
+        assert_eq!(overlay_sends[0].1, "198.51.100.44:5353".parse().unwrap());
     }
 
     #[test]

@@ -169,23 +169,42 @@ impl NativeDhcpHost {
                     self.shared_virtual_nic_registry.clone(),
                 )
                 .await;
-                tokio::select! {
+                let run_result = tokio::select! {
                     _ = self.cancel.cancelled() => anyhow::bail!("instance is closing; DHCP update cancelled"),
-                    result = nic.run(addresses.ipv4, addresses.ipv6) => result?,
-                }
-                let magic_dns = if let Some(ip) = addresses.ipv4 {
-                    let shared_route_backend = nic.shared_route_backend_for_dns();
-                    MagicDnsRuntime::start(
-                        self.global_ctx.clone(),
-                        self.packet_plane.clone(),
-                        nic.ifname().await,
-                        ip,
-                        shared_route_backend,
-                    )
-                } else {
-                    MagicDnsRuntime::default()
+                    result = nic.run(addresses.ipv4, addresses.ipv6) => result,
                 };
-                self.nic.install(nic, magic_dns).await;
+                match run_result {
+                    Ok(()) => {
+                        let magic_dns = if let Some(ip) = addresses.ipv4 {
+                            let shared_route_backend = nic.shared_route_backend_for_dns();
+                            MagicDnsRuntime::start(
+                                self.global_ctx.clone(),
+                                self.packet_plane.clone(),
+                                nic.ifname().await,
+                                ip,
+                                shared_route_backend,
+                            )
+                        } else {
+                            MagicDnsRuntime::default()
+                        };
+                        self.nic.install(nic, magic_dns).await;
+                    }
+                    Err(error)
+                        if self.global_ctx.get_flags().dev_name.is_empty()
+                            && crate::instance::virtual_nic::is_tun_unavailable_error(&error) =>
+                    {
+                        tracing::warn!(
+                            ?error,
+                            "kernel TUN creation is unavailable during DHCP update; automatically falling back to --no-tun user-space smoltcp stack"
+                        );
+                        let mut flags = self.global_ctx.get_flags();
+                        flags.no_tun = true;
+                        flags.use_smoltcp = true;
+                        self.global_ctx.set_flags(flags);
+                        self.packet_plane.latch_no_tun_fallback();
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         self.set_addresses(next);

@@ -518,19 +518,26 @@ impl PeerConn {
         self.peer_brutal_rx_bps
             .store(negotiated_brutal_rx_bps, Ordering::Release);
 
+        let local_identity = self.context.network_identity();
         let same_network = self
             .info
             .as_ref()
-            .is_some_and(|info| info.network_name == self.context.network_identity().network_name);
+            .is_some_and(|info| info.network_name == local_identity.network_name);
+        let has_non_empty_secret = local_identity
+            .network_secret
+            .as_deref()
+            .is_some_and(|secret| !secret.is_empty())
+            || !Self::network_secret_digest_is_empty(&local_identity);
         let auth_level_authenticated = self.noise_handshake_result.as_ref().is_none_or(|noise| {
-            !matches!(
+            matches!(
                 noise.secure_auth_level,
-                SecureAuthLevel::EncryptedUnauthenticated
+                SecureAuthLevel::NetworkSecretConfirmed
             )
         });
         let tls_auth_active = self.is_quic_hy2_tunnel()
             && remote_has_tls_auth_v1
             && same_network
+            && has_non_empty_secret
             && auth_level_authenticated;
         self.transport_authenticated_aead
             .store(tls_auth_active, Ordering::Release);

@@ -457,6 +457,9 @@ struct NetworkOptions {
 
     #[arg(long, env = "ET_TLD_DNS_ZONE", hide = true)]
     tld_dns_zone: Option<String>,
+
+    #[arg(long, env = "ET_NIC_BACKEND", hide = true)]
+    nic_backend: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -728,6 +731,13 @@ impl NetworkOptions {
     }
 
     fn merge_into(&self, cfg: &TomlConfigLoader) -> anyhow::Result<()> {
+        if let Some(backend) = &self.nic_backend {
+            tracing::warn!(
+                nic_backend = %backend,
+                "--nic-backend is deprecated in EasyTier v4 and ignored; constrained hosts automatically fall back to user-space smoltcp when /dev/net/tun is unavailable"
+            );
+        }
+
         if self.hostname.is_some() {
             cfg.set_hostname(self.hostname.clone());
         }
@@ -2442,5 +2452,18 @@ virtual_ip = "10.144.144.9/24"
                 ]
             );
         }
+    }
+
+    #[test]
+    fn deprecated_nic_backend_flag_is_accepted_as_hidden_compat_noop() {
+        let cli = Cli::try_parse_from([
+            "easytier-core",
+            "--network-name",
+            "mesh-demo",
+            "--nic-backend",
+            "auto",
+        ])
+        .expect("legacy --nic-backend flag must parse cleanly without aborting clap");
+        assert_eq!(cli.network_options.nic_backend.as_deref(), Some("auto"));
     }
 }

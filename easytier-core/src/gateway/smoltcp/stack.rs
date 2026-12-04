@@ -4,15 +4,17 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
 
-use crate::packet::ZCPacket;
+use crate::packet::{PAYLOAD_OFFSET_FOR_NIC_PACKET, ZCPacket};
 
-use super::tokio_smoltcp::{BufferSize, Net, NetConfig, TcpListener, channel_device};
+use super::tokio_smoltcp::{
+    BufferSize, DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE, Net, NetConfig, TcpListener, channel_device,
+};
 use crate::gateway::proxy::traits::TcpProxyStream;
 
 pub struct SmolTcpStack {
     ingress_tx: mpsc::Sender<ZCPacket>,
     local_port: u16,
-    output_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+    output_rx: Mutex<Option<mpsc::Receiver<bytes::BytesMut>>>,
     listener: Mutex<TcpListener>,
     _net: Net,
     tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
@@ -34,7 +36,7 @@ impl SmolTcpStack {
                     ?packet,
                     "receive from peer send to smoltcp packet"
                 );
-                if let Err(err) = stack_sink.send(Ok(packet.payload().to_vec())).await {
+                if let Err(err) = stack_sink.send(Ok(packet.payload_bytes())).await {
                     tracing::error!(
                         target: "easytier_core::gateway::stack",
                         ?err,
@@ -56,11 +58,12 @@ impl SmolTcpStack {
                 format!("{local_ip}/24").parse().unwrap(),
                 vec![format!("{local_ip}").parse().unwrap()],
                 Some(BufferSize {
-                    tcp_rx_size: 1024 * 16,
-                    tcp_tx_size: 1024 * 16,
+                    tcp_rx_size: DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE,
+                    tcp_tx_size: DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE,
                     ..Default::default()
                 }),
-            ),
+            )
+            .with_tx_headroom(PAYLOAD_OFFSET_FOR_NIC_PACKET),
         );
         net.set_any_ip(true);
         let listener = net
@@ -78,6 +81,10 @@ impl SmolTcpStack {
         }))
     }
 
+    pub const fn stream_buffer_size() -> usize {
+        DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE
+    }
+
     pub fn local_port(&self) -> u16 {
         self.local_port
     }
@@ -89,7 +96,7 @@ impl SmolTcpStack {
             .map_err(|err| anyhow::anyhow!("send to smoltcp ingress failed: {:?}", err))
     }
 
-    pub async fn take_output_rx(&self) -> anyhow::Result<mpsc::Receiver<Vec<u8>>> {
+    pub async fn take_output_rx(&self) -> anyhow::Result<mpsc::Receiver<bytes::BytesMut>> {
         self.output_rx
             .lock()
             .await
@@ -190,5 +197,12 @@ mod tests {
         }
         peers.sort_unstable();
         assert_eq!(peers, vec![40000, 40001]);
+    }
+
+    #[test]
+    fn stream_buffer_size_meets_high_bdp_minimum() {
+        assert!(SmolTcpStack::stream_buffer_size() >= 512 * 1024);
+        #[cfg(all(target_pointer_width = "64", not(target_family = "wasm")))]
+        assert_eq!(SmolTcpStack::stream_buffer_size(), 1024 * 1024);
     }
 }

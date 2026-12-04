@@ -16,9 +16,10 @@ use crate::{
     foundation::task::reap_joinset_background,
     gateway::dataplane::{
         DataPlaneConsumerLease, DataPlaneError, DataPlaneErrorKind, DataPlaneRuntime,
-        DataPlaneTcpConnectOptions, DataPlaneTcpStream,
+        DataPlaneTcpConnectOptions, DataPlaneTcpStream, DataPlaneUdpSocket,
     },
     host::dns::DnsResolver,
+    process_runtime::{ProtectedTcpPortLease, ProtectedTcpPortRegistry},
     socket::{
         SocketContext,
         tcp::{
@@ -31,8 +32,44 @@ use crate::{
 
 use super::{
     AcceptAuthentication, AsyncTcpConnector, Config, HostSocks5ServerRuntime, PasswordAuth, Result,
-    Socks5Socket, SocksError, codec::ReplyError, resolve_udp_reply_ip,
+    Socks5Socket, SocksError,
+    codec::ReplyError,
+    host::{Socks5OverlayUdpRouter, Socks5OverlayUdpSocket},
+    resolve_udp_reply_ip,
 };
+
+#[async_trait::async_trait]
+impl Socks5OverlayUdpSocket for DataPlaneUdpSocket {
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        Self::send_to(self, buf, addr).await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        Self::recv_from(self, buf).await
+    }
+}
+
+#[async_trait::async_trait]
+impl<H> Socks5OverlayUdpRouter for DataPlaneRuntime<H>
+where
+    H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
+{
+    async fn has_overlay_route(&self, dst_ip: std::net::Ipv4Addr) -> bool {
+        self.has_overlay_udp_route(dst_ip).await
+    }
+
+    async fn bind_overlay_udp(&self) -> anyhow::Result<Arc<dyn Socks5OverlayUdpSocket>> {
+        let sock = self
+            .data_plane_udp_bind(0, Duration::from_secs(5))
+            .await
+            .map_err(anyhow::Error::new)?;
+        Ok(Arc::new(sock))
+    }
+}
+
+pub(crate) fn should_protect_socks5_bind_addr(bind_addr: SocketAddr) -> bool {
+    bind_addr.ip().is_loopback()
+}
 
 struct Socks5DataPlaneConnector<H>
 where
@@ -142,9 +179,11 @@ where
     runtime_config: CoreRuntimeConfigStore,
     data_plane: Arc<DataPlaneRuntime<H>>,
     host: Arc<H>,
+    protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
     socket_context: SocketContext,
     command_runtime: Arc<HostSocks5ServerRuntime<H>>,
     consumer_lease: Mutex<Option<DataPlaneConsumerLease>>,
+    protected_port_lease: Mutex<Option<ProtectedTcpPortLease>>,
     tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
 }
 
@@ -156,18 +195,25 @@ where
         runtime_config: CoreRuntimeConfigStore,
         data_plane: Arc<DataPlaneRuntime<H>>,
         host: Arc<H>,
+        protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
         dns: Arc<dyn DnsResolver>,
         socket_context: SocketContext,
     ) -> Arc<Self> {
+        let command_runtime = Arc::new(
+            HostSocks5ServerRuntime::new(host.clone(), dns, socket_context.clone())
+                .with_overlay_router(data_plane.clone()),
+        );
         Arc::new(Self {
             operation: Mutex::new(()),
             started: AtomicBool::new(false),
             runtime_config,
             data_plane,
-            host: host.clone(),
-            socket_context: socket_context.clone(),
-            command_runtime: Arc::new(HostSocks5ServerRuntime::new(host, dns, socket_context)),
+            host,
+            protected_tcp_ports,
+            socket_context,
+            command_runtime,
             consumer_lease: Mutex::new(None),
+            protected_port_lease: Mutex::new(None),
             tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
         })
     }
@@ -184,6 +230,12 @@ where
             .clone()
             .with_context(self.socket_context.clone());
         let listener = self.host.bind_tcp(options.with_bind(bind)).await?;
+        let actual_port = listener
+            .local_addr()
+            .map(|addr| addr.port())
+            .unwrap_or_else(|_| bind_addr.port());
+        let protected_lease = should_protect_socks5_bind_addr(bind_addr)
+            .then(|| self.protected_tcp_ports.protect(actual_port));
         let consumer_lease = self.data_plane.acquire_consumer_lease()?;
 
         self.tasks.lock().unwrap().spawn(reap_joinset_background(
@@ -211,6 +263,9 @@ where
                 }
             }
         });
+        if let Some(lease) = protected_lease {
+            self.protected_port_lease.lock().await.replace(lease);
+        }
         self.consumer_lease.lock().await.replace(consumer_lease);
         Ok(())
     }
@@ -230,6 +285,7 @@ where
 
     async fn stop_inner(&self) {
         self.started.store(false, Ordering::Release);
+        self.protected_port_lease.lock().await.take();
         self.consumer_lease.lock().await.take();
         let mut tasks = {
             let mut tasks = self.tasks.lock().unwrap();
@@ -241,5 +297,36 @@ where
     pub(crate) async fn stop(&self) {
         let _operation = self.operation.lock().await;
         self.stop_inner().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protects_socks5_port_only_when_bound_to_loopback() {
+        let registry = Arc::new(ProtectedTcpPortRegistry::default());
+
+        for loopback in ["127.0.0.1:1080", "[::1]:1080"] {
+            let addr: SocketAddr = loopback.parse().unwrap();
+            assert!(should_protect_socks5_bind_addr(addr));
+            let lease =
+                should_protect_socks5_bind_addr(addr).then(|| registry.protect(addr.port()));
+            assert!(registry.contains(1080));
+            drop(lease);
+            assert!(!registry.contains(1080));
+        }
+
+        for reachable in ["0.0.0.0:1080", "[::]:1080", "198.51.100.10:1080"] {
+            let addr: SocketAddr = reachable.parse().unwrap();
+            assert!(
+                !should_protect_socks5_bind_addr(addr),
+                "non-loopback SOCKS5 bind {addr} must remain reachable to remote --no-tun peers"
+            );
+            let _lease =
+                should_protect_socks5_bind_addr(addr).then(|| registry.protect(addr.port()));
+            assert!(!registry.contains(1080));
+        }
     }
 }

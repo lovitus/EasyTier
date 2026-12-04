@@ -1049,8 +1049,12 @@ mod tests {
             ..Default::default()
         };
 
-        let client_ctx = Arc::new(NoopPeerContext::default().with_flags(client_flags));
-        let server_ctx = Arc::new(NoopPeerContext::default().with_flags(server_flags));
+        let identity = crate::config::NetworkIdentity::new(
+            "default".to_owned(),
+            "shared-hy2-secret".to_owned(),
+        );
+        let client_ctx = Arc::new(NoopPeerContext::new(identity.clone()).with_flags(client_flags));
+        let server_ctx = Arc::new(NoopPeerContext::new(identity).with_flags(server_flags));
         let (sender, mut receiver) = create_packet_recv_chan();
         let peer = Peer::new(2, sender.clone(), client_ctx.clone());
 
@@ -1190,5 +1194,81 @@ mod tests {
         assert!(rx_tcp.peer_manager_header().unwrap().is_encrypted());
         cipher.decrypt(&mut rx_tcp).unwrap();
         assert_eq!(rx_tcp.payload(), b"tcp-fallback-must-encrypt");
+    }
+
+    #[tokio::test]
+    async fn tls_authenticated_aead_requires_non_empty_secret_and_enforces_control_packet_encryption()
+     {
+        let empty_secret_ctx = Arc::new(NoopPeerContext::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender.clone(), empty_secret_ctx.clone());
+
+        let (hy2_id, _hy2_server) = add_typed_connection(
+            &peer,
+            empty_secret_ctx.clone(),
+            empty_secret_ctx,
+            sender,
+            "quic-hy2",
+            "quic-hy2://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            10_000,
+        )
+        .await;
+        assert!(
+            !peer
+                .conns
+                .get(&hy2_id)
+                .unwrap()
+                .is_transport_authenticated_aead(),
+            "empty network_secret must never enable 1-hop inner AEAD skip"
+        );
+
+        let auth_ingress = crate::peers::PeerPacketIngress::Peer {
+            peer_id: 1,
+            conn_id: uuid::Uuid::from_u128(1),
+            transport_authenticated_aead: true,
+        };
+        for pkt_type in [
+            PacketType::TaRpc,
+            PacketType::RpcReq,
+            PacketType::RpcResp,
+            PacketType::KcpSrc,
+            PacketType::KcpDst,
+            PacketType::QuicSrc,
+            PacketType::QuicDst,
+        ] {
+            assert!(
+                !crate::peers::peer_manager::can_accept_unencrypted_local_packet(
+                    pkt_type as u8,
+                    2,
+                    1,
+                    2,
+                    1,
+                    auth_ingress,
+                    true,
+                    false,
+                ),
+                "{pkt_type:?} must retain inner encryption under PSK enable_encryption"
+            );
+        }
+
+        // Relayed packet in --secure-mode (ingress peer_id != header from_peer_id) must be rejected if unencrypted.
+        let relayed_ingress = crate::peers::PeerPacketIngress::Peer {
+            peer_id: 99,
+            conn_id: uuid::Uuid::from_u128(2),
+            transport_authenticated_aead: false,
+        };
+        assert!(
+            !crate::peers::peer_manager::can_accept_unencrypted_local_packet(
+                PacketType::Data as u8,
+                2,
+                1,
+                2,
+                2,
+                relayed_ingress,
+                true,
+                true,
+            )
+        );
     }
 }
