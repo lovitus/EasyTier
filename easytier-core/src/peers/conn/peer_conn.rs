@@ -526,8 +526,7 @@ impl PeerConn {
         let has_non_empty_secret = local_identity
             .network_secret
             .as_deref()
-            .is_some_and(|secret| !secret.is_empty())
-            || !Self::network_secret_digest_is_empty(&local_identity);
+            .is_some_and(|secret| !secret.is_empty());
         let auth_level_authenticated = self.noise_handshake_result.as_ref().is_none_or(|noise| {
             matches!(
                 noise.secure_auth_level,
