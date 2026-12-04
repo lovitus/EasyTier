@@ -84,14 +84,16 @@ impl CorePacketPlane {
     }
 
     pub fn latch_no_tun_fallback(&self) {
+        let force_smoltcp = cfg!(feature = "proxy-smoltcp-stack");
         let mut next = (*self.runtime_config.snapshot()).clone();
         next.services.proxy.no_tun = true;
-        next.services.proxy.force_smoltcp = true;
+        next.services.proxy.force_smoltcp |= force_smoltcp;
         self.runtime_config
             .replace_with_current(next, |current, updated| {
                 updated.peer = current.peer.clone();
                 updated.services.proxy.no_tun = true;
-                updated.services.proxy.force_smoltcp = true;
+                updated.services.proxy.force_smoltcp =
+                    current.services.proxy.force_smoltcp || force_smoltcp;
             });
     }
 

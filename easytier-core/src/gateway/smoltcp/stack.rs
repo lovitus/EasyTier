@@ -81,6 +81,7 @@ impl SmolTcpStack {
         }))
     }
 
+    #[cfg(test)]
     pub const fn stream_buffer_size() -> usize {
         DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE
     }

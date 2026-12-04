@@ -3708,6 +3708,7 @@ pub(crate) fn is_encrypted_payload_packet_type(packet_type: u8) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn can_accept_unencrypted_local_packet(
     packet_type: u8,
     my_peer_id: PeerId,

@@ -59,39 +59,7 @@ pub(super) fn compose_native_core_instance(
     } else {
         runtime_core_host_config()
     };
-    #[cfg_attr(
-        not(all(target_os = "linux", feature = "tun", not(mobile))),
-        allow(unused_mut)
-    )]
-    let mut normalized = CoreInstanceConfig::from_toml_with_host(&toml_config, &host_config)?;
-    #[cfg(all(target_os = "linux", feature = "tun", not(mobile)))]
-    {
-        use crate::common::config::ConfigLoader as _;
-
-        let flags = toml_config.get_flags();
-        if !normalized.services.proxy.no_tun && flags.dev_name.is_empty() {
-            let net_ns = crate::common::netns::NetNS::new(toml_config.get_netns());
-            let probe_result = net_ns.run(|| {
-                crate::instance::virtual_nic::ensure_tun_device_node_sync();
-                crate::instance::virtual_nic::probe_tun_device_path(std::path::Path::new(
-                    "/dev/net/tun",
-                ))
-            });
-            if let Err(err) = probe_result
-                && crate::instance::virtual_nic::is_tun_unavailable_io_error(&err)
-            {
-                tracing::warn!(
-                    ?err,
-                    "/dev/net/tun is unavailable in this environment; automatically falling back to --no-tun user-space smoltcp stack"
-                );
-                let mut fallback_flags = flags;
-                fallback_flags.no_tun = true;
-                fallback_flags.use_smoltcp = true;
-                toml_config.set_flags(fallback_flags);
-                normalized = CoreInstanceConfig::from_toml_with_host(&toml_config, &host_config)?;
-            }
-        }
-    }
+    let normalized = CoreInstanceConfig::from_toml_with_host(&toml_config, &host_config)?;
     let global_ctx = Arc::new(GlobalCtx::new_with_runtime_config(
         toml_config.clone(),
         &normalized,
@@ -107,10 +75,36 @@ pub(super) fn compose_native_core_instance(
         global_ctx.clone(),
         process_runtime,
         runtime_host.clone(),
-        host_config,
+        host_config.clone(),
     );
     adapters.instance_runtime = runtime_host;
-    NativeCoreInstance::from_toml(toml_config, adapters)
+    let instance = NativeCoreInstance::from_toml(toml_config, adapters)?;
+    #[cfg(all(target_os = "linux", feature = "tun", not(mobile)))]
+    if host_config.smoltcp_available {
+        let flags = global_ctx.get_flags();
+        if !flags.no_tun && flags.dev_name.is_empty() {
+            let probe_result = global_ctx.net_ns.run(|| {
+                crate::instance::virtual_nic::ensure_tun_device_node_sync();
+                crate::instance::virtual_nic::probe_tun_device_path(std::path::Path::new(
+                    "/dev/net/tun",
+                ))
+            });
+            if let Err(err) = probe_result
+                && crate::instance::virtual_nic::is_tun_unavailable_io_error(&err)
+            {
+                tracing::warn!(
+                    ?err,
+                    "/dev/net/tun is unavailable in this environment; automatically falling back to --no-tun user-space smoltcp stack"
+                );
+                let mut fallback_flags = flags;
+                fallback_flags.no_tun = true;
+                fallback_flags.use_smoltcp = true;
+                global_ctx.set_flags(fallback_flags);
+                instance.packet_plane().latch_no_tun_fallback();
+            }
+        }
+    }
+    Ok(instance)
 }
 
 impl CoreEventSink for GlobalCtx {

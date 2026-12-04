@@ -2137,16 +2137,16 @@ mod tests {
 
     #[test]
     fn tun_unavailable_classifier_and_probe_detect_constrained_container_errors() {
-        assert!(is_tun_unavailable_io_error(&io::Error::new(
-            io::ErrorKind::PermissionDenied,
+        assert!(super::is_tun_unavailable_io_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
             "Operation not permitted"
         )));
-        assert!(is_tun_unavailable_io_error(&io::Error::new(
-            io::ErrorKind::NotFound,
+        assert!(super::is_tun_unavailable_io_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
             "/dev/net/tun missing"
         )));
-        assert!(is_tun_unavailable_io_error(&io::Error::new(
-            io::ErrorKind::Unsupported,
+        assert!(super::is_tun_unavailable_io_error(&std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
             "TUN unsupported"
         )));
         #[cfg(unix)]
@@ -2160,21 +2160,22 @@ mod tests {
                 nix::errno::Errno::EOPNOTSUPP,
                 nix::errno::Errno::ENOSYS,
             ] {
-                let raw_err = io::Error::from_raw_os_error(errno as i32);
+                let raw_err = std::io::Error::from_raw_os_error(errno as i32);
                 assert!(
-                    is_tun_unavailable_io_error(&raw_err),
+                    super::is_tun_unavailable_io_error(&raw_err),
                     "errno {errno:?} must trigger automatic --no-tun fallback"
                 );
             }
         }
-        assert!(!is_tun_unavailable_io_error(&io::Error::new(
-            io::ErrorKind::AddrInUse,
+        assert!(!super::is_tun_unavailable_io_error(&std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
             "address in use"
         )));
 
-        let missing_probe =
-            probe_tun_device_path(std::path::Path::new("/nonexistent-easytier-tun-probe-node"))
-                .expect_err("missing device node must fail probe");
-        assert!(is_tun_unavailable_io_error(&missing_probe));
+        let missing_probe = super::probe_tun_device_path(std::path::Path::new(
+            "/nonexistent-easytier-tun-probe-node",
+        ))
+        .expect_err("missing device node must fail probe");
+        assert!(super::is_tun_unavailable_io_error(&missing_probe));
     }
 }
