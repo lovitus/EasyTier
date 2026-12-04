@@ -1226,6 +1226,7 @@ mod tests {
         let auth_ingress = crate::peers::PeerPacketIngress::Peer {
             peer_id: 1,
             conn_id: uuid::Uuid::from_u128(1),
+            origin: PeerConnectionOrigin::Direct,
             transport_authenticated_aead: true,
         };
         for pkt_type in [
@@ -1256,6 +1257,7 @@ mod tests {
         let relayed_ingress = crate::peers::PeerPacketIngress::Peer {
             peer_id: 99,
             conn_id: uuid::Uuid::from_u128(2),
+            origin: PeerConnectionOrigin::Direct,
             transport_authenticated_aead: false,
         };
         assert!(

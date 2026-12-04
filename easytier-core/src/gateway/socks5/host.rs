@@ -3,12 +3,12 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::{
+    foundation::time::{Duration, Instant},
     host::dns::{DnsQuery, DnsResolver},
     socket::{
         IpVersion, SocketContext,
@@ -313,10 +313,10 @@ where
             && let Some(router) = &association.overlay_router
             && router.has_overlay_route(dst_ipv4).await
         {
-            if let Some(overlay_sock) = association.get_or_bind_overlay_udp().await {
-                if let Err(error) = overlay_sock.send_to(data, target).await {
-                    tracing::debug!(?error, %target, "overlay SOCKS UDP send failed");
-                }
+            if let Some(overlay_sock) = association.get_or_bind_overlay_udp().await
+                && let Err(error) = overlay_sock.send_to(data, target).await
+            {
+                tracing::debug!(?error, %target, "overlay SOCKS UDP send failed");
             }
             continue;
         }

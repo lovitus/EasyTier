@@ -46,6 +46,7 @@ use crate::common::ifcfg::RegistryManager;
 
 use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicMember};
 
+#[cfg(any(not(mobile), test))]
 pub(crate) fn is_tun_unavailable_io_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
@@ -70,6 +71,7 @@ pub(crate) fn is_tun_unavailable_io_error(err: &io::Error) -> bool {
     false
 }
 
+#[cfg(any(not(mobile), test))]
 pub(crate) fn is_tun_unavailable_error(err: &Error) -> bool {
     match err {
         Error::IOError(io_err) => is_tun_unavailable_io_error(io_err),

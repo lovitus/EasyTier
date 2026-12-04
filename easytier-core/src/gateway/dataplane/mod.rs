@@ -401,6 +401,7 @@ where
         !peer_manager
             .get_msg_dst_peer(&IpAddr::V4(dst_ip))
             .await
+            .0
             .is_empty()
     }
 
@@ -783,13 +784,14 @@ where
         dst_addr: SocketAddr,
         options: DataPlaneTcpConnectOptions,
     ) -> DataPlaneResult<DataPlaneTcpStream> {
+        let kind_name = match kind {
+            WrappedTransportKind::Kcp => "KCP",
+            WrappedTransportKind::Quic => "QUIC",
+        };
         let source_addr = options.source_hint.ok_or_else(|| {
             DataPlaneError::new(
                 DataPlaneErrorKind::PathNotReady,
-                format!(
-                    "{} gateway route requires a logical source address",
-                    kind.as_str()
-                ),
+                format!("{kind_name} gateway route requires a logical source address"),
             )
         })?;
         let transport_proxy = self
@@ -799,7 +801,7 @@ where
             .ok_or_else(|| {
                 DataPlaneError::new(
                     DataPlaneErrorKind::PathNotReady,
-                    format!("{} source transport is not ready", kind.as_str()),
+                    format!("{kind_name} source transport is not ready"),
                 )
             })?;
         let stream = self

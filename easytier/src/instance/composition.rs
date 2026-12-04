@@ -59,6 +59,10 @@ pub(super) fn compose_native_core_instance(
     } else {
         runtime_core_host_config()
     };
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "tun", not(mobile))),
+        allow(unused_mut)
+    )]
     let mut normalized = CoreInstanceConfig::from_toml_with_host(&toml_config, &host_config)?;
     #[cfg(all(target_os = "linux", feature = "tun", not(mobile)))]
     {
