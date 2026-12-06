@@ -46,9 +46,9 @@ instance_id_backup = "keep"
 }
 
 func TestBindInstanceIdentityPrependsCanonicalKeys(t *testing.T) {
-	got := bindInstanceIdentity("hostname = \"node\"\n", "11111111-2222-4333-8444-555555555555", "mihomo")
+	got := bindInstanceIdentity("hostname = \"node\"\n", "11111111-2222-4333-8444-555555555555", "sample-node")
 	wantPrefix := `instance_id = "11111111-2222-4333-8444-555555555555"
-instance_name = "mihomo"
+instance_name = "sample-node"
 `
 	if !strings.HasPrefix(got, wantPrefix) {
 		t.Fatalf("bindInstanceIdentity() = %q, want prefix %q", got, wantPrefix)

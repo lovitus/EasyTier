@@ -14,6 +14,8 @@ use quinn::{
 };
 use quinn_proto::RttEstimator;
 
+use super::stealth_udp::{SALAMANDER_SALT_LEN, StealthMode};
+
 pub const BYTES_PER_MEGABIT: u64 = 125_000;
 pub const INITIAL_QUIC_MTU: u16 = 1200;
 pub const IPV4_PMTU_UPPER_BOUND: u16 = 1444;
@@ -47,10 +49,34 @@ pub fn resolve_mbps_param(url: &url::Url, key: &str, flag_default: u32) -> u32 {
         .unwrap_or(flag_default)
 }
 
-pub fn build_endpoint_config() -> EndpointConfig {
+#[inline]
+pub const fn stealth_overhead_bytes(stealth_mode: StealthMode) -> u16 {
+    match stealth_mode {
+        StealthMode::H3 => 0,
+        StealthMode::Salamander => SALAMANDER_SALT_LEN as u16,
+    }
+}
+
+#[inline]
+pub const fn effective_endpoint_max_udp_payload(stealth_mode: StealthMode) -> u16 {
+    ENDPOINT_MAX_UDP_PAYLOAD - stealth_overhead_bytes(stealth_mode)
+}
+
+#[inline]
+pub const fn effective_pmtu_upper_bound(is_ipv6: bool, stealth_mode: StealthMode) -> u16 {
+    let base = if is_ipv6 {
+        IPV6_PMTU_UPPER_BOUND
+    } else {
+        IPV4_PMTU_UPPER_BOUND
+    };
+    base - stealth_overhead_bytes(stealth_mode)
+}
+
+pub fn build_endpoint_config(stealth_mode: StealthMode) -> EndpointConfig {
     let mut cfg = EndpointConfig::default();
-    cfg.max_udp_payload_size(ENDPOINT_MAX_UDP_PAYLOAD)
-        .expect("1472 is a valid QUIC max_udp_payload_size");
+    let max_udp_payload = effective_endpoint_max_udp_payload(stealth_mode);
+    cfg.max_udp_payload_size(max_udp_payload)
+        .expect("effective QUIC max_udp_payload_size is valid");
     cfg
 }
 
@@ -326,15 +352,12 @@ impl Controller for BrutalController {
 pub fn build_hy2_transport_config(
     is_ipv6: bool,
     brutal_state: Option<Arc<BrutalSharedState>>,
+    stealth_mode: StealthMode,
 ) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
 
     let mut mtud = MtuDiscoveryConfig::default();
-    mtud.upper_bound(if is_ipv6 {
-        IPV6_PMTU_UPPER_BOUND
-    } else {
-        IPV4_PMTU_UPPER_BOUND
-    });
+    mtud.upper_bound(effective_pmtu_upper_bound(is_ipv6, stealth_mode));
 
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(32))
         .max_concurrent_uni_streams(VarInt::from_u32(8))
@@ -361,4 +384,38 @@ pub fn build_hy2_transport_config(
     }
 
     Arc::new(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn salamander_clamps_endpoint_payload_and_pmtu_bounds_by_8_bytes() {
+        assert_eq!(effective_endpoint_max_udp_payload(StealthMode::H3), 1472);
+        assert_eq!(
+            effective_endpoint_max_udp_payload(StealthMode::Salamander),
+            1464
+        );
+
+        assert_eq!(effective_pmtu_upper_bound(false, StealthMode::H3), 1444);
+        assert_eq!(
+            effective_pmtu_upper_bound(false, StealthMode::Salamander),
+            1436
+        );
+
+        assert_eq!(effective_pmtu_upper_bound(true, StealthMode::H3), 1424);
+        assert_eq!(
+            effective_pmtu_upper_bound(true, StealthMode::Salamander),
+            1416
+        );
+
+        let ep_h3 = build_endpoint_config(StealthMode::H3);
+        let ep_sal = build_endpoint_config(StealthMode::Salamander);
+        assert_eq!(ep_h3.get_max_udp_payload_size(), 1472);
+        assert_eq!(ep_sal.get_max_udp_payload_size(), 1464);
+
+        let _ = build_hy2_transport_config(false, None, StealthMode::Salamander);
+        let _ = build_hy2_transport_config(true, None, StealthMode::Salamander);
+    }
 }

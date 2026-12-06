@@ -842,4 +842,30 @@ mod dns_tests {
         );
         assert_eq!(config.get_dns(), Some(cleared));
     }
+
+    #[test]
+    fn patched_flags_reject_invalid_transport_priority_and_partial_cert_pair() {
+        let host = crate::instance::CoreInstanceHostConfig::default();
+
+        let candidate = TomlConfig::default();
+        candidate.patch_flags(FlagsPatch {
+            transport_priority: Some("not-a-valid-scheme".to_owned()),
+            ..Default::default()
+        });
+        assert!(CoreInstanceConfig::from_toml_with_host(&candidate, &host).is_err());
+
+        let cert_only = TomlConfig::default();
+        cert_only.patch_flags(FlagsPatch {
+            stealth_cert_path: Some("/tmp/cert.pem".to_owned()),
+            ..Default::default()
+        });
+        assert!(CoreInstanceConfig::from_toml_with_host(&cert_only, &host).is_err());
+
+        let valid_compat = TomlConfig::default();
+        valid_compat.patch_flags(FlagsPatch {
+            transport_priority: Some("compatibility-first".to_owned()),
+            ..Default::default()
+        });
+        assert!(CoreInstanceConfig::from_toml_with_host(&valid_compat, &host).is_ok());
+    }
 }

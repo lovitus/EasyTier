@@ -22,7 +22,13 @@ use cidr::IpCidr;
 use clap::{
     Arg, ArgMatches, CommandFactory, FromArgMatches, Parser, builder::TypedValueParser as _,
 };
-use easytier_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
+use easytier_core::{
+    config::{
+        DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config, validate_flags,
+        warn_stealth_posture_hazards,
+    },
+    connectivity::transport_priority::TransportPriority,
+};
 use guarden::defer;
 use prost_types::field_descriptor_proto::Type;
 use rust_i18n::t;
@@ -35,10 +41,9 @@ use std::{
     process::ExitCode,
     sync::{Arc, atomic::AtomicBool},
 };
-use strum::VariantArray;
 use tokio::io::AsyncReadExt;
 
-use crate::tunnel::IpScheme;
+use crate::tunnel::{IpScheme, expand_default_listeners};
 #[cfg(feature = "jemalloc-prof")]
 use jemalloc_ctl::{Access as _, AsName as _, epoch, stats};
 use serde::Serialize;
@@ -457,9 +462,6 @@ struct NetworkOptions {
 
     #[arg(long, env = "ET_TLD_DNS_ZONE", hide = true)]
     tld_dns_zone: Option<String>,
-
-    #[arg(long, env = "ET_NIC_BACKEND", hide = true)]
-    nic_backend: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -540,18 +542,19 @@ impl Cli {
         count
     }
 
-    fn gen_listeners(addr: SocketAddr) -> impl Iterator<Item = String> {
-        let dynamic = addr.port() == 0;
-        IpScheme::VARIANTS.iter().map(move |proto| {
-            let mut addr = addr;
-            if !dynamic {
-                addr.set_port(addr.port() + proto.port_offset());
-            }
-            format!("{}://{}", proto, addr)
-        })
+    fn gen_listeners(addr: SocketAddr, priority: &TransportPriority) -> Vec<String> {
+        expand_default_listeners(addr, priority)
     }
 
     fn parse_listeners(no_listener: bool, listeners: Vec<String>) -> anyhow::Result<Vec<String>> {
+        Self::parse_listeners_with_priority(no_listener, listeners, &TransportPriority::auto())
+    }
+
+    fn parse_listeners_with_priority(
+        no_listener: bool,
+        listeners: Vec<String>,
+        priority: &TransportPriority,
+    ) -> anyhow::Result<Vec<String>> {
         if no_listener || listeners.is_empty() {
             return Ok(vec![]);
         }
@@ -560,20 +563,20 @@ impl Cli {
 
         for l in listeners.into_iter() {
             if let Ok(port) = l.parse::<u16>() {
-                parsed.extend(Self::gen_listeners(SocketAddr::new(
-                    "0.0.0.0".parse()?,
-                    port,
-                )));
+                parsed.extend(Self::gen_listeners(
+                    SocketAddr::new("0.0.0.0".parse()?, port),
+                    priority,
+                ));
                 continue;
             }
 
             if let Ok(ip) = l.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010)));
+                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010), priority));
                 continue;
             }
 
             if let Ok(addr) = l.parse::<SocketAddr>() {
-                parsed.extend(Self::gen_listeners(addr));
+                parsed.extend(Self::gen_listeners(addr, priority));
                 continue;
             }
 
@@ -731,12 +734,23 @@ impl NetworkOptions {
     }
 
     fn merge_into(&self, cfg: &TomlConfigLoader) -> anyhow::Result<()> {
-        if let Some(backend) = &self.nic_backend {
-            tracing::warn!(
-                nic_backend = %backend,
-                "--nic-backend is deprecated in EasyTier v4 and ignored; constrained hosts automatically fall back to user-space smoltcp when /dev/net/tun is unavailable"
-            );
+        // Patch flags first so effective transport_priority governs bare/default listener expansion.
+        let mut flags = self.flags.clone();
+        #[allow(deprecated)]
+        if flags.tld_dns_zone.is_none() {
+            flags.tld_dns_zone = self.tld_dns_zone.clone();
         }
+        cfg.patch_flags(flags);
+        #[cfg(not(feature = "tun"))]
+        cfg.patch_flags(FlagsPatch {
+            no_tun: Some(true),
+            ..Default::default()
+        });
+
+        let effective_flags = cfg.get_flags();
+        validate_flags(&effective_flags)?;
+        validate_stealth_cert_key_files(&effective_flags)?;
+        let priority = TransportPriority::parse(&effective_flags.transport_priority)?;
 
         if self.hostname.is_some() {
             cfg.set_hostname(self.hostname.clone());
@@ -808,15 +822,19 @@ impl NetworkOptions {
 
         if self.no_listener || !self.listeners.is_empty() {
             cfg.set_listeners(
-                Cli::parse_listeners(self.no_listener, self.listeners.clone())
-                    .with_context(|| format!("failed to parse listeners: {:?}", self.listeners))?
-                    .into_iter()
-                    .map(|s| s.parse().unwrap())
-                    .collect(),
+                Cli::parse_listeners_with_priority(
+                    self.no_listener,
+                    self.listeners.clone(),
+                    &priority,
+                )
+                .with_context(|| format!("failed to parse listeners: {:?}", self.listeners))?
+                .into_iter()
+                .map(|s| s.parse().unwrap())
+                .collect(),
             );
         } else if cfg.get_listeners().is_none() {
             cfg.set_listeners(
-                Cli::parse_listeners(false, vec!["11010".to_string()])?
+                Cli::parse_listeners_with_priority(false, vec!["11010".to_string()], &priority)?
                     .into_iter()
                     .map(|s| s.parse().unwrap())
                     .collect(),
@@ -976,18 +994,6 @@ impl NetworkOptions {
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         }
-
-        let mut flags = self.flags.clone();
-        #[allow(deprecated)]
-        if flags.tld_dns_zone.is_none() {
-            flags.tld_dns_zone = self.tld_dns_zone.clone();
-        }
-        cfg.patch_flags(flags);
-        #[cfg(not(feature = "tun"))]
-        cfg.patch_flags(FlagsPatch {
-            no_tun: Some(true),
-            ..Default::default()
-        });
 
         if !self.exit_nodes.is_empty() {
             cfg.set_exit_nodes(self.exit_nodes.clone());
@@ -1638,6 +1644,32 @@ pub async fn main() -> ExitCode {
     ExitCode::from(ret_code)
 }
 
+fn validate_stealth_cert_key_files(flags: &Flags) -> anyhow::Result<()> {
+    let cert = flags.stealth_cert_path.trim();
+    let key = flags.stealth_key_path.trim();
+    if cert.is_empty() && key.is_empty() {
+        return Ok(());
+    }
+    if cert.is_empty() || key.is_empty() {
+        anyhow::bail!("stealth_cert_path and stealth_key_path must both be configured together");
+    }
+    #[cfg(feature = "quic")]
+    {
+        crate::tunnel::quic_hy2::tls::load_pem_cert_and_key(
+            std::path::Path::new(cert),
+            std::path::Path::new(key),
+        )?;
+    }
+    #[cfg(not(feature = "quic"))]
+    {
+        std::fs::metadata(cert)
+            .with_context(|| format!("failed to access stealth_cert_path '{cert}'"))?;
+        std::fs::metadata(key)
+            .with_context(|| format!("failed to access stealth_key_path '{key}'"))?;
+    }
+    Ok(())
+}
+
 async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
     // Check if a config file is provided
     let config_files = cli
@@ -1645,17 +1677,41 @@ async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("--config-file is required when using --check-config"))?;
 
+    let cli_only = TomlConfigLoader::default();
+    cli_only.patch_flags(cli.network_options.flags.clone());
+    let cli_flags = cli_only.get_flags();
+    validate_flags(&cli_flags)?;
+    validate_stealth_cert_key_files(&cli_flags)?;
+
     for config_file in config_files {
-        if config_file == &PathBuf::from("-") {
+        let cfg = if config_file == &PathBuf::from("-") {
             let mut stdin = String::new();
             _ = tokio::io::stdin()
                 .read_to_string(&mut stdin)
                 .await
                 .context("failed to read config from stdin")?;
-            load_toml_config_from_str_with_source("stdin", stdin.as_str())?;
+            load_toml_config_from_str_with_source("stdin", stdin.as_str())?
         } else {
-            load_toml_config_from_path(config_file)?;
+            load_toml_config_from_path(config_file)?
         };
+        if cli.network_options.can_merge(
+            &cfg,
+            ConfigFileSource::CliConfigFile,
+            config_files.len(),
+            0,
+        ) {
+            cli.network_options
+                .merge_into(&cfg)
+                .with_context(|| format!("failed to merge cli options into {:?}", config_file))?;
+        }
+        let flags = cfg.get_flags();
+        validate_flags(&flags)?;
+        validate_stealth_cert_key_files(&flags)?;
+        warn_stealth_posture_hazards(
+            &flags,
+            &cfg.get_listener_uris(),
+            cfg.get_network_identity().network_secret.as_deref(),
+        );
     }
 
     Ok(())
@@ -1665,6 +1721,7 @@ async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::proto::common::CompressionAlgoPb;
+    use strum::VariantArray;
 
     /// Parses the flags the way the binary does.
     fn parse_flags(argv: &[&str]) -> Result<FlagsPatch, clap::Error> {
@@ -1771,38 +1828,94 @@ mod tests {
     fn test_parse_listeners() {
         type IpSchemeMap = fn(&IpScheme) -> String;
 
-        let cases: [(&str, IpSchemeMap); _] = [
-            ("0", |s| format!("{}://0.0.0.0:0", s)),
-            ("11010", |s| {
-                format!("{}://0.0.0.0:{}", s, 11010 + s.port_offset())
-            }),
-            ("1.1.1.1", |s| {
-                format!("{}://1.1.1.1:{}", s, 11010 + s.port_offset())
-            }),
-            ("1.1.1.1:50000", |s| {
-                format!("{}://1.1.1.1:{}", s, 50000 + s.port_offset())
-            }),
-            ("[::1]", |s| {
-                format!("{}://[::1]:{}", s, 11010 + s.port_offset())
-            }),
-            ("[::1]:50000", |s| {
-                format!("{}://[::1]:{}", s, 50000 + s.port_offset())
-            }),
+        let compat = TransportPriority::compatibility_first();
+        let cases: [(&str, fn(&str, u16) -> String, IpSchemeMap); _] = [
+            (
+                "0",
+                |s, _| format!("{s}://0.0.0.0:0"),
+                |s| format!("{}://0.0.0.0:0", s),
+            ),
+            (
+                "11010",
+                |s, o| format!("{s}://0.0.0.0:{}", 11010 + o),
+                |s| format!("{}://0.0.0.0:{}", s, 11010 + s.port_offset()),
+            ),
+            (
+                "1.1.1.1",
+                |s, o| format!("{s}://1.1.1.1:{}", 11010 + o),
+                |s| format!("{}://1.1.1.1:{}", s, 11010 + s.port_offset()),
+            ),
+            (
+                "1.1.1.1:50000",
+                |s, o| format!("{s}://1.1.1.1:{}", 50000 + o),
+                |s| format!("{}://1.1.1.1:{}", s, 50000 + s.port_offset()),
+            ),
+            (
+                "[::1]",
+                |s, o| format!("{s}://[::1]:{}", 11010 + o),
+                |s| format!("{}://[::1]:{}", s, 11010 + s.port_offset()),
+            ),
+            (
+                "[::1]:50000",
+                |s, o| format!("{s}://[::1]:{}", 50000 + o),
+                |s| format!("{}://[::1]:{}", s, 50000 + s.port_offset()),
+            ),
         ];
 
-        for (input, output) in cases {
+        for (input, hy2_map, compat_map) in cases {
+            #[cfg(not(feature = "quic"))]
+            let _ = hy2_map;
+            let mut expected_compat: Vec<String> =
+                IpScheme::VARIANTS.iter().map(compat_map).collect();
+            #[cfg(feature = "quic")]
+            expected_compat.push(hy2_map("quic-hy2", 4));
+            assert_eq!(
+                Cli::parse_listeners_with_priority(false, vec![input.to_string()], &compat)
+                    .unwrap(),
+                expected_compat
+            );
+
+            #[cfg(feature = "quic")]
             assert_eq!(
                 Cli::parse_listeners(false, vec![input.to_string()]).unwrap(),
-                IpScheme::VARIANTS.iter().map(output).collect::<Vec<_>>()
+                vec![hy2_map("quic-hy2", 4)]
             );
         }
 
-        let input = cases.iter().map(|(i, _)| i.to_string()).collect::<Vec<_>>();
+        let input = cases
+            .iter()
+            .map(|(i, _, _)| i.to_string())
+            .collect::<Vec<_>>();
         let output = cases
             .iter()
-            .flat_map(|(_, o)| IpScheme::VARIANTS.iter().map(o))
+            .flat_map(|(_, hy2_map, compat_map)| {
+                #[cfg(not(feature = "quic"))]
+                let _ = hy2_map;
+                let mut v: Vec<String> = IpScheme::VARIANTS.iter().map(compat_map).collect();
+                #[cfg(feature = "quic")]
+                v.push(hy2_map("quic-hy2", 4));
+                v
+            })
             .collect::<Vec<_>>();
-        assert_eq!(Cli::parse_listeners(false, input).unwrap(), output);
+        assert_eq!(
+            Cli::parse_listeners_with_priority(false, input, &compat).unwrap(),
+            output
+        );
+
+        let csv_priority = TransportPriority::parse("quic-hy2,tcp").unwrap();
+        let expected_csv = if cfg!(feature = "quic") {
+            vec![
+                "quic-hy2://0.0.0.0:11014".to_owned(),
+                "tcp://0.0.0.0:11010".to_owned(),
+            ]
+        } else {
+            vec!["tcp://0.0.0.0:11010".to_owned()]
+        };
+        assert_eq!(
+            Cli::parse_listeners_with_priority(false, vec!["11010".to_owned()], &csv_priority)
+                .unwrap(),
+            expected_csv
+        );
 
         let cases: [(IpSchemeMap, IpSchemeMap); _] = [
             (
@@ -2425,15 +2538,12 @@ virtual_ip = "10.144.144.9/24"
     }
 
     #[test]
-    fn parse_listeners_keeps_bare_port_vanilla_and_accepts_explicit_quic_hy2() {
-        let bare = Cli::parse_listeners(false, vec!["11010".to_owned()]).unwrap();
-        assert!(
-            bare.iter().all(|u| !u.starts_with("quic-hy2://")),
-            "bare -l 11010 must remain vanilla: {bare:?}"
-        );
-
+    fn parse_listeners_defaults_to_stealth_first_quic_hy2_and_honors_compatibility_opt_in() {
         #[cfg(feature = "quic")]
         {
+            let bare = Cli::parse_listeners(false, vec!["11010".to_owned()]).unwrap();
+            assert_eq!(bare, vec!["quic-hy2://0.0.0.0:11014".to_owned()]);
+
             let hy2 = Cli::parse_listeners(
                 false,
                 vec![
@@ -2452,18 +2562,52 @@ virtual_ip = "10.144.144.9/24"
                 ]
             );
         }
+
+        // Verify NetworkOptions::merge_into patches flags BEFORE default "11010" listener expansion.
+        let matches = cli_command()
+            .try_get_matches_from([
+                "easytier-core",
+                "--transport-priority",
+                "compatibility-first",
+            ])
+            .unwrap();
+        let mut compat_cli = Cli::from_arg_matches(&matches).unwrap();
+        compat_cli.network_options.flags = flags_from(&matches).unwrap();
+        let compat_cfg = TomlConfigLoader::default();
+        compat_cli.network_options.merge_into(&compat_cfg).unwrap();
+        let compat_listeners = compat_cfg.get_listener_uris();
+        assert!(
+            compat_listeners
+                .iter()
+                .any(|u| u.as_str() == "tcp://0.0.0.0:11010"),
+            "compatibility-first without -l must expand vanilla listeners: {compat_listeners:?}"
+        );
+
+        let invalid_matches = cli_command()
+            .try_get_matches_from(["easytier-core", "--transport-priority", "invalid_scheme"])
+            .unwrap();
+        let mut invalid_cli = Cli::from_arg_matches(&invalid_matches).unwrap();
+        invalid_cli.network_options.flags = flags_from(&invalid_matches).unwrap();
+        assert!(
+            invalid_cli
+                .network_options
+                .merge_into(&TomlConfigLoader::default())
+                .is_err(),
+            "invalid --transport-priority must fail merge_into validation"
+        );
     }
 
     #[test]
-    fn deprecated_nic_backend_flag_is_accepted_as_hidden_compat_noop() {
-        let cli = Cli::try_parse_from([
-            "easytier-core",
-            "--network-name",
-            "mesh-demo",
-            "--nic-backend",
-            "auto",
-        ])
-        .expect("legacy --nic-backend flag must parse cleanly without aborting clap");
-        assert_eq!(cli.network_options.nic_backend.as_deref(), Some("auto"));
+    fn removed_nic_backend_flag_is_rejected_by_clap() {
+        let err = cli_command()
+            .try_get_matches_from([
+                "easytier-core",
+                "--network-name",
+                "mesh-demo",
+                "--nic-backend",
+                "auto",
+            ])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }

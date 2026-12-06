@@ -98,6 +98,7 @@ struct ActiveUdpPortMapping {
     local_listener: url::Url,
     local_addr: SocketAddr,
     gateway_external_port: u16,
+    gateway_external_ip: Option<Ipv4Addr>,
 }
 
 impl fmt::Debug for ActiveUdpPortMapping {
@@ -107,6 +108,7 @@ impl fmt::Debug for ActiveUdpPortMapping {
             .field("local_listener", &self.local_listener)
             .field("local_addr", &self.local_addr)
             .field("gateway_external_port", &self.gateway_external_port)
+            .field("gateway_external_ip", &self.gateway_external_ip)
             .finish()
     }
 }
@@ -142,12 +144,14 @@ impl ActiveUdpPortMapping {
                 .with_context(|| {
                     format!("map udp socket for {local_listener} via nat-pmp gateway {gateway}")
                 })?;
+        let gateway_external_ip = query_nat_pmp_external_ip(gateway).await;
 
         Ok(Self {
             backend: PortMappingBackend::NatPmp { gateway },
             local_listener: local_listener.clone(),
             local_addr,
             gateway_external_port,
+            gateway_external_ip,
         })
     }
 
@@ -187,6 +191,7 @@ impl ActiveUdpPortMapping {
             local_listener: local_listener.clone(),
             local_addr,
             gateway_external_port,
+            gateway_external_ip: None,
         })
     }
 
@@ -244,6 +249,10 @@ impl CoreActiveUdpPortMapping for ActiveUdpPortMapping {
 
     fn gateway_external_port(&self) -> u16 {
         self.gateway_external_port
+    }
+
+    fn gateway_external_ip(&self) -> Option<Ipv4Addr> {
+        self.gateway_external_ip
     }
 
     async fn renew(&self) -> anyhow::Result<()> {
@@ -528,6 +537,22 @@ async fn request_nat_pmp_mapping(
         NatPmpResponse::Gateway(_) => {
             bail!("unexpected nat-pmp gateway response for udp mapping request")
         }
+    }
+}
+
+async fn query_nat_pmp_external_ip(gateway: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mut client = new_protected_natpmp(Some(gateway)).await.ok()?;
+    client.send_public_address_request().await.ok()?;
+    let response = tokio::time::timeout(NAT_PMP_RESPONSE_TIMEOUT, client.read_response_or_retry())
+        .await
+        .ok()?
+        .ok()?;
+    match response {
+        NatPmpResponse::Gateway(gw) => {
+            let ip = *gw.public_address();
+            (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+        }
+        _ => None,
     }
 }
 

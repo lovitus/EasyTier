@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
@@ -27,8 +27,7 @@ use crate::peers::{
 use crate::{
     config::PeerId,
     connectivity::transport_priority::{
-        SUPERSEDED_DIRECT_CONN_PRUNE_AGE, TransportPriority, classify_tunnel_scope,
-        is_latency_severely_degraded,
+        SUPERSEDED_DIRECT_CONN_PRUNE_AGE, TransportPriority, is_latency_severely_degraded,
     },
     foundation::small_map_shard_amount,
     foundation::time::Instant as TimeInstant,
@@ -42,30 +41,46 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
+#[derive(Debug, Clone)]
+struct CachedTransportPriority {
+    priority_spec: String,
+    default_protocol: String,
+    priority: Arc<TransportPriority>,
+}
+
+fn resolve_cached_priority_entry(flags: &easytier_proto::common::Flags) -> CachedTransportPriority {
+    let parsed = TransportPriority::parse_or_default(&flags.transport_priority)
+        .with_compatibility_default_protocol(&flags.default_protocol);
+    CachedTransportPriority {
+        priority_spec: flags.transport_priority.clone(),
+        default_protocol: flags.default_protocol.clone(),
+        priority: Arc::new(parsed),
+    }
+}
+
+fn load_cached_priority(
+    cache: &ArcSwap<CachedTransportPriority>,
+    flags: &easytier_proto::common::Flags,
+) -> Arc<TransportPriority> {
+    let guard = cache.load();
+    if guard.priority_spec == flags.transport_priority
+        && guard.default_protocol == flags.default_protocol
+    {
+        return guard.priority.clone();
+    }
+    let next = resolve_cached_priority_entry(flags);
+    let priority = next.priority.clone();
+    cache.store(Arc::new(next));
+    priority
+}
+
 fn conn_selection_key(
     conn: &PeerConn,
     priority: &TransportPriority,
     min_positive_latency_us: u64,
 ) -> (u8, usize, u64) {
     let latency = conn.get_stats().latency_us;
-    if priority.is_empty() {
-        return (
-            if latency > 0 {
-                0
-            } else if conn.is_hole_punched() {
-                // Prefer regular connections until hole punching has a measured RTT.
-                2
-            } else {
-                1
-            },
-            usize::MAX,
-            latency,
-        );
-    }
-
-    let scope = classify_tunnel_scope(conn.tunnel_info());
     priority.conn_selection_key(
-        scope,
         conn.tunnel_scheme(),
         latency,
         conn.is_hole_punched(),
@@ -88,7 +103,7 @@ pub(crate) fn collect_superseded_direct_conns(
     priority: &TransportPriority,
     now: TimeInstant,
 ) -> Vec<PeerConnId> {
-    if priority.is_empty() || conns.len() <= 1 {
+    if priority.ordered_ranks().is_empty() || conns.len() <= 1 {
         return Vec::new();
     }
 
@@ -100,11 +115,7 @@ pub(crate) fn collect_superseded_direct_conns(
             if conn.is_closed() || conn.is_hole_punched() || conn.is_attached() {
                 return None;
             }
-            let scope = classify_tunnel_scope(conn.tunnel_info());
-            if !priority.is_configured_for(scope) {
-                return None;
-            }
-            let rank = priority.effective_rank(scope, conn.tunnel_scheme());
+            let rank = priority.effective_rank(conn.tunnel_scheme());
             if rank == usize::MAX {
                 return None;
             }
@@ -127,8 +138,7 @@ pub(crate) fn collect_superseded_direct_conns(
             if conn.is_closed() || conn.origin() != PeerConnectionOrigin::Direct {
                 return None;
             }
-            let scope = classify_tunnel_scope(conn.tunnel_info());
-            let rank = priority.effective_rank(scope, conn.tunnel_scheme());
+            let rank = priority.effective_rank(conn.tunnel_scheme());
             (rank > best_rank).then_some(conn.get_conn_id())
         })
         .collect()
@@ -171,6 +181,7 @@ pub struct Peer {
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     peer_public_key: Arc<RwLock<Option<Vec<u8>>>>,
+    cached_priority: Arc<ArcSwap<CachedTransportPriority>>,
     #[allow(dead_code)]
     default_conn_clear_task: AbortOnDropHandle<()>,
 }
@@ -188,6 +199,10 @@ impl Peer {
         let peer_identity_type_copy = peer_identity_type.clone();
         let peer_public_key = Arc::new(RwLock::new(None));
         let peer_public_key_copy = peer_public_key.clone();
+        let cached_priority = Arc::new(ArcSwap::from_pointee(resolve_cached_priority_entry(
+            &context.flags(),
+        )));
+        let cached_priority_for_clear = cached_priority.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
         let default_conn_update_lock = Arc::new(Mutex::new(()));
         let data_active = Arc::new(AtomicBool::new(false));
@@ -264,8 +279,10 @@ impl Peer {
                 crate::foundation::time::sleep(Duration::from_secs(5)).await;
                 if conns_copy.len() > 1 {
                     default_conn_copy.store(None);
-                    let priority =
-                        TransportPriority::parse(&context_for_clear.flags().transport_priority);
+                    let priority = load_cached_priority(
+                        &cached_priority_for_clear,
+                        &context_for_clear.flags(),
+                    );
                     for conn_id in
                         collect_superseded_direct_conns(&conns_copy, &priority, TimeInstant::now())
                     {
@@ -296,6 +313,7 @@ impl Peer {
             data_active,
             peer_identity_type,
             peer_public_key,
+            cached_priority,
             default_conn_clear_task,
         }
     }
@@ -361,8 +379,8 @@ impl Peer {
 
     fn select_conn(&self) -> Option<ArcPeerConn> {
         let _update_guard = self.default_conn_update_lock.lock();
-        let priority = TransportPriority::parse(&self.context.flags().transport_priority);
-        let min_latency_us = if priority.is_empty() {
+        let priority = load_cached_priority(&self.cached_priority, &self.context.flags());
+        let min_latency_us = if priority.ordered_ranks().is_empty() {
             0
         } else {
             min_measured_latency_us(&self.conns)
@@ -371,7 +389,7 @@ impl Peer {
         if let Some(conn) = self.default_conn.load_full()
             && !conn.is_closed()
             && (self.conns.len() <= 1
-                || priority.is_empty()
+                || priority.ordered_ranks().is_empty()
                 || !is_latency_severely_degraded(conn.get_stats().latency_us, min_latency_us))
         {
             return Some(conn);
@@ -469,7 +487,7 @@ impl Peer {
     }
 
     pub(crate) fn best_direct_priority_rank(&self, priority: &TransportPriority) -> usize {
-        if priority.is_empty() {
+        if priority.ordered_ranks().is_empty() {
             return 0;
         }
         let min_latency_us = min_measured_latency_us(&self.conns);
@@ -480,23 +498,19 @@ impl Peer {
                 if conn.is_closed() || conn.is_hole_punched() {
                     return None;
                 }
-                let scope = classify_tunnel_scope(conn.tunnel_info());
-                if !priority.is_configured_for(scope) {
-                    return Some(0);
-                }
                 let degraded =
                     is_latency_severely_degraded(conn.get_stats().latency_us, min_latency_us);
                 if degraded {
                     return None;
                 }
-                Some(priority.effective_rank(scope, conn.tunnel_scheme()))
+                Some(priority.effective_rank(conn.tunnel_scheme()))
             })
             .min()
             .unwrap_or(usize::MAX)
     }
 
     pub(crate) fn needs_priority_upgrade(&self, priority: &TransportPriority) -> bool {
-        !priority.is_empty()
+        !priority.ordered_ranks().is_empty()
             && self.has_directly_connected_conn()
             && self.best_direct_priority_rank(priority) > 0
     }
@@ -952,7 +966,7 @@ mod tests {
     #[tokio::test]
     async fn transport_priority_hysteresis_and_superseded_direct_conn_pruning() {
         let flags = easytier_proto::common::Flags {
-            transport_priority: "wan:quic-hy2,tcp".to_owned(),
+            transport_priority: "quic-hy2,tcp".to_owned(),
             ..Default::default()
         };
         let ctx = Arc::new(NoopPeerContext::default().with_flags(flags));
@@ -996,7 +1010,7 @@ mod tests {
         // Hysteresis keeps quic-hy2 selected at 90ms vs 25ms TCP (threshold = max(75ms, 175ms) = 175ms).
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), hy2_id);
 
-        let priority = TransportPriority::parse("wan:quic-hy2,tcp");
+        let priority = TransportPriority::parse("quic-hy2,tcp").unwrap();
         let hy2_established = peer.conns.get(&hy2_id).unwrap().established_at();
 
         // Not yet mature at 14s -> do not prune lower-priority direct TCP yet.
@@ -1040,7 +1054,7 @@ mod tests {
     #[tokio::test]
     async fn tls_authenticated_aead_skips_inner_cipher_only_on_selected_quic_hy2_one_hop_data() {
         let client_flags = easytier_proto::common::Flags {
-            transport_priority: "wan:quic-hy2,tcp".to_owned(),
+            transport_priority: "quic-hy2,tcp".to_owned(),
             quic_rx_mbps: 100,
             ..Default::default()
         };

@@ -32,7 +32,7 @@ const parseUrl = (val: string | null | undefined): ParsedUrlValue => {
         if (!trimmed) {
             return null
         }
-        const match = trimmed.match(/^(\w+):\/\/(.*)$/)
+        const match = trimmed.match(/^([\w+.-]+):\/\/(.*)$/)
         const proto = match ? match[1] : 'tcp'
         const rest = match ? match[2] : trimmed
         const pathStart = rest.search(/[/?#]/)
@@ -77,7 +77,7 @@ const buildUrlValue = (value: ParsedUrlValue, forceDefaultHost = false) => {
     const proto = value.proto || 'tcp'
     const rawHost = (value.host ?? '').trim()
     const host = rawHost || (forceDefaultHost ? defaultHost : '')
-    const path = supportsPath.value ? normalizePath(value.path) : ''
+    const path = supportsPath.value ? normalizePath(value.path) : normalizeQueryOrFragment(value.path)
     if (!host) {
         return null
     }
@@ -125,7 +125,12 @@ const normalizePath = (path: string) => {
     const trimmed = path.trim()
     if (!trimmed)
         return ''
-    return trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+    return trimmed.startsWith('/') || trimmed.startsWith('?') || trimmed.startsWith('#') ? trimmed : `/${trimmed}`
+}
+
+const normalizeQueryOrFragment = (path: string) => {
+    const trimmed = path.trim()
+    return trimmed.startsWith('?') || trimmed.startsWith('#') ? trimmed : ''
 }
 
 // Sync from external

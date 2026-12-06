@@ -914,6 +914,7 @@ fn create_test_instance_with_process_runtime(
     let config = create_test_instance_config(inst_name, netns, ipv4, ipv6);
     let mut flags = config.get_flags();
     flags.disable_tcp_hole_punching = true;
+    flags.transport_priority = "compatibility-first".to_owned();
     configure_flags(&mut flags);
     config.set_flags(flags);
 

@@ -127,9 +127,13 @@ where
             .map_err(|_| anyhow::anyhow!("failed to update udp listener port for {}", self.url))?;
         self.request.bind.local_addr = Some(local_addr);
 
-        let layer = Arc::new(UdpSessionLayer::new_with_stun_responder(
+        let layer = Arc::new(UdpSessionLayer::new_with_options(
             socket.clone(),
             self.factory.clone(),
+            super::layer::UdpSessionLayerOptions {
+                enable_stun_responder: self.request.enable_stun_responder,
+                enable_v4_hole_punch: self.request.enable_v4_hole_punch,
+            },
         ));
         if let UdpSessionAcceptKind::Classified(protocol) = self.accept_kind {
             layer.enable_classified_accept(protocol)?;

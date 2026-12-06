@@ -58,6 +58,7 @@ where
     shuffled_port_vec: Arc<Vec<u16>>,
     admission: RwLock<()>,
     stopping: AtomicBool,
+    enabled: AtomicBool,
 }
 
 impl<R, T> UdpHolePunchServer<R, T>
@@ -89,7 +90,12 @@ where
             shuffled_port_vec: Arc::new(shuffled_port_vec),
             admission: RwLock::new(()),
             stopping: AtomicBool::new(true),
+            enabled: AtomicBool::new(true),
         }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
     }
 
     pub async fn start(&self) {
@@ -121,15 +127,15 @@ where
     }
 
     async fn admit(&self) -> Result<RwLockReadGuard<'_, ()>, UdpHolePunchSignalError> {
-        if self.stopping.load(Ordering::Acquire) {
+        if !self.enabled.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             return Err(UdpHolePunchSignalError::Transport(
-                "udp hole punch server is stopping".into(),
+                "udp hole punch server is disabled or stopping".into(),
             ));
         }
         let guard = self.admission.read().await;
-        if self.stopping.load(Ordering::Acquire) {
+        if !self.enabled.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             return Err(UdpHolePunchSignalError::Transport(
-                "udp hole punch server is stopping".into(),
+                "udp hole punch server is disabled or stopping".into(),
             ));
         }
         Ok(guard)
@@ -1885,6 +1891,20 @@ mod tests {
             runtime.bound_sockets.load(Ordering::Relaxed),
             MAX_BOTH_EASY_SYM_UDP_SOCKETS
         );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_udp_hole_punch_server_rejects_admission() {
+        let runtime = Arc::new(MockRuntime::new(Vec::new()));
+        let sink = Arc::new(MockSink::default());
+        let server =
+            UdpHolePunchServer::new(runtime, mock_stun(), sink, UdpSymPunchLock::default());
+        assert!(server.admit().await.is_err());
+        server.start().await;
+        assert!(server.admit().await.is_ok());
+        server.set_enabled(false);
+        assert!(server.admit().await.is_err());
         server.stop().await;
     }
 }

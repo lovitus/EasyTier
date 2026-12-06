@@ -3,7 +3,10 @@ use std::{
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -137,6 +140,141 @@ pub fn whiten_salamander_salt(seq: u64, key0: u64, key1: u64) -> [u8; SALAMANDER
     z.to_le_bytes()
 }
 
+#[inline]
+pub fn is_gso_fallback_error(err: &io::Error) -> bool {
+    if matches!(err.kind(), io::ErrorKind::InvalidInput) {
+        return true;
+    }
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        code == nix::libc::EIO || code == nix::libc::EINVAL || code == nix::libc::EMSGSIZE
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Networking::WinSock::{WSAEINVAL, WSAEMSGSIZE};
+        code == 5 || code == 87 || code == 1117 || code == WSAEINVAL.0 || code == WSAEMSGSIZE.0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+/// Wraps plain (`H3`) QUIC sockets so any `UDP_SEGMENT` / GSO failure (`EIO`, `EINVAL`, or
+/// `EMSGSIZE` with `segment_size.is_some()`) permanently latches GSO off for that socket and
+/// immediately retries unsegmented datagrams inline without dropping the QUIC session.
+pub struct GsoFallbackUdpSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    gso_disabled: AtomicBool,
+}
+
+impl fmt::Debug for GsoFallbackUdpSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GsoFallbackUdpSocket")
+            .field("inner", &self.inner)
+            .field("gso_disabled", &self.gso_disabled.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl GsoFallbackUdpSocket {
+    pub fn new(inner: Arc<dyn AsyncUdpSocket>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            gso_disabled: AtomicBool::new(false),
+        })
+    }
+
+    pub fn is_gso_disabled(&self) -> bool {
+        self.gso_disabled.load(Ordering::Relaxed)
+    }
+
+    fn send_unsegmented_chunks(&self, transmit: &Transmit<'_>, seg_size: usize) -> io::Result<()> {
+        for chunk in transmit.contents.chunks(seg_size) {
+            let single = Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: chunk,
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            self.inner.try_send(&single)?;
+        }
+        Ok(())
+    }
+}
+
+impl AsyncUdpSocket for GsoFallbackUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        if transmit.contents.is_empty() {
+            return Ok(());
+        }
+        match transmit.segment_size {
+            None => self.inner.try_send(transmit),
+            Some(0) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC GSO segment_size cannot be zero",
+            )),
+            Some(seg_size) => {
+                if self.gso_disabled.load(Ordering::Relaxed) {
+                    return self.send_unsegmented_chunks(transmit, seg_size);
+                }
+                match self.inner.try_send(transmit) {
+                    Ok(()) => Ok(()),
+                    Err(err) if is_gso_fallback_error(&err) => {
+                        if !self.gso_disabled.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                ?err,
+                                segment_size = seg_size,
+                                "quic-hy2 H3 UDP GSO send failed; latching GSO off and retrying unsegmented"
+                            );
+                        }
+                        self.send_unsegmented_chunks(transmit, seg_size)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        if self.gso_disabled.load(Ordering::Relaxed) {
+            1
+        } else {
+            self.inner.max_transmit_segments()
+        }
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
 /// Zero-allocation Hysteria2-compatible 8-byte Salamander UDP obfuscation wrapper that
 /// preserves full kernel GSO (`UDP_SEGMENT` / Windows USO) and GRO (`UDP_GRO` / Windows URO).
 pub struct SalamanderUdpSocket {
@@ -145,6 +283,7 @@ pub struct SalamanderUdpSocket {
     salt_key0: u64,
     salt_key1: u64,
     counter: AtomicU64,
+    gso_disabled: AtomicBool,
     tx_scratch: Mutex<Box<[u8; 65_536]>>,
 }
 
@@ -152,6 +291,7 @@ impl fmt::Debug for SalamanderUdpSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SalamanderUdpSocket")
             .field("inner", &self.inner)
+            .field("gso_disabled", &self.gso_disabled.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -168,8 +308,40 @@ impl SalamanderUdpSocket {
             salt_key0,
             salt_key1,
             counter: AtomicU64::new(initial_seq),
+            gso_disabled: AtomicBool::new(false),
             tx_scratch: Mutex::new(Box::new([0u8; 65_536])),
         })
+    }
+
+    pub fn is_gso_disabled(&self) -> bool {
+        self.gso_disabled.load(Ordering::Relaxed)
+    }
+
+    fn send_unsegmented_chunks(
+        &self,
+        scratch: &mut [u8; 65_536],
+        transmit: &Transmit<'_>,
+        seg_size: usize,
+    ) -> io::Result<()> {
+        for seg in transmit.contents.chunks(seg_size) {
+            let wire_len = seg.len() + SALAMANDER_SALT_LEN;
+            if wire_len > MAX_UDP_BATCH_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "salamander datagram exceeds 65535 bytes",
+                ));
+            }
+            let written = self.mask_one_segment(&mut scratch[..wire_len], seg);
+            let single = Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &scratch[..written],
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            self.inner.try_send(&single)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -282,6 +454,10 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 "QUIC GSO segment_size cannot be zero",
             )),
             Some(seg_size) => {
+                if self.gso_disabled.load(Ordering::Relaxed) {
+                    return self.send_unsegmented_chunks(&mut scratch, transmit, seg_size);
+                }
+
                 let wire_seg_size = seg_size + SALAMANDER_SALT_LEN;
                 if wire_seg_size > MAX_UDP_BATCH_BYTES {
                     return Err(io::Error::new(
@@ -292,7 +468,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 let max_segs_per_call = (MAX_UDP_BATCH_BYTES / wire_seg_size).max(1);
                 let max_plain_chunk = max_segs_per_call * seg_size;
 
-                for batch_plain in contents.chunks(max_plain_chunk) {
+                for (batch_idx, batch_plain) in contents.chunks(max_plain_chunk).enumerate() {
                     let mut write_pos = 0usize;
                     let mut seg_count = 0usize;
                     for seg in batch_plain.chunks(seg_size) {
@@ -302,14 +478,38 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                         );
                         seg_count += 1;
                     }
+                    let out_segment_size = (seg_count > 1).then_some(wire_seg_size);
                     let out = Transmit {
                         destination: transmit.destination,
                         ecn: transmit.ecn,
                         contents: &scratch[..write_pos],
-                        segment_size: (seg_count > 1).then_some(wire_seg_size),
+                        segment_size: out_segment_size,
                         src_ip: transmit.src_ip,
                     };
-                    self.inner.try_send(&out)?;
+                    if let Err(err) = self.inner.try_send(&out) {
+                        if out_segment_size.is_some() && is_gso_fallback_error(&err) {
+                            if !self.gso_disabled.swap(true, Ordering::Relaxed) {
+                                tracing::warn!(
+                                    ?err,
+                                    segment_size = wire_seg_size,
+                                    "quic-hy2 Salamander UDP GSO send failed; latching GSO off and retrying unsegmented"
+                                );
+                            }
+                            let remaining = Transmit {
+                                destination: transmit.destination,
+                                ecn: transmit.ecn,
+                                contents: &contents[batch_idx * max_plain_chunk..],
+                                segment_size: None,
+                                src_ip: transmit.src_ip,
+                            };
+                            return self.send_unsegmented_chunks(
+                                &mut scratch,
+                                &remaining,
+                                seg_size,
+                            );
+                        }
+                        return Err(err);
+                    }
                 }
                 Ok(())
             }
@@ -353,9 +553,13 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.inner
-            .max_transmit_segments()
-            .clamp(1, MAX_SALAMANDER_GSO_SEGMENTS)
+        if self.gso_disabled.load(Ordering::Relaxed) {
+            1
+        } else {
+            self.inner
+                .max_transmit_segments()
+                .clamp(1, MAX_SALAMANDER_GSO_SEGMENTS)
+        }
     }
 
     fn max_receive_segments(&self) -> usize {
@@ -417,7 +621,202 @@ pub async fn bind_quinn_stealth_socket(
     let native_sock = runtime.wrap_udp_socket(std_sock)?;
 
     match opts.stealth_mode {
-        StealthMode::H3 => Ok(native_sock),
+        StealthMode::H3 => Ok(GsoFallbackUdpSocket::new(native_sock)),
         StealthMode::Salamander => Ok(SalamanderUdpSocket::new(native_sock, opts.salamander_psk)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct ReadyPoller;
+
+    impl UdpPoller for ReadyPoller {
+        fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingGsoMockSocket {
+        addr: SocketAddr,
+        fail_gso: Option<fn() -> io::Error>,
+        fail_unsegmented: Option<fn() -> io::Error>,
+        sent: StdMutex<Vec<(Vec<u8>, Option<usize>)>>,
+    }
+
+    impl FailingGsoMockSocket {
+        fn new(fail_gso: Option<fn() -> io::Error>) -> Arc<Self> {
+            Arc::new(Self {
+                addr: "127.0.0.1:45000".parse().unwrap(),
+                fail_gso,
+                fail_unsegmented: None,
+                sent: StdMutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl AsyncUdpSocket for FailingGsoMockSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(ReadyPoller)
+        }
+
+        fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+            if transmit.segment_size.is_some()
+                && let Some(make_err) = self.fail_gso
+            {
+                return Err(make_err());
+            }
+            if transmit.segment_size.is_none()
+                && let Some(make_err) = self.fail_unsegmented
+            {
+                return Err(make_err());
+            }
+            self.sent
+                .lock()
+                .unwrap()
+                .push((transmit.contents.to_vec(), transmit.segment_size));
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.addr)
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            16
+        }
+    }
+
+    fn assert_gso_fallback_for_error(make_err: fn() -> io::Error) {
+        let dst: SocketAddr = "198.51.100.10:11014".parse().unwrap();
+        let payload: Vec<u8> = (0..2500).map(|i| (i % 251) as u8).collect();
+        let psk = derive_salamander_psk("gso-mesh", "gso-secret");
+
+        // 1. H3 wrapper
+        let mock_h3 = FailingGsoMockSocket::new(Some(make_err));
+        let h3_sock = GsoFallbackUdpSocket::new(mock_h3.clone());
+        assert_eq!(h3_sock.max_transmit_segments(), 16);
+
+        h3_sock
+            .try_send(&Transmit {
+                destination: dst,
+                ecn: None,
+                contents: &payload,
+                segment_size: Some(1200),
+                src_ip: None,
+            })
+            .expect("H3 inline GSO fallback must succeed");
+
+        assert!(h3_sock.is_gso_disabled());
+        assert_eq!(h3_sock.max_transmit_segments(), 1);
+        let sent_h3 = mock_h3.sent.lock().unwrap();
+        assert_eq!(sent_h3.len(), 3);
+        assert!(sent_h3.iter().all(|(_, seg)| seg.is_none()));
+        assert_eq!(sent_h3[0].0.len(), 1200);
+        assert_eq!(sent_h3[1].0.len(), 1200);
+        assert_eq!(sent_h3[2].0.len(), 100);
+        drop(sent_h3);
+
+        // Subsequent segmented transmit skips GSO directly.
+        h3_sock
+            .try_send(&Transmit {
+                destination: dst,
+                ecn: None,
+                contents: &payload[..1500],
+                segment_size: Some(1200),
+                src_ip: None,
+            })
+            .unwrap();
+        assert_eq!(mock_h3.sent.lock().unwrap().len(), 5);
+
+        // 2. Salamander wrapper
+        let mock_sal = FailingGsoMockSocket::new(Some(make_err));
+        let sal_sock = SalamanderUdpSocket::new(mock_sal.clone(), psk);
+        assert_eq!(sal_sock.max_transmit_segments(), 16);
+
+        sal_sock
+            .try_send(&Transmit {
+                destination: dst,
+                ecn: None,
+                contents: &payload,
+                segment_size: Some(1200),
+                src_ip: None,
+            })
+            .expect("Salamander inline GSO fallback must succeed");
+
+        assert!(sal_sock.is_gso_disabled());
+        assert_eq!(sal_sock.max_transmit_segments(), 1);
+        let sent_sal = mock_sal.sent.lock().unwrap();
+        assert_eq!(sent_sal.len(), 3);
+        assert!(sent_sal.iter().all(|(_, seg)| seg.is_none()));
+        assert_eq!(sent_sal[0].0.len(), 1200 + SALAMANDER_SALT_LEN);
+        assert_eq!(sent_sal[1].0.len(), 1200 + SALAMANDER_SALT_LEN);
+        assert_eq!(sent_sal[2].0.len(), 100 + SALAMANDER_SALT_LEN);
+    }
+
+    #[test]
+    fn h3_and_salamander_latch_gso_off_on_invalid_input_and_propagate_unsegmented_errors() {
+        assert_gso_fallback_for_error(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "GSO rejected")
+        });
+
+        let dst: SocketAddr = "198.51.100.10:11014".parse().unwrap();
+        let payload = [0xABu8; 1400];
+        let mut mock_pmtu = FailingGsoMockSocket::new(None);
+        Arc::get_mut(&mut mock_pmtu).unwrap().fail_unsegmented =
+            Some(|| io::Error::new(io::ErrorKind::InvalidInput, "PMTU exceeded"));
+        let h3_pmtu = GsoFallbackUdpSocket::new(mock_pmtu);
+        let err = h3_pmtu
+            .try_send(&Transmit {
+                destination: dst,
+                ecn: None,
+                contents: &payload,
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!h3_pmtu.is_gso_disabled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h3_and_salamander_latch_gso_off_and_retry_unsegmented_inline() {
+        assert_gso_fallback_for_error(|| io::Error::from_raw_os_error(nix::libc::EIO));
+        assert_gso_fallback_for_error(|| io::Error::from_raw_os_error(nix::libc::EINVAL));
+        assert_gso_fallback_for_error(|| io::Error::from_raw_os_error(nix::libc::EMSGSIZE));
+
+        // Genuine single-datagram EMSGSIZE when segment_size is None MUST propagate!
+        let dst: SocketAddr = "198.51.100.10:11014".parse().unwrap();
+        let payload = [0xCDu8; 1400];
+        let mut mock_pmtu = FailingGsoMockSocket::new(None);
+        Arc::get_mut(&mut mock_pmtu).unwrap().fail_unsegmented =
+            Some(|| io::Error::from_raw_os_error(nix::libc::EMSGSIZE));
+        let h3_pmtu = GsoFallbackUdpSocket::new(mock_pmtu);
+        let err = h3_pmtu
+            .try_send(&Transmit {
+                destination: dst,
+                ecn: None,
+                contents: &payload,
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(nix::libc::EMSGSIZE));
+        assert!(!h3_pmtu.is_gso_disabled());
     }
 }

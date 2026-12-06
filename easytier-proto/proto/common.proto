@@ -98,6 +98,8 @@ message Flags {
   string stealth_sni = 182 [(easytier.flag) = { default: "", form: true }];
   uint32 quic_tx_mbps = 183 [(easytier.flag) = { default: "0", form: true }];
   uint32 quic_rx_mbps = 184 [(easytier.flag) = { default: "0", form: true }];
+  string stealth_cert_path = 185 [(easytier.flag) = { default: "", form: false }];
+  string stealth_key_path = 186 [(easytier.flag) = { default: "", form: false }];
 }
 
 

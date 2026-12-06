@@ -1,6 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
+use blake2::{Blake2b, Digest as _, digest::consts::U32};
 use chrono::{Datelike as _, Duration as ChronoDuration, Utc};
 use easytier_core::tunnel::TunnelError;
 use hmac::{Hmac, Mac};
@@ -13,13 +14,15 @@ use rcgen::{
     CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber,
     date_time_ymd,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime, pem::PemObject as _,
+};
 use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
+type Blake2b256 = Blake2b<U32>;
 
 pub const ALPN_H3: &[u8] = b"h3";
-pub const DEFAULT_FALLBACK_SNI: &str = "www.cloudflare.com";
 pub const EKM_LABEL: &[u8] = b"easytier-quic-hy2-v1";
 pub const SERVER_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 pub const CLIENT_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,7 +86,36 @@ pub fn derive_auth_secret_key(network_name: &str, network_secret: &str) -> [u8; 
     hasher.finalize().into()
 }
 
-pub fn resolve_client_sni(url: &url::Url, flags_stealth_sni: &str) -> String {
+/// Deterministically derives a neutral RFC 1035 multi-label DNS hostname from
+/// `network_name` using `BLAKE2b-256("easytier-auto-sni-v1:" || len || network_name)`.
+///
+/// Independent of `network_secret` so ClientHello SNI never leaks secret entropy.
+pub fn derive_auto_sni(network_name: &str, _peer_hint: Option<&str>) -> String {
+    let mut hasher = Blake2b256::new();
+    hasher.update(b"easytier-auto-sni-v1:");
+    hasher.update((network_name.len() as u32).to_be_bytes());
+    hasher.update(network_name.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+
+    format!(
+        "edge-{:02x}{:02x}{:02x}{:02x}.net-{:02x}{:02x}{:02x}{:02x}.com",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    )
+}
+
+fn is_usable_sni_domain(domain: &str) -> bool {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.to_ascii_lowercase().ends_with(".local")
+    {
+        return false;
+    }
+    ServerName::try_from(trimmed.to_owned()).is_ok()
+}
+
+pub fn resolve_client_sni(url: &url::Url, flags_stealth_sni: &str, network_name: &str) -> String {
     if let Some(sni) = url
         .query_pairs()
         .find(|(k, _)| k.eq_ignore_ascii_case("sni"))
@@ -100,12 +132,12 @@ pub fn resolve_client_sni(url: &url::Url, flags_stealth_sni: &str) -> String {
 
     if let Some(url::Host::Domain(domain)) = url.host() {
         let trimmed = domain.trim();
-        if !trimmed.is_empty() && trimmed.parse::<std::net::IpAddr>().is_err() {
+        if is_usable_sni_domain(trimmed) {
             return trimmed.to_owned();
         }
     }
 
-    DEFAULT_FALLBACK_SNI.to_owned()
+    derive_auto_sni(network_name, url.host_str())
 }
 
 #[derive(Debug)]
@@ -173,8 +205,10 @@ pub fn generate_ephemeral_p256_cert(
     stealth_sni: &str,
 ) -> anyhow::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let trimmed = stealth_sni.trim();
+    let fallback;
     let effective_sni = if trimmed.is_empty() {
-        DEFAULT_FALLBACK_SNI
+        fallback = derive_auto_sni("", None);
+        fallback.as_str()
     } else {
         trimmed
     };
@@ -212,8 +246,54 @@ pub fn generate_ephemeral_p256_cert(
     Ok((vec![cert_der], priv_der.into()))
 }
 
-pub fn build_server_quic_crypto(stealth_sni: &str) -> anyhow::Result<Arc<QuicServerConfig>> {
-    let (certs, key) = generate_ephemeral_p256_cert(stealth_sni)?;
+pub fn load_pem_cert_and_key(
+    cert_path: &Path,
+    key_path: &Path,
+) -> anyhow::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let cert_iter = CertificateDer::pem_file_iter(cert_path).with_context(|| {
+        format!(
+            "failed to open stealth cert PEM file '{}'",
+            cert_path.display()
+        )
+    })?;
+    let mut certs = Vec::new();
+    for item in cert_iter {
+        let cert = item.with_context(|| {
+            format!(
+                "failed to parse certificate in stealth cert PEM file '{}'",
+                cert_path.display()
+            )
+        })?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        anyhow::bail!(
+            "stealth cert PEM file '{}' contains no certificates",
+            cert_path.display()
+        );
+    }
+
+    let key = PrivateKeyDer::from_pem_file(key_path).with_context(|| {
+        format!(
+            "failed to load stealth private key PEM file '{}'",
+            key_path.display()
+        )
+    })?;
+    Ok((certs, key))
+}
+
+pub fn build_server_quic_crypto(
+    stealth_sni: &str,
+    cert_path: Option<&Path>,
+    key_path: Option<&Path>,
+) -> anyhow::Result<Arc<QuicServerConfig>> {
+    let (certs, key) = match (cert_path, key_path) {
+        (Some(cert), Some(key)) => load_pem_cert_and_key(cert, key)?,
+        (None, None) => generate_ephemeral_p256_cert(stealth_sni)?,
+        _ => {
+            anyhow::bail!("stealth_cert_path and stealth_key_path must both be configured together")
+        }
+    };
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -598,4 +678,114 @@ pub async fn server_authenticate_connection(
         })?;
 
     Ok((send, recv, ctrl_send, AuthOutcome { peer_rx_bps }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use rcgen::generate_simple_self_signed;
+    use tempfile::NamedTempFile;
+
+    use super::*;
+
+    #[test]
+    fn derive_auto_sni_is_deterministic_valid_dns_and_never_cloudflare() {
+        for network_name in ["", "corp-mesh", "mesh-alpha", "mesh-beta"] {
+            let sni_a = derive_auto_sni(network_name, None);
+            let sni_b = derive_auto_sni(network_name, Some("203.0.113.10"));
+            assert_eq!(sni_a, sni_b, "auto-sni must not vary by peer_hint");
+            assert_ne!(sni_a, "www.cloudflare.com");
+            assert!(
+                ServerName::try_from(sni_a.clone()).is_ok(),
+                "invalid DNS ServerName: {sni_a}"
+            );
+        }
+        assert_ne!(
+            derive_auto_sni("mesh-alpha", None),
+            derive_auto_sni("mesh-beta", None)
+        );
+    }
+
+    #[test]
+    fn resolve_client_sni_precedence_and_non_routable_domain_skipping() {
+        let auto_corp = derive_auto_sni("corp-mesh", None);
+        let cases = [
+            (
+                "quic-hy2://198.51.100.10:11014?sni=cdn.example.org",
+                "flag.example.net",
+                "cdn.example.org",
+            ),
+            (
+                "quic-hy2://198.51.100.10:11014",
+                "flag.example.net",
+                "flag.example.net",
+            ),
+            ("quic-hy2://edge.example.com:11014", "", "edge.example.com"),
+            ("quic-hy2://198.51.100.10:11014", "", auto_corp.as_str()),
+            ("quic-hy2://[2001:db8::1]:11014", "", auto_corp.as_str()),
+            ("quic-hy2://localhost:11014", "", auto_corp.as_str()),
+            ("quic-hy2://printer.local:11014", "", auto_corp.as_str()),
+        ];
+
+        for (raw_url, flag_sni, expected) in cases {
+            let url: url::Url = raw_url.parse().unwrap();
+            assert_eq!(
+                resolve_client_sni(&url, flag_sni, "corp-mesh"),
+                expected,
+                "url={raw_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_server_quic_crypto_loads_valid_pem_pair_and_rejects_invalid_or_partial() {
+        crate::utils::init_crypto_provider();
+        let certified = generate_simple_self_signed(vec!["custom.example.net".to_owned()]).unwrap();
+        let mut cert_file = NamedTempFile::new().unwrap();
+        cert_file
+            .write_all(certified.cert.pem().as_bytes())
+            .unwrap();
+        let mut key_file = NamedTempFile::new().unwrap();
+        key_file
+            .write_all(certified.signing_key.serialize_pem().as_bytes())
+            .unwrap();
+
+        assert!(
+            build_server_quic_crypto(
+                "ignored.example.com",
+                Some(cert_file.path()),
+                Some(key_file.path()),
+            )
+            .is_ok()
+        );
+
+        assert!(
+            build_server_quic_crypto("auto.example.com", Some(cert_file.path()), None).is_err(),
+            "half-configured cert path must fail fast"
+        );
+        assert!(
+            build_server_quic_crypto("auto.example.com", None, Some(key_file.path())).is_err(),
+            "half-configured key path must fail fast"
+        );
+
+        let missing = cert_file
+            .path()
+            .with_file_name("does-not-exist-stealth.pem");
+        assert!(
+            build_server_quic_crypto("auto.example.com", Some(&missing), Some(key_file.path()))
+                .is_err()
+        );
+
+        let mut bad_cert = NamedTempFile::new().unwrap();
+        bad_cert.write_all(b"not a pem certificate").unwrap();
+        assert!(
+            build_server_quic_crypto(
+                "auto.example.com",
+                Some(bad_cert.path()),
+                Some(key_file.path()),
+            )
+            .is_err()
+        );
+    }
 }

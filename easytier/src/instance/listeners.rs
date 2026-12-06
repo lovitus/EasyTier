@@ -285,4 +285,30 @@ mod tests {
         drop(listener);
         assert!(!path.exists());
     }
+
+    #[cfg(feature = "quic")]
+    #[tokio::test]
+    async fn external_quic_hy2_listener_preserves_salamander_flag_in_local_url() {
+        crate::utils::init_crypto_provider();
+        let global_ctx = get_mock_global_ctx();
+        let mut flags = global_ctx.get_flags();
+        flags.stealth_mode = "salamander".to_owned();
+        flags.bind_device = false;
+        global_ctx.set_flags(flags);
+
+        let factory = RuntimeExternalListenerFactory::new(global_ctx);
+        let mut listener = factory.create(ExternalListenerRequest {
+            url: "quic-hy2://127.0.0.1:0".parse().unwrap(),
+            socket_context: easytier_core::socket::SocketContext::default(),
+        });
+        listener.listen().await.unwrap();
+        let local_url = listener.local_url();
+        assert_eq!(local_url.scheme(), "quic-hy2");
+        assert!(
+            local_url
+                .query_pairs()
+                .any(|(k, v)| k == "stealth" && v == "salamander"),
+            "expected ?stealth=salamander on {local_url}"
+        );
+    }
 }

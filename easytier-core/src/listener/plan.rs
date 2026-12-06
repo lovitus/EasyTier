@@ -12,6 +12,7 @@ use crate::{
     connectivity::{
         protocol::{ProtocolTransport, ServerProtocolUpgrader, protocol_transport},
         transport::UdpSessionMode,
+        transport_priority::TransportPriority,
     },
     socket::{
         SocketContext,
@@ -131,6 +132,19 @@ pub(crate) fn prepare_listener_plan<Accepted, TcpSocket: 'static>(
 where
     Accepted: Send + 'static,
 {
+    prepare_listener_plan_with_posture(config, self_id, server_protocol, external_factory, None)
+}
+
+pub(crate) fn prepare_listener_plan_with_posture<Accepted, TcpSocket: 'static>(
+    config: Option<&ListenerRuntimeConfig>,
+    self_id: uuid::Uuid,
+    server_protocol: Option<&dyn ServerProtocolUpgrader<TcpSocket>>,
+    external_factory: Option<&dyn ExternalListenerFactory<Accepted>>,
+    priority: Option<&TransportPriority>,
+) -> anyhow::Result<PreparedListenerPlan>
+where
+    Accepted: Send + 'static,
+{
     let Some(config) = config else {
         return Ok(PreparedListenerPlan {
             transports: Vec::new(),
@@ -164,7 +178,9 @@ where
         schemes = schemes.support("quic-hy2", ListenerKind::External);
     }
     schemes = schemes.disable_ipv6_shadow("faketcp");
-    schemes = schemes.disable_ipv6_shadow("quic-hy2");
+
+    let enable_stun_responder = priority.is_none_or(TransportPriority::allows_stun_responder);
+    let enable_v4_hole_punch = priority.is_none_or(TransportPriority::allows_v4_hole_punch_probe);
 
     let plan = plan_listeners(config.request(self_id), &schemes);
     let mut transports = Vec::new();
@@ -202,7 +218,9 @@ where
                 let request = unresolved_udp_session_listen_request(
                     &listener.url,
                     config.socket_context.clone(),
-                );
+                )
+                .with_enable_stun_responder(enable_stun_responder)
+                .with_enable_v4_hole_punch(enable_v4_hole_punch);
                 transports.push(TransportListenerConfig::Udp {
                     url: listener.url,
                     request,
@@ -478,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_listener_plan_registers_quic_hy2_external_listener_without_ipv6_shadow() {
+    fn prepare_listener_plan_registers_quic_hy2_external_listener_with_ipv6_shadow() {
         struct QuicHy2ExternalFactory {
             enabled: bool,
         }
@@ -512,12 +530,19 @@ mod tests {
         .unwrap();
         assert!(enabled_plan.failures.is_empty());
         assert_eq!(enabled_plan.transports.len(), 1);
-        assert_eq!(enabled_plan.external.len(), 1);
+        assert_eq!(enabled_plan.external.len(), 2);
         assert_eq!(
             enabled_plan.external[0].0.url,
             "quic-hy2://0.0.0.0:11014".parse().unwrap()
         );
+        assert!(enabled_plan.external[0].0.must_succeed);
         assert_eq!(enabled_plan.external[0].0.kind, ListenerKind::External);
+        assert_eq!(
+            enabled_plan.external[1].0.url,
+            "quic-hy2://[::]:11014".parse().unwrap()
+        );
+        assert!(!enabled_plan.external[1].0.must_succeed);
+        assert_eq!(enabled_plan.external[1].0.kind, ListenerKind::External);
 
         let disabled_plan = prepare_listener_plan::<(), ()>(
             Some(&config),
@@ -528,5 +553,44 @@ mod tests {
         .unwrap();
         assert!(disabled_plan.external.is_empty());
         assert_eq!(disabled_plan.failures.len(), 1);
+
+        let udp_cfg = ListenerRuntimeConfig {
+            urls: vec!["udp://0.0.0.0:11010".parse().unwrap()],
+            enable_ipv6: false,
+            socket_context: SocketContext::default(),
+        };
+        let stealth = TransportPriority::auto();
+        let stealth_plan = prepare_listener_plan_with_posture::<(), ()>(
+            Some(&udp_cfg),
+            self_id,
+            None,
+            None,
+            Some(&stealth),
+        )
+        .unwrap();
+        match &stealth_plan.transports[1] {
+            TransportListenerConfig::Udp { request, .. } => {
+                assert!(!request.enable_stun_responder);
+                assert!(!request.enable_v4_hole_punch);
+            }
+            other => panic!("expected udp transport config, got {other:?}"),
+        }
+
+        let compat = TransportPriority::compatibility_first();
+        let compat_plan = prepare_listener_plan_with_posture::<(), ()>(
+            Some(&udp_cfg),
+            self_id,
+            None,
+            None,
+            Some(&compat),
+        )
+        .unwrap();
+        match &compat_plan.transports[1] {
+            TransportListenerConfig::Udp { request, .. } => {
+                assert!(request.enable_stun_responder);
+                assert!(request.enable_v4_hole_punch);
+            }
+            other => panic!("expected udp transport config, got {other:?}"),
+        }
     }
 }

@@ -810,3 +810,34 @@ disable_relay_data: 不转发数据
 disable_relay_data_help: 不转发其他节点的数据包，本节点不承载自身以外的流量。
 prefer_peer_relay: 优先凭证节点转发
 prefer_peer_relay_help: 优先通过已经转发到目标节点的凭证节点转发，而不是为同一目标再通告一条直连路径。
+enable_udp_fec: 启用 UDP FEC
+enable_udp_fec_help: 为原生 UDP 隧道启用前向纠错。
+enable_udp_fec_kcp: 启用 KCP UDP FEC
+enable_udp_fec_kcp_help: 为 KCP UDP 代理隧道启用前向纠错。
+enable_udp_fec_quic: 启用 QUIC UDP FEC
+enable_udp_fec_quic_help: 为 QUIC UDP 代理隧道启用前向纠错。
+
+transport_priority: 传输协议优先级
+transport_priority_help: |
+  选择预设配置（auto、stealth-first、speed-first、compatibility-first）或填写逗号分隔的协议顺序（如 quic-hy2,udp,tcp）。
+  留空或 auto 时默认仅使用隐蔽的 quic-hy2。
+transport_priority_placeholder: "auto（或例如 quic-hy2,udp,tcp）"
+transport_priority_preset_auto: 自动（隐蔽默认）
+transport_priority_preset_stealth_first: 隐蔽优先
+transport_priority_preset_speed_first: 速度优先
+transport_priority_preset_compatibility_first: 兼容优先
+
+stealth_mode: 隐蔽封装模式
+stealth_mode_help: 选择 QUIC-HY2 外层封装格式。HTTP/3 使用 TLS 1.3 ALPN h3 与主动探测 404 伪装；Salamander 额外叠加 UDP PSK 混淆。
+stealth_mode_h3: HTTP/3（默认）
+stealth_mode_salamander: H3 + Salamander
+
+stealth_sni: 隐蔽 SNI
+stealth_sni_help: 可选的 quic-hy2 TLS SNI 域名。留空则根据网络名称自动派生一致的 SNI。
+stealth_sni_placeholder: 留空则自动派生 SNI
+
+quic_tx_mbps: QUIC 发送速率 (Mbps)
+quic_tx_mbps_help: Brutal 拥塞控制的目标发送速率（Mbps）。留空或填 0 表示使用 BBR。
+quic_rx_mbps: QUIC 接收速率 (Mbps)
+quic_rx_mbps_help: 供对端 Brutal 拥塞控制参考的接收速率上限（Mbps）。留空或填 0 表示使用 BBR。
+quic_mbps_placeholder: "0（默认 BBR）"

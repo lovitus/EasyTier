@@ -24,6 +24,17 @@ pub struct StunResponse {
     pub send_source: StunResponseSendSource,
 }
 
+pub fn build_stun_response_if_enabled(
+    enabled: bool,
+    addr: SocketAddr,
+    req_buf: &[u8],
+) -> anyhow::Result<Option<StunResponse>> {
+    if !enabled {
+        return Ok(None);
+    }
+    build_stun_response(addr, req_buf).map(Some)
+}
+
 pub fn build_stun_response(addr: SocketAddr, req_buf: &[u8]) -> anyhow::Result<StunResponse> {
     let mut decoder = MessageDecoder::<Attribute>::new();
     let req_msg = decoder
@@ -243,5 +254,19 @@ mod tests {
         let sockets = factory.sockets();
         assert_eq!(sockets.len(), 1);
         assert_eq!(sockets[0].sent()[0].1, remote_addr);
+    }
+
+    #[test]
+    fn build_stun_response_if_enabled_drops_when_disabled() {
+        let request = stun_request(false, false);
+        let disabled =
+            build_stun_response_if_enabled(false, "127.0.0.1:1234".parse().unwrap(), &request)
+                .unwrap();
+        assert!(disabled.is_none());
+
+        let enabled =
+            build_stun_response_if_enabled(true, "127.0.0.1:1234".parse().unwrap(), &request)
+                .unwrap();
+        assert!(enabled.is_some());
     }
 }

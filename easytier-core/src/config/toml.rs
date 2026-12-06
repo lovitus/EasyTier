@@ -611,6 +611,8 @@ impl TomlConfig {
         let config = TomlConfig {
             config: Arc::new(Mutex::new(config)),
         };
+        crate::config::validate_flags(&config.get_flags())
+            .context("invalid [flags] configuration")?;
 
         let old_ns = config.get_network_identity();
 

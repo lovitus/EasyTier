@@ -780,11 +780,22 @@ pub struct PeerManagerCore {
     context: Arc<CorePeerContext>,
     runtime_config: CoreRuntimeConfigStore,
     runtime_config_update: Mutex<()>,
+    transport_priority: Arc<ArcSwap<crate::connectivity::transport_priority::TransportPriority>>,
+    stealth_mode: Arc<ArcSwap<String>>,
     is_secure_mode_enabled: bool,
     route: ArcRoute,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     network_name: String,
     counters: PeerManagerTrafficCounters,
+}
+
+fn resolve_transport_priority_from_flags(
+    flags: &Flags,
+) -> crate::connectivity::transport_priority::TransportPriority {
+    crate::connectivity::transport_priority::TransportPriority::parse_or_default(
+        &flags.transport_priority,
+    )
+    .with_compatibility_default_protocol(&flags.default_protocol)
 }
 
 fn check_resolved_remote_addr_not_from_virtual_network(
@@ -1106,6 +1117,10 @@ impl PeerManagerCore {
             peer_session_store.clone(),
             recent_traffic.clone(),
         );
+        let transport_priority = Arc::new(ArcSwap::from_pointee(
+            resolve_transport_priority_from_flags(&core_context.flags()),
+        ));
+        let stealth_mode = Arc::new(ArcSwap::from_pointee(core_context.flags().stealth_mode));
         let route = route_algo_inst.route_arc();
         let outbound_packet_router = PeerOutboundPacketRouter::new(
             my_peer_id,
@@ -1119,6 +1134,7 @@ impl PeerManagerCore {
             data_compress_algo,
             exit_nodes.clone(),
             recent_traffic.clone(),
+            transport_priority.clone(),
             traffic_metrics.clone(),
             acl_filter.clone(),
             is_secure_mode_enabled,
@@ -1152,6 +1168,8 @@ impl PeerManagerCore {
             acl_filter,
             runtime_config: core_context.runtime_config_store(),
             runtime_config_update: Mutex::new(()),
+            transport_priority,
+            stealth_mode,
             context: core_context,
             is_secure_mode_enabled,
             route,
@@ -1395,6 +1413,13 @@ impl PeerManagerCore {
             .replace_with_current(config, |current, next| {
                 retain_runtime_owned_peer_state(current, next, self.my_peer_id);
             });
+        let updated_flags = self.context.flags();
+        self.transport_priority
+            .store(Arc::new(resolve_transport_priority_from_flags(
+                &updated_flags,
+            )));
+        self.stealth_mode
+            .store(Arc::new(updated_flags.stealth_mode));
         if let Some(acl) = next_built_acl.as_ref() {
             self.reload_acl(acl.as_ref());
         }
@@ -1502,8 +1527,10 @@ impl PeerManagerCore {
 
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
         let flags = self.context.flags();
+        let priority = self.transport_priority.load();
         P2pPolicyFlags {
-            disable_udp_hole_punching: flags.disable_udp_hole_punching,
+            disable_udp_hole_punching: flags.disable_udp_hole_punching
+                || !priority.allows_udp_hole_punch(),
             disable_sym_hole_punching: flags.disable_sym_hole_punching,
             disable_upnp: flags.disable_upnp,
             lazy_p2p: flags.lazy_p2p,
@@ -1514,6 +1541,7 @@ impl PeerManagerCore {
 
     pub fn tcp_hole_punching_disabled(&self) -> bool {
         self.context.flags().disable_tcp_hole_punching
+            || !self.transport_priority.load().allows_tcp_hole_punch()
     }
 
     pub fn get_peer_map(&self) -> Arc<PeerMap> {
@@ -1571,9 +1599,7 @@ impl PeerManagerCore {
 
     pub fn mark_recent_traffic(&self, dst_peer_id: PeerId) {
         let flags = self.context.flags();
-        let priority = crate::connectivity::transport_priority::TransportPriority::parse(
-            &flags.transport_priority,
-        );
+        let priority = self.transport_priority.load();
         self.recent_traffic.mark_with_upgrade(
             dst_peer_id,
             flags.disable_p2p,
@@ -1593,10 +1619,24 @@ impl PeerManagerCore {
         self.recent_traffic.has_any(peer_id, now)
     }
 
-    pub fn transport_priority(&self) -> crate::connectivity::transport_priority::TransportPriority {
-        crate::connectivity::transport_priority::TransportPriority::parse(
-            &self.context.flags().transport_priority,
-        )
+    pub fn transport_priority(
+        &self,
+    ) -> Arc<crate::connectivity::transport_priority::TransportPriority> {
+        self.transport_priority.load_full()
+    }
+
+    pub fn transport_priority_handle(
+        &self,
+    ) -> Arc<ArcSwap<crate::connectivity::transport_priority::TransportPriority>> {
+        self.transport_priority.clone()
+    }
+
+    pub fn stealth_mode_handle(&self) -> Arc<ArcSwap<String>> {
+        self.stealth_mode.clone()
+    }
+
+    pub fn flags(&self) -> Flags {
+        self.context.flags()
     }
 
     pub fn transport_priority_spec(&self) -> String {
@@ -1971,6 +2011,7 @@ impl PeerManagerCore {
             self.foreign_network_client.clone(),
             self.peer_session_store.clone(),
             self.context.clone(),
+            self.transport_priority.clone(),
             self.traffic_metrics.clone(),
         )
         .spawn_into(&self.tasks)
@@ -2110,9 +2151,7 @@ impl PeerConnectionAdmission {
                 peer,
             )
             .await?;
-            let priority = crate::connectivity::transport_priority::TransportPriority::parse(
-                &self.context.flags().transport_priority,
-            );
+            let priority = self.transport_priority.load();
             let still_needs_upgrade = self
                 .peers
                 .get_peer_by_id(peer_id)
@@ -2235,10 +2274,7 @@ impl PeerConnectionAdmission {
             .await
             {
                 Ok(peer_id) => {
-                    let priority =
-                        crate::connectivity::transport_priority::TransportPriority::parse(
-                            &self.context.flags().transport_priority,
-                        );
+                    let priority = self.transport_priority.load();
                     let still_needs_upgrade = self
                         .peers
                         .get_peer_by_id(peer_id)
@@ -2413,10 +2449,12 @@ pub(crate) struct PeerMaintenanceTasks {
     foreign_network_client: Arc<ForeignNetworkClient>,
     peer_session_store: Arc<PeerSessionStore>,
     context: ArcPeerContext,
+    transport_priority: Arc<ArcSwap<crate::connectivity::transport_priority::TransportPriority>>,
     traffic_metrics: Arc<TrafficMetricRecorder>,
 }
 
 impl PeerMaintenanceTasks {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         peer_map: Arc<PeerMap>,
         relay_peer_map: Arc<RelayPeerMap>,
@@ -2424,6 +2462,9 @@ impl PeerMaintenanceTasks {
         foreign_network_client: Arc<ForeignNetworkClient>,
         peer_session_store: Arc<PeerSessionStore>,
         context: ArcPeerContext,
+        transport_priority: Arc<
+            ArcSwap<crate::connectivity::transport_priority::TransportPriority>,
+        >,
         traffic_metrics: Arc<TrafficMetricRecorder>,
     ) -> Self {
         Self {
@@ -2433,6 +2474,7 @@ impl PeerMaintenanceTasks {
             foreign_network_client,
             peer_session_store,
             context,
+            transport_priority,
             traffic_metrics,
         }
     }
@@ -2470,12 +2512,10 @@ impl PeerMaintenanceTasks {
         let recent_traffic = self.recent_traffic.clone();
         let peers = self.peer_map.clone();
         let foreign_network_client = self.foreign_network_client.clone();
-        let context = self.context.clone();
+        let transport_priority = self.transport_priority.clone();
         tasks.lock().await.spawn(async move {
             loop {
-                let priority = crate::connectivity::transport_priority::TransportPriority::parse(
-                    &context.flags().transport_priority,
-                );
+                let priority = transport_priority.load();
                 recent_traffic.gc(Instant::now(), |peer_id| {
                     if let Some(peer) = peers.get_peer_by_id(peer_id) {
                         peer.has_directly_connected_conn()
@@ -2590,6 +2630,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
     recent_traffic: RecentTrafficTracker,
+    transport_priority: Arc<ArcSwap<crate::connectivity::transport_priority::TransportPriority>>,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     acl_filter: Arc<AclFilter>,
     is_secure_mode_enabled: bool,
@@ -2610,6 +2651,9 @@ impl PeerOutboundPacketRouter {
         data_compress_algo: CompressorAlgo,
         exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
         recent_traffic: RecentTrafficTracker,
+        transport_priority: Arc<
+            ArcSwap<crate::connectivity::transport_priority::TransportPriority>,
+        >,
         traffic_metrics: Arc<TrafficMetricRecorder>,
         acl_filter: Arc<AclFilter>,
         is_secure_mode_enabled: bool,
@@ -2632,6 +2676,7 @@ impl PeerOutboundPacketRouter {
             data_compress_algo,
             exit_nodes,
             recent_traffic,
+            transport_priority,
             traffic_metrics,
             acl_filter,
             is_secure_mode_enabled,
@@ -2657,9 +2702,7 @@ impl PeerOutboundPacketRouter {
         dst_peer_id: PeerId,
         packet_policy: PeerPacketPolicy,
     ) {
-        let priority = crate::connectivity::transport_priority::TransportPriority::parse(
-            &self.context.flags().transport_priority,
-        );
+        let priority = self.transport_priority.load();
         self.recent_traffic.mark_with_upgrade(
             dst_peer_id,
             packet_policy.disable_p2p,

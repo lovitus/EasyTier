@@ -1559,6 +1559,7 @@ async fn udp_session_recv_loop_error_closes_registered_sessions() {
         control_tx,
         Arc::new(NoopUdpSessionStunResponder),
         session_shutdown_tx,
+        UdpSessionLayerOptions::default(),
     )
     .await;
 
@@ -1895,6 +1896,7 @@ async fn udp_session_recv_loop_does_not_wait_for_stun_responder() {
         control_tx,
         stun_responder.clone(),
         session_shutdown_tx,
+        UdpSessionLayerOptions::default(),
     ));
 
     tokio::time::timeout(Duration::from_secs(1), stun_responder.started.notified())
@@ -2531,4 +2533,48 @@ fn stun_classifier_requires_cookie_and_stun_bits() {
     stun[0] = 0xC0;
     assert!(!is_stun_packet(&stun));
     assert!(!is_stun_packet(&stun[..UDP_TUNNEL_HEADER_SIZE - 1]));
+}
+
+#[tokio::test]
+async fn stealth_layer_options_drop_stun_and_hole_punch_silently() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 13001));
+    let remote_addr = SocketAddr::from(([127, 0, 0, 1], 13002));
+    let dst_v4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 1234);
+    let stun = easytier_stun_request(false, false);
+    let v4_hp = new_v4_hole_punch_packet(&dst_v4).into_bytes().to_vec();
+    let raw_hp = new_udp_packet(
+        |header| {
+            header.conn_id.set(77);
+            header.msg_type = UdpPacketType::HolePunch as u8;
+            header.len.set(0);
+        },
+        &[],
+    )
+    .into_bytes()
+    .to_vec();
+
+    let socket = Arc::new(MockVirtualUdpSocket::new(
+        local_addr,
+        vec![
+            (stun, remote_addr),
+            (v4_hp, remote_addr),
+            (raw_hp, remote_addr),
+        ],
+    ));
+    let stun_responder = Arc::new(MockVirtualUdpSocketFactory::new(13000));
+    let layer = UdpSessionLayer::new_with_options(
+        socket.clone(),
+        stun_responder.clone(),
+        UdpSessionLayerOptions {
+            enable_stun_responder: false,
+            enable_v4_hole_punch: false,
+        },
+    );
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), layer.recv_control())
+            .await
+            .is_err()
+    );
+    assert!(socket.sent.lock().unwrap().is_empty());
 }

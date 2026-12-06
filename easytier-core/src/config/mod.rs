@@ -140,6 +140,62 @@ pub fn normalize_secure_mode_config(
     Ok(config)
 }
 
+/// Validates portable flag invariants shared across CLI, TOML, API, and hot patches.
+pub fn validate_flags(flags: &common_pb::Flags) -> anyhow::Result<()> {
+    crate::connectivity::transport_priority::TransportPriority::parse(&flags.transport_priority)?;
+
+    let has_cert = !flags.stealth_cert_path.trim().is_empty();
+    let has_key = !flags.stealth_key_path.trim().is_empty();
+    if has_cert != has_key {
+        anyhow::bail!(
+            "stealth_cert_path and stealth_key_path must both be configured together (stealth_cert_path={}, stealth_key_path={})",
+            if has_cert { "set" } else { "empty" },
+            if has_key { "set" } else { "empty" }
+        );
+    }
+
+    Ok(())
+}
+
+/// Emits high-visibility security/downgrade warnings when stealth-first posture is combined
+/// with an empty `network_secret` or mixed vanilla/stealth listeners.
+pub fn warn_stealth_posture_hazards(
+    flags: &common_pb::Flags,
+    listeners: &[Url],
+    network_secret: Option<&str>,
+) {
+    let priority = crate::connectivity::transport_priority::TransportPriority::parse_or_default(
+        &flags.transport_priority,
+    );
+    if !priority.is_stealth_first() {
+        return;
+    }
+
+    let has_quic_hy2 = listeners.iter().any(|u| {
+        crate::connectivity::transport_priority::normalize_tunnel_scheme(u.scheme())
+            .eq_ignore_ascii_case("quic-hy2")
+    });
+    let has_unmasked = listeners.iter().any(|u| {
+        !crate::connectivity::transport_priority::normalize_tunnel_scheme(u.scheme())
+            .eq_ignore_ascii_case("quic-hy2")
+    });
+
+    if has_unmasked {
+        tracing::warn!(
+            target: "easytier::config",
+            has_quic_hy2,
+            "stealth-first posture is active while unmasked vanilla listeners are configured; active probes on non-quic-hy2 ports can reveal EasyTier signatures unless --transport-priority compatibility-first is selected"
+        );
+    }
+
+    if !listeners.is_empty() && network_secret.map(str::trim).unwrap_or("").is_empty() {
+        tracing::warn!(
+            target: "easytier::config",
+            "stealth-first posture is active with an empty network_secret; anyone who knows network_name can authenticate to quic-hy2 endpoints"
+        );
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkIdentity {
     pub network_name: String,
@@ -823,5 +879,25 @@ mod tests {
         let prefix = IpPrefix::new("10.1.0.1".parse().unwrap(), 16).unwrap();
         let pb: pb::IpPrefix = prefix.clone().into();
         assert_eq!(IpPrefix::try_from(pb).unwrap(), prefix);
+    }
+
+    #[test]
+    fn validate_flags_rejects_invalid_priority_and_partial_cert_pair() {
+        let mut flags = common_pb::Flags::default();
+        assert!(validate_flags(&flags).is_ok());
+
+        flags.transport_priority = "not-a-scheme".to_owned();
+        assert!(validate_flags(&flags).is_err());
+
+        flags.transport_priority = "stealth-first".to_owned();
+        flags.stealth_cert_path = "/tmp/cert.pem".to_owned();
+        assert!(validate_flags(&flags).is_err());
+
+        flags.stealth_cert_path.clear();
+        flags.stealth_key_path = "/tmp/key.pem".to_owned();
+        assert!(validate_flags(&flags).is_err());
+
+        flags.stealth_cert_path = "/tmp/cert.pem".to_owned();
+        assert!(validate_flags(&flags).is_ok());
     }
 }

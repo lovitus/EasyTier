@@ -89,6 +89,10 @@ pub trait ActiveUdpPortMapping: Send + Sync + fmt::Debug {
 
     fn gateway_external_port(&self) -> u16;
 
+    fn gateway_external_ip(&self) -> Option<Ipv4Addr> {
+        None
+    }
+
     async fn renew(&self) -> anyhow::Result<()>;
 
     async fn remove(&self) -> anyhow::Result<()>;
@@ -142,7 +146,7 @@ impl UdpPortMappingLease for ManagedUdpPortMappingLease {
     fn public_addr_resolved(&self, mapped_addr: SocketAddr) {
         self.events.emit(CoreEvent::UdpPortMappingEstablished {
             local_listener: self.local_listener.clone(),
-            mapped_listener: udp_url(mapped_addr),
+            mapped_listener: mapped_listener_url(&self.local_listener, mapped_addr),
             backend: self.backend.name().to_owned(),
         });
         tracing::info!(
@@ -155,11 +159,29 @@ impl UdpPortMappingLease for ManagedUdpPortMappingLease {
     }
 }
 
+pub(crate) struct ExternalUdpPortMapping {
+    pub(crate) lease: Box<dyn UdpPortMappingLease>,
+    pub(crate) gateway_external_port: u16,
+    pub(crate) gateway_external_ip: Option<Ipv4Addr>,
+}
+
 pub(crate) async fn start_udp_port_mapping(
     platform: Arc<dyn UdpPortMappingPlatform>,
     events: Arc<dyn CoreEventSink>,
     local_listener: &url::Url,
 ) -> anyhow::Result<Option<Box<dyn UdpPortMappingLease>>> {
+    Ok(
+        start_external_udp_port_mapping(platform, events, local_listener)
+            .await?
+            .map(|mapping| mapping.lease),
+    )
+}
+
+pub(crate) async fn start_external_udp_port_mapping(
+    platform: Arc<dyn UdpPortMappingPlatform>,
+    events: Arc<dyn CoreEventSink>,
+    local_listener: &url::Url,
+) -> anyhow::Result<Option<ExternalUdpPortMapping>> {
     if !should_map_udp_listener(local_listener) {
         return Ok(None);
     }
@@ -167,11 +189,13 @@ pub(crate) async fn start_udp_port_mapping(
     let mapping = discover_udp_port_mapping(platform.as_ref(), local_listener).await?;
     let backend = mapping.backend();
     let gateway_external_port = mapping.gateway_external_port();
+    let gateway_external_ip = mapping.gateway_external_ip();
     tracing::info!(
         %local_listener,
         backend = backend.name(),
         local_addr = %mapping.local_addr(),
         gateway_external_port,
+        ?gateway_external_ip,
         "udp port mapping established"
     );
 
@@ -185,13 +209,37 @@ pub(crate) async fn start_udp_port_mapping(
         )),
     );
 
-    Ok(Some(Box::new(ManagedUdpPortMappingLease {
-        events,
-        local_listener: local_listener.clone(),
-        backend,
+    Ok(Some(ExternalUdpPortMapping {
+        lease: Box::new(ManagedUdpPortMappingLease {
+            events,
+            local_listener: local_listener.clone(),
+            backend,
+            gateway_external_port,
+            stop_tx: Some(stop_tx),
+        }),
         gateway_external_port,
-        stop_tx: Some(stop_tx),
-    })))
+        gateway_external_ip,
+    }))
+}
+
+pub(crate) fn resolve_external_mapped_socket_addr(
+    stun_info: Option<&crate::proto::common::StunInfo>,
+    gateway_external_ip: Option<Ipv4Addr>,
+    gateway_external_port: u16,
+) -> Option<SocketAddr> {
+    if gateway_external_port == 0 {
+        return None;
+    }
+    let public_ip = stun_info
+        .and_then(|info| {
+            info.public_ip.iter().find_map(|raw| {
+                raw.parse::<Ipv4Addr>()
+                    .ok()
+                    .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+            })
+        })
+        .or_else(|| gateway_external_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback()))?;
+    Some(SocketAddr::from((public_ip, gateway_external_port)))
 }
 
 async fn discover_udp_port_mapping(
@@ -285,7 +333,8 @@ async fn run_udp_port_mapping_lifecycle(
 }
 
 pub(crate) fn should_map_udp_listener(local_listener: &url::Url) -> bool {
-    if local_listener.scheme() != "udp" {
+    let scheme = local_listener.scheme();
+    if !scheme.eq_ignore_ascii_case("udp") && !scheme.eq_ignore_ascii_case("quic-hy2") {
         return false;
     }
 
@@ -304,12 +353,12 @@ fn listener_ipv4_host(local_listener: &url::Url) -> Option<Ipv4Addr> {
     local_listener.host_str()?.parse().ok()
 }
 
-fn udp_url(addr: SocketAddr) -> url::Url {
-    let mut url = url::Url::parse("udp://0.0.0.0").expect("static UDP URL should be valid");
-    url.set_ip_host(addr.ip())
+pub(crate) fn mapped_listener_url(local_listener: &url::Url, mapped_addr: SocketAddr) -> url::Url {
+    let mut url = local_listener.clone();
+    url.set_ip_host(mapped_addr.ip())
         .expect("socket IP should be a valid URL host");
-    url.set_port(Some(addr.port()))
-        .expect("UDP URL should accept a port");
+    url.set_port(Some(mapped_addr.port()))
+        .expect("URL should accept a port");
     url
 }
 
@@ -393,8 +442,19 @@ mod tests {
         assert!(should_map_udp_listener(
             &"udp://192.168.1.10:11010".parse().unwrap()
         ));
+        assert!(should_map_udp_listener(
+            &"quic-hy2://0.0.0.0:11014".parse().unwrap()
+        ));
+        assert!(should_map_udp_listener(
+            &"quic-hy2://192.168.1.10:11014?stealth=salamander"
+                .parse()
+                .unwrap()
+        ));
         assert!(!should_map_udp_listener(
             &"udp://127.0.0.1:11010".parse().unwrap()
+        ));
+        assert!(!should_map_udp_listener(
+            &"quic-hy2://127.0.0.1:11014".parse().unwrap()
         ));
         assert!(!should_map_udp_listener(
             &"udp://8.8.8.8:11010".parse().unwrap()
@@ -402,6 +462,61 @@ mod tests {
         assert!(!should_map_udp_listener(
             &"tcp://0.0.0.0:11010".parse().unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn quic_hy2_lease_preserves_scheme_and_salamander_query_and_resolves_external_ip() {
+        #[derive(Default)]
+        struct RecordingEvents(Mutex<Vec<CoreEvent>>);
+        impl CoreEventSink for RecordingEvents {
+            fn emit(&self, event: CoreEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let removals = Arc::new(AtomicUsize::new(0));
+        let platform = Arc::new(MockPlatform {
+            attempts: Mutex::new(Vec::new()),
+            igd_phase: None,
+            removals: removals.clone(),
+        });
+        let events = Arc::new(RecordingEvents::default());
+        let local_listener: url::Url = "quic-hy2://0.0.0.0:11014?stealth=salamander"
+            .parse()
+            .unwrap();
+
+        let ext = start_external_udp_port_mapping(platform, events.clone(), &local_listener)
+            .await
+            .unwrap()
+            .unwrap();
+        let stun_info = crate::proto::common::StunInfo {
+            public_ip: vec!["203.0.113.42".to_owned()],
+            ..Default::default()
+        };
+        let mapped_addr = resolve_external_mapped_socket_addr(
+            Some(&stun_info),
+            ext.gateway_external_ip,
+            ext.gateway_external_port,
+        )
+        .unwrap();
+        assert_eq!(mapped_addr, "203.0.113.42:41010".parse().unwrap());
+        ext.lease.public_addr_resolved(mapped_addr);
+
+        let emitted = events.0.lock().unwrap();
+        assert!(matches!(
+            emitted.as_slice(),
+            [CoreEvent::UdpPortMappingEstablished { mapped_listener, .. }]
+                if mapped_listener.as_str() == "quic-hy2://203.0.113.42:41010?stealth=salamander"
+        ));
+        drop(emitted);
+        drop(ext);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while removals.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

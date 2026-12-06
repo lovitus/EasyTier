@@ -29,8 +29,8 @@ use crate::{
 
 use super::client::{
     HostResolverIter, StunDnsRuntime, StunNatTypeDetectResult, StunSocketRuntime,
-    TcpNatTypeDetector, UdpNatTypeDetector, stun_udp_bind_options, tcp_bind_request,
-    udp_bind_request,
+    TcpNatTypeDetector, UdpNatTypeDetector, stun_udp_bind_options, tcp_bind_request_with_stealth,
+    udp_bind_request_with_stealth,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +94,7 @@ where
     redetect_notify: Arc<tokio::sync::Notify>,
     tasks: Mutex<JoinSet<()>>,
     started: AtomicBool,
+    stealth_tid: Arc<AtomicBool>,
 }
 
 impl<R, D> StunInfoCollector<R, D>
@@ -166,7 +167,21 @@ where
             redetect_notify: Arc::new(tokio::sync::Notify::new()),
             tasks: Mutex::new(JoinSet::new()),
             started: AtomicBool::new(false),
+            stealth_tid: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn with_stealth_tid(self, stealth_tid: bool) -> Self {
+        self.stealth_tid.store(stealth_tid, Ordering::Relaxed);
+        self
+    }
+
+    pub fn set_stealth_tid(&self, stealth_tid: bool) {
+        self.stealth_tid.store(stealth_tid, Ordering::Relaxed);
+    }
+
+    pub fn stealth_tid(&self) -> bool {
+        self.stealth_tid.load(Ordering::Relaxed)
     }
 
     pub fn new_with_default_servers(
@@ -226,6 +241,7 @@ where
         dns: Arc<D>,
         socket_context: SocketContext,
         servers: &[String],
+        stealth_tid: bool,
     ) -> Option<Ipv6Addr> {
         let mut resolver = HostResolverIter::new(
             dns,
@@ -243,7 +259,7 @@ where
                 ))
                 .await
                 .ok()?;
-            let response = udp_bind_request(socket, server).await;
+            let response = udp_bind_request_with_stealth(socket, server, stealth_tid).await;
             tracing::debug!(?response, "finish ipv6 udp nat type detect");
             if let Ok(Some(IpAddr::V6(ip))) =
                 response.map(|response| response.mapped_socket_addr.map(|addr| addr.ip()))
@@ -259,6 +275,7 @@ where
         dns: Arc<D>,
         socket_context: SocketContext,
         servers: &[String],
+        stealth_tid: bool,
     ) -> Option<Ipv6Addr> {
         let mut resolver = HostResolverIter::new(
             dns,
@@ -268,8 +285,14 @@ where
             true,
         );
         while let Some(server) = resolver.next().await {
-            let response =
-                tcp_bind_request(runtime.clone(), socket_context.clone(), server, 0).await;
+            let response = tcp_bind_request_with_stealth(
+                runtime.clone(),
+                socket_context.clone(),
+                server,
+                0,
+                stealth_tid,
+            )
+            .await;
             tracing::debug!(?response, "finish ipv6 tcp stun probe");
             if let Ok(Some(SocketAddr::V6(addr))) =
                 response.map(|response| response.mapped_socket_addr)
@@ -292,6 +315,7 @@ where
         let udp_nat_test_result = self.udp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
         let redetect_notify = self.redetect_notify.clone();
+        let stealth_tid = self.stealth_tid.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
                 let servers = sampled_servers(&stun_servers.read().unwrap());
@@ -301,7 +325,8 @@ where
                     socket_context.clone(),
                     servers,
                     1,
-                );
+                )
+                .with_stealth_tid(stealth_tid.load(Ordering::Relaxed));
                 let mut result = detector.detect_nat_type(0).await;
                 tracing::debug!(?result, "finish udp nat type detect");
 
@@ -348,6 +373,7 @@ where
         let tcp_nat_test_result = self.tcp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
         let redetect_notify = self.redetect_notify.clone();
+        let stealth_tid = self.stealth_tid.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
                 let servers = sampled_servers(&tcp_stun_servers.read().unwrap());
@@ -357,7 +383,8 @@ where
                     socket_context.clone(),
                     servers,
                     1,
-                );
+                )
+                .with_stealth_tid(stealth_tid.load(Ordering::Relaxed));
                 let result = detector.detect_nat_type(0).await;
                 tracing::debug!(?result, "finish tcp nat type detect");
 
@@ -386,14 +413,17 @@ where
         let tcp_stun_servers_v6 = self.tcp_stun_servers_v6.clone();
         let public_ipv6 = self.public_ipv6.clone();
         let redetect_notify = self.redetect_notify.clone();
+        let stealth_tid = self.stealth_tid.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
                 let servers = stun_servers_v6.read().unwrap().clone();
+                let use_stealth_tid = stealth_tid.load(Ordering::Relaxed);
                 let mut ip = Self::get_public_ipv6(
                     runtime.clone(),
                     dns.clone(),
                     udp_socket_context.clone(),
                     &servers,
+                    use_stealth_tid,
                 )
                 .await;
                 if ip.is_none() && !tcp_stun_servers_v6.is_empty() {
@@ -402,6 +432,7 @@ where
                         dns.clone(),
                         tcp_socket_context.clone(),
                         &tcp_stun_servers_v6,
+                        use_stealth_tid,
                     )
                     .await;
                 }
@@ -512,12 +543,14 @@ where
             }
         }
 
+        let use_stealth_tid = self.stealth_tid.load(Ordering::Relaxed);
         for server in servers {
-            match tcp_bind_request(
+            match tcp_bind_request_with_stealth(
                 self.runtime.clone(),
                 self.tcp_socket_context.clone(),
                 server,
                 local_port,
+                use_stealth_tid,
             )
             .await
             {
@@ -573,8 +606,9 @@ where
             }
         }
 
+        let use_stealth_tid = self.stealth_tid.load(Ordering::Relaxed);
         for server in servers {
-            match udp_bind_request(socket.clone(), server).await {
+            match udp_bind_request_with_stealth(socket.clone(), server, use_stealth_tid).await {
                 Ok(response) => {
                     if let Some(mapped_addr) = response.mapped_socket_addr {
                         return Ok(mapped_addr);
@@ -826,6 +860,7 @@ mod tests {
         assert!(!binds.is_empty());
         assert_eq!(binds[0].purpose, UdpSocketPurpose::StunProbe);
         assert_eq!(binds[0].local_addr, Some("0.0.0.0:0".parse().unwrap()));
+        assert!(collector.stealth_tid());
         assert_eq!(binds[0].context.ip_version, IpVersion::V4);
         assert_eq!(binds[0].context.socket_mark, Some(0));
         assert_eq!(

@@ -576,6 +576,7 @@ impl NetworkConfigExt for NetworkConfig {
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
         });
+        crate::config::validate_flags(&cfg.get_flags())?;
         Ok(cfg)
     }
 
@@ -1528,5 +1529,33 @@ disableP2p = false
         configured.transport_priority = None;
         let cleared = configured.gen_config().unwrap();
         assert_eq!(cleared.get_flags().transport_priority, "");
+
+        let mut invalid = standalone_config();
+        invalid.transport_priority = Some("invalid_scheme_token".to_owned());
+        assert!(invalid.gen_config().is_err());
+    }
+
+    #[test]
+    fn toml_and_api_validate_half_configured_stealth_cert_and_invalid_priority() {
+        let err = TomlConfigLoader::new_from_str(
+            r#"
+[flags]
+stealth_cert_path = "/tmp/server.crt"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid [flags]"));
+
+        let err_prio = TomlConfigLoader::new_from_str(
+            r#"
+[flags]
+transport_priority = "bogus-preset"
+"#,
+        )
+        .unwrap_err();
+        assert!(err_prio.to_string().contains("invalid [flags]"));
+
+        let default_toml = TomlConfigLoader::default();
+        assert!(default_toml.get_listener_uris().is_empty());
     }
 }

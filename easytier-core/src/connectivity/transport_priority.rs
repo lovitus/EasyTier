@@ -1,18 +1,16 @@
-//! Scoped transport priority parsing, RTT-hysteresis selection, and storm-free
-//! upgrade cooldown tracking for portable connectors and peer connection selection.
+//! Preset-based transport priority parsing, stealth posture gating, RTT-hysteresis
+//! selection, and storm-free upgrade cooldown tracking for portable connectors and
+//! peer connection selection.
 
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
-    net::{IpAddr, Ipv4Addr},
+    net::Ipv4Addr,
 };
-
-use url::Url;
 
 use crate::{
     config::PeerId,
     foundation::time::{Duration, Instant},
-    proto::common::TunnelInfo,
 };
 
 /// Minimum additive RTT slack (150ms) before a higher-priority path is treated as degraded.
@@ -37,103 +35,295 @@ pub const UPGRADE_COOLDOWN_STEPS: [Duration; 5] = [
 
 const MAX_UPGRADE_COOLDOWN_ENTRIES: usize = 4096;
 
-/// Network reachability scope used by scoped transport priority lists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TransportScope {
-    Wan,
-    Lan,
+/// Normalized transport schemes recognized by `TransportPriority`.
+pub const VALID_TRANSPORT_SCHEMES: &[&str] = &[
+    "quic-hy2", "quic", "wss", "ws", "tcp", "udp", "wg", "faketcp",
+];
+
+const SPEED_FIRST_RANKS: &[&str] = &[
+    "quic-hy2", "udp", "tcp", "quic", "wg", "wss", "ws", "faketcp",
+];
+
+const COMPATIBILITY_FIRST_RANKS: &[&str] = &[
+    "tcp", "udp", "quic", "wss", "ws", "wg", "faketcp", "quic-hy2",
+];
+
+/// Returns `true` when `scheme` (after stripping discovery prefixes such as `txt-` or
+/// `srv-`) matches a supported EasyTier transport scheme.
+pub fn is_valid_transport_scheme(scheme: &str) -> bool {
+    let normalized = normalize_tunnel_scheme(scheme);
+    VALID_TRANSPORT_SCHEMES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(normalized))
+}
+
+/// Wire stealth posture derived from `flags.transport_priority`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TransportPosture {
+    /// Default posture: bare `-l <port>` expands only to `quic-hy2`, outbound STUN
+    /// omits the `0xdeadbeef` TID marker, and passive STUN / hole-punch responders
+    /// are suppressed.
+    #[default]
+    StealthFirst,
+    /// Explicit upstream `v2.6.x`/`v2.7.x` compatibility posture: unmasked vanilla
+    /// listeners, `0xdeadbeef` STUN, and UDP/TCP hole-punching are enabled when the
+    /// corresponding scheme is allowed.
+    Compatibility,
+}
+
+/// Set of transport schemes that `DirectConnector` is allowed to auto-dial from peer
+/// `GetIpListResponse.listeners`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowedAutoDial {
+    Only(Vec<String>),
+    All,
 }
 
 /// Parsed transport priority policy from `flags.transport_priority`.
 ///
-/// Supports scoped policies such as `"wan:quic-hy2,quic,wss,tcp;lan:udp,tcp"`
-/// as well as unscoped policies such as `"quic-hy2,quic,tcp"`.
-/// An empty policy preserves existing `default_protocol` behavior.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Supports preset profiles (`"auto"`/`""`, `"stealth-first"`/`"stealth"`,
+/// `"speed-first"`/`"speed"`, `"compatibility-first"`/`"compatibility"`/`"compat"`/`"legacy"`),
+/// comma-separated ordered scheme lists (such as `"quic-hy2,tcp,udp"`), and deprecated
+/// scoped strings (such as `"wan:quic-hy2,tcp;lan:udp"`), which emit a warning and
+/// flatten into an ordered scheme list.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportPriority {
-    wan: Vec<String>,
-    lan: Vec<String>,
+    posture: TransportPosture,
+    allowed_auto_dial: AllowedAutoDial,
+    ordered_ranks: Vec<String>,
+    is_compatibility_preset: bool,
+    is_speed_preset: bool,
+}
+
+impl Default for TransportPriority {
+    fn default() -> Self {
+        Self::auto()
+    }
 }
 
 impl TransportPriority {
-    pub fn parse(raw: &str) -> Self {
+    /// Default stealth-first posture (`""` / `"auto"`).
+    pub fn auto() -> Self {
+        Self {
+            posture: TransportPosture::StealthFirst,
+            allowed_auto_dial: AllowedAutoDial::Only(vec!["quic-hy2".to_owned()]),
+            ordered_ranks: vec!["quic-hy2".to_owned()],
+            is_compatibility_preset: false,
+            is_speed_preset: false,
+        }
+    }
+
+    /// Strict stealth-first preset (`"stealth-first"` / `"stealth"`).
+    pub fn stealth_first() -> Self {
+        Self::auto()
+    }
+
+    /// Speed-first preset (`"speed-first"` / `"speed"`): preserves stealth-first
+    /// listener expansion while allowing `DirectConnector` to rank `quic-hy2`, `udp`,
+    /// `tcp`, etc.
+    pub fn speed_first() -> Self {
+        Self {
+            posture: TransportPosture::StealthFirst,
+            allowed_auto_dial: AllowedAutoDial::All,
+            ordered_ranks: SPEED_FIRST_RANKS.iter().map(|s| (*s).to_owned()).collect(),
+            is_compatibility_preset: false,
+            is_speed_preset: true,
+        }
+    }
+
+    /// Explicit upstream compatibility preset (`"compatibility-first"` / `"compatibility"`
+    /// / `"compat"` / `"legacy"`).
+    pub fn compatibility_first() -> Self {
+        Self {
+            posture: TransportPosture::Compatibility,
+            allowed_auto_dial: AllowedAutoDial::All,
+            ordered_ranks: COMPATIBILITY_FIRST_RANKS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            is_compatibility_preset: true,
+            is_speed_preset: false,
+        }
+    }
+
+    /// Parses a preset name, comma-separated scheme list, or deprecated scoped string.
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Self::default();
+            return Ok(Self::auto());
         }
 
-        let mut explicit_wan: Option<Vec<String>> = None;
-        let mut explicit_lan: Option<Vec<String>> = None;
-        let mut fallback: Option<Vec<String>> = None;
-
-        if !trimmed.contains(';') && !trimmed.contains(':') {
-            let list = parse_scheme_list(trimmed);
-            return Self {
-                wan: list.clone(),
-                lan: list,
-            };
-        }
-
-        for clause in trimmed.split(';') {
-            let clause = clause.trim();
-            if clause.is_empty() {
-                continue;
+        match trimmed.to_ascii_lowercase().as_str() {
+            "auto" | "stealth-first" | "stealth" => return Ok(Self::stealth_first()),
+            "speed-first" | "speed" => return Ok(Self::speed_first()),
+            "compatibility-first" | "compatibility" | "compat" | "legacy" => {
+                return Ok(Self::compatibility_first());
             }
-            if let Some((scope_raw, schemes_raw)) = clause.split_once(':') {
-                let scope = scope_raw.trim().to_ascii_lowercase();
-                let list = parse_scheme_list(schemes_raw);
-                match scope.as_str() {
-                    "wan" => explicit_wan = Some(list),
-                    "lan" => explicit_lan = Some(list),
-                    "all" | "default" | "*" => fallback = Some(list),
-                    _ => {}
-                }
-            } else {
-                fallback = Some(parse_scheme_list(clause));
+            _ => {}
+        }
+
+        let ordered_ranks = if trimmed.contains(':') || trimmed.contains(';') {
+            tracing::warn!(
+                target: "easytier::connectivity::transport_priority",
+                transport_priority = %trimmed,
+                "scoped transport_priority syntax ('wan:/lan:') is deprecated; flattening into an ordered scheme list. Use presets (auto, stealth-first, speed-first, compatibility-first) or a comma-separated list such as 'quic-hy2,tcp,udp'"
+            );
+            parse_legacy_scoped_list(trimmed)?
+        } else {
+            parse_validated_scheme_list(trimmed, trimmed)?
+        };
+
+        let stealth_only = ordered_ranks.len() == 1 && ordered_ranks[0] == "quic-hy2";
+        let posture = if stealth_only {
+            TransportPosture::StealthFirst
+        } else {
+            TransportPosture::Compatibility
+        };
+
+        Ok(Self {
+            posture,
+            allowed_auto_dial: AllowedAutoDial::Only(ordered_ranks.clone()),
+            ordered_ranks,
+            is_compatibility_preset: false,
+            is_speed_preset: false,
+        })
+    }
+
+    /// Parses `raw`, logging a warning and falling back to [`TransportPriority::auto`]
+    /// only if a corrupted legacy value slips past config validation.
+    pub fn parse_or_default(raw: &str) -> Self {
+        match Self::parse(raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(
+                    target: "easytier::connectivity::transport_priority",
+                    transport_priority = %raw,
+                    error = %err,
+                    "invalid transport_priority; falling back to auto (stealth-first)"
+                );
+                Self::auto()
             }
         }
+    }
 
-        Self {
-            wan: explicit_wan
-                .or_else(|| fallback.clone())
-                .unwrap_or_default(),
-            lan: explicit_lan.or(fallback).unwrap_or_default(),
+    /// In `compatibility-first` preset mode, promotes `default_protocol` to rank 0 when
+    /// it names a valid transport scheme. Ignored for `auto`, `stealth-first`,
+    /// `speed-first`, and explicit scheme lists.
+    pub fn with_compatibility_default_protocol(mut self, default_protocol: &str) -> Self {
+        if !self.is_compatibility_preset {
+            return self;
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.wan.is_empty() && self.lan.is_empty()
-    }
-
-    pub fn schemes_for(&self, scope: TransportScope) -> &[String] {
-        match scope {
-            TransportScope::Wan => &self.wan,
-            TransportScope::Lan => &self.lan,
+        let normalized = normalize_tunnel_scheme(default_protocol).to_ascii_lowercase();
+        if normalized.is_empty() || !is_valid_transport_scheme(&normalized) {
+            return self;
         }
+        self.ordered_ranks.retain(|s| s != &normalized);
+        self.ordered_ranks.insert(0, normalized);
+        self
     }
 
-    pub fn is_configured_for(&self, scope: TransportScope) -> bool {
-        !self.schemes_for(scope).is_empty()
+    pub fn posture(&self) -> TransportPosture {
+        self.posture
     }
 
-    /// Returns the 0-based priority index (0 = highest priority) if `scheme` is listed
-    /// for `scope`.
-    pub fn rank(&self, scope: TransportScope, scheme: &str) -> Option<usize> {
+    pub fn is_stealth_first(&self) -> bool {
+        self.posture == TransportPosture::StealthFirst
+    }
+
+    pub fn is_compatibility_preset(&self) -> bool {
+        self.is_compatibility_preset
+    }
+
+    pub fn is_speed_preset(&self) -> bool {
+        self.is_speed_preset
+    }
+
+    pub fn allowed_auto_dial(&self) -> &AllowedAutoDial {
+        &self.allowed_auto_dial
+    }
+
+    pub fn ordered_ranks(&self) -> &[String] {
+        &self.ordered_ranks
+    }
+
+    /// Returns `true` when `scheme` is permitted for automatic dialing by
+    /// `DirectConnector`.
+    pub fn allows_auto_dial(&self, scheme: &str) -> bool {
         let normalized = normalize_tunnel_scheme(scheme);
-        self.schemes_for(scope)
+        if normalized.is_empty() {
+            return false;
+        }
+        match &self.allowed_auto_dial {
+            AllowedAutoDial::All => true,
+            AllowedAutoDial::Only(allowed) => allowed
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(normalized)),
+        }
+    }
+
+    /// Returns `true` when the passive UDP STUN `0xdeadbeef` responder may answer
+    /// incoming probes.
+    pub fn allows_stun_responder(&self) -> bool {
+        self.posture == TransportPosture::Compatibility && self.allows_auto_dial("udp")
+    }
+
+    /// Returns `true` when `UdpSessionLayer` may process incoming unmasked IPv4/raw
+    /// hole-punch probes.
+    pub fn allows_v4_hole_punch_probe(&self) -> bool {
+        self.allows_stun_responder()
+    }
+
+    /// Returns `true` when outbound public STUN probes must avoid the `0xdeadbeef` TID
+    /// marker.
+    pub fn uses_stealth_stun_tid(&self) -> bool {
+        !self.allows_stun_responder()
+    }
+
+    /// Returns `true` when passive UDP hole-punch server admission / RPC handlers may
+    /// accept or emit unmasked UDP hole-punch packets.
+    pub fn allows_passive_udp_hole_punch(&self) -> bool {
+        self.allows_stun_responder()
+    }
+
+    /// Returns `true` when outbound UDP hole-punch attempts may be initiated (allowed in
+    /// compatibility mode when `udp` is enabled, or in `speed-first` when `udp` is a
+    /// candidate).
+    pub fn allows_udp_hole_punch(&self) -> bool {
+        (self.posture == TransportPosture::Compatibility || self.is_speed_preset)
+            && self.allows_auto_dial("udp")
+    }
+
+    /// Returns `true` when unmasked TCP hole punching is permitted.
+    pub fn allows_tcp_hole_punch(&self) -> bool {
+        self.posture == TransportPosture::Compatibility && self.allows_auto_dial("tcp")
+    }
+
+    /// Returns `true` if automatic dialing or posture can emit unmasked non-`quic-hy2`
+    /// traffic.
+    pub fn allows_unmasked_auto_dial(&self) -> bool {
+        match &self.allowed_auto_dial {
+            AllowedAutoDial::All => true,
+            AllowedAutoDial::Only(allowed) => allowed.iter().any(|s| s != "quic-hy2"),
+        }
+    }
+
+    /// Returns the 0-based priority index (0 = highest priority) if `scheme` is in
+    /// [`Self::ordered_ranks`].
+    pub fn rank(&self, scheme: &str) -> Option<usize> {
+        let normalized = normalize_tunnel_scheme(scheme);
+        self.ordered_ranks
             .iter()
             .position(|entry| entry.eq_ignore_ascii_case(normalized))
     }
 
     /// Returns the 0-based priority index, or `usize::MAX` for unlisted schemes.
-    pub fn effective_rank(&self, scope: TransportScope, scheme: &str) -> usize {
-        self.rank(scope, scheme).unwrap_or(usize::MAX)
+    pub fn effective_rank(&self, scheme: &str) -> usize {
+        self.rank(scheme).unwrap_or(usize::MAX)
     }
 
     /// Computes a deterministic ordering key `(tier, priority_rank, latency_us)` for
     /// active peer connections.
     ///
-    /// When priority is configured for `scope`:
     /// - Tier 0: measured and non-degraded (`latency_us <= max(min * 3, min + 150_000)`),
     ///   ordered by `(rank, latency_us)`.
     /// - Tier 1: measured but severely degraded, ordered by `(rank, latency_us)`.
@@ -141,13 +331,12 @@ impl TransportPriority {
     /// - Tier 3: unmeasured hole-punched connections, ordered by `(rank, 0)`.
     pub fn conn_selection_key(
         &self,
-        scope: TransportScope,
         scheme: &str,
         latency_us: u64,
         is_hole_punched: bool,
         min_positive_latency_us: u64,
     ) -> (u8, usize, u64) {
-        if !self.is_configured_for(scope) {
+        if self.ordered_ranks.is_empty() {
             let tier = if latency_us > 0 {
                 0
             } else if is_hole_punched {
@@ -158,7 +347,7 @@ impl TransportPriority {
             return (tier, usize::MAX, latency_us);
         }
 
-        let rank = self.effective_rank(scope, scheme);
+        let rank = self.effective_rank(scheme);
         if latency_us > 0 {
             if is_latency_severely_degraded(latency_us, min_positive_latency_us) {
                 (1, rank, latency_us)
@@ -173,15 +362,82 @@ impl TransportPriority {
     }
 }
 
-fn parse_scheme_list(raw: &str) -> Vec<String> {
+fn parse_legacy_scoped_list(raw: &str) -> anyhow::Result<Vec<String>> {
+    let mut flattened = Vec::new();
+    let mut had_clause = false;
+    for clause in raw.split(';') {
+        let clause = clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        had_clause = true;
+        let schemes_raw = if let Some((scope_raw, rest)) = clause.split_once(':') {
+            let scope = scope_raw.trim().to_ascii_lowercase();
+            match scope.as_str() {
+                "wan" | "lan" | "global" | "all" | "default" | "*" => rest,
+                _ => {
+                    anyhow::bail!(
+                        "unknown legacy scope prefix '{}' in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first",
+                        scope_raw.trim(),
+                        raw
+                    );
+                }
+            }
+        } else {
+            clause
+        };
+
+        for scheme in parse_validated_scheme_list(schemes_raw, raw)? {
+            if !flattened.contains(&scheme) {
+                flattened.push(scheme);
+            }
+        }
+    }
+
+    if !had_clause || flattened.is_empty() {
+        anyhow::bail!(
+            "empty scheme list in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first, or a comma-separated list of {:?}",
+            raw,
+            VALID_TRANSPORT_SCHEMES
+        );
+    }
+
+    Ok(flattened)
+}
+
+fn parse_validated_scheme_list(list_raw: &str, full_raw: &str) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
-    for token in raw.split(',') {
+    for token in list_raw.split(',') {
         let normalized = normalize_tunnel_scheme(token).to_ascii_lowercase();
-        if !normalized.is_empty() && !out.contains(&normalized) {
+        if normalized.is_empty() {
+            anyhow::bail!(
+                "empty scheme token in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first, or a comma-separated list of {:?}",
+                full_raw,
+                VALID_TRANSPORT_SCHEMES
+            );
+        }
+        if !is_valid_transport_scheme(&normalized) {
+            anyhow::bail!(
+                "unknown transport scheme '{}' in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first, and valid schemes are {:?}",
+                token.trim(),
+                full_raw,
+                VALID_TRANSPORT_SCHEMES
+            );
+        }
+        if !out.contains(&normalized) {
             out.push(normalized);
         }
     }
-    out
+
+    if out.is_empty() {
+        anyhow::bail!(
+            "empty scheme list in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first, or a comma-separated list of {:?}",
+            full_raw,
+            VALID_TRANSPORT_SCHEMES
+        );
+    }
+
+    Ok(out)
 }
 
 /// Strips endpoint-discovery wrapper prefixes (such as `txt-`, `srv-`, `http-`, `https-`)
@@ -211,69 +467,6 @@ pub fn is_latency_severely_degraded(latency_us: u64, min_positive_latency_us: u6
         .saturating_mul(HYSTERESIS_MULTIPLIER)
         .max(min_positive_latency_us.saturating_add(HYSTERESIS_MIN_DELTA_US));
     latency_us > threshold
-}
-
-pub fn classify_ip_scope(ip: IpAddr) -> TransportScope {
-    match ip {
-        IpAddr::V4(v4) => {
-            if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
-                TransportScope::Lan
-            } else {
-                TransportScope::Wan
-            }
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local() {
-                TransportScope::Lan
-            } else {
-                TransportScope::Wan
-            }
-        }
-    }
-}
-
-pub fn classify_url_scope(url: &Url, local_lan_ipv4s: Option<&[Ipv4Addr]>) -> TransportScope {
-    let Some(host_str) = url.host_str() else {
-        return TransportScope::Wan;
-    };
-    let trimmed_host = host_str
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host_str);
-    let Ok(ip) = trimmed_host.parse::<IpAddr>() else {
-        return TransportScope::Wan;
-    };
-    if let (IpAddr::V4(v4), Some(local_ips)) = (ip, local_lan_ipv4s)
-        && v4.is_private()
-        && !local_ips.is_empty()
-    {
-        let shares_lan_prefix = local_ips.iter().any(|local| {
-            let a = local.octets();
-            let b = v4.octets();
-            a[0] == b[0] && a[1] == b[1]
-        });
-        return if shares_lan_prefix {
-            TransportScope::Lan
-        } else {
-            TransportScope::Wan
-        };
-    }
-    classify_ip_scope(ip)
-}
-
-pub fn classify_tunnel_scope(info: Option<&TunnelInfo>) -> TransportScope {
-    let Some(info) = info else {
-        return TransportScope::Wan;
-    };
-    let addr_url = info
-        .resolved_remote_addr
-        .as_ref()
-        .or(info.remote_addr.as_ref())
-        .and_then(|proto_url| Url::parse(&proto_url.url).ok());
-    match addr_url {
-        Some(url) => classify_url_scope(&url, None),
-        None => TransportScope::Wan,
-    }
 }
 
 pub fn fingerprint_local_ips(v4: &[Ipv4Addr], v6: &[std::net::Ipv6Addr]) -> u64 {
@@ -456,81 +649,128 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transport_priority_parses_empty_unscoped_and_scoped_policies() {
-        let empty = TransportPriority::parse("   ");
-        assert!(empty.is_empty());
-        assert!(!empty.is_configured_for(TransportScope::Wan));
-        assert!(!empty.is_configured_for(TransportScope::Lan));
+    fn transport_priority_parses_presets_lists_and_legacy_scopes() {
+        let auto_cases = ["", "   ", "auto", "AUTO", "stealth-first", "Stealth"];
+        for raw in auto_cases {
+            let parsed = TransportPriority::parse(raw).unwrap();
+            assert_eq!(
+                parsed.posture(),
+                TransportPosture::StealthFirst,
+                "raw={raw}"
+            );
+            assert_eq!(parsed.ordered_ranks(), &["quic-hy2"]);
+            assert!(parsed.allows_auto_dial("quic-hy2"));
+            assert!(parsed.allows_auto_dial("txt-quic-hy2"));
+            assert!(!parsed.allows_auto_dial("tcp"));
+            assert!(!parsed.allows_auto_dial("udp"));
+            assert!(!parsed.allows_auto_dial("quic"));
+            assert!(!parsed.allows_stun_responder());
+            assert!(!parsed.allows_v4_hole_punch_probe());
+            assert!(parsed.uses_stealth_stun_tid());
+            assert!(!parsed.allows_udp_hole_punch());
+            assert!(!parsed.allows_tcp_hole_punch());
+        }
 
-        let unscoped = TransportPriority::parse(" QUIC-HY2 , quic , tcp , quic-hy2 ");
-        assert!(!unscoped.is_empty());
+        let speed = TransportPriority::parse("speed-first").unwrap();
+        assert_eq!(speed.posture(), TransportPosture::StealthFirst);
+        assert_eq!(speed.allowed_auto_dial(), &AllowedAutoDial::All);
         assert_eq!(
-            unscoped.schemes_for(TransportScope::Wan),
-            &["quic-hy2", "quic", "tcp"]
+            speed.ordered_ranks(),
+            &[
+                "quic-hy2", "udp", "tcp", "quic", "wg", "wss", "ws", "faketcp"
+            ]
         );
-        assert_eq!(
-            unscoped.schemes_for(TransportScope::Lan),
-            &["quic-hy2", "quic", "tcp"]
-        );
-        assert_eq!(unscoped.rank(TransportScope::Wan, "QUIC-HY2"), Some(0));
-        assert_eq!(unscoped.rank(TransportScope::Wan, "txt-quic-hy2"), Some(0));
-        assert_eq!(unscoped.rank(TransportScope::Lan, "tcp"), Some(2));
-        assert_eq!(unscoped.rank(TransportScope::Lan, "udp"), None);
+        assert!(speed.allows_auto_dial("udp"));
+        assert!(!speed.allows_stun_responder());
+        assert!(speed.uses_stealth_stun_tid());
+        assert!(speed.allows_udp_hole_punch());
+        assert!(!speed.allows_passive_udp_hole_punch());
 
-        let scoped = TransportPriority::parse("wan:quic-hy2,quic,wss,tcp;lan:udp,tcp");
-        assert_eq!(
-            scoped.schemes_for(TransportScope::Wan),
-            &["quic-hy2", "quic", "wss", "tcp"]
-        );
-        assert_eq!(scoped.schemes_for(TransportScope::Lan), &["udp", "tcp"]);
-        assert_eq!(scoped.rank(TransportScope::Wan, "quic-hy2"), Some(0));
-        assert_eq!(scoped.rank(TransportScope::Lan, "quic-hy2"), None);
-        assert_eq!(scoped.rank(TransportScope::Lan, "udp"), Some(0));
+        for raw in ["compatibility-first", "compatibility", "compat", "LEGACY"] {
+            let compat = TransportPriority::parse(raw).unwrap();
+            assert_eq!(compat.posture(), TransportPosture::Compatibility);
+            assert_eq!(compat.allowed_auto_dial(), &AllowedAutoDial::All);
+            assert!(compat.allows_stun_responder());
+            assert!(compat.allows_v4_hole_punch_probe());
+            assert!(!compat.uses_stealth_stun_tid());
+            assert!(compat.allows_udp_hole_punch());
+            assert!(compat.allows_tcp_hole_punch());
 
-        let wan_only = TransportPriority::parse("wan:quic-hy2,tcp");
-        assert!(wan_only.is_configured_for(TransportScope::Wan));
-        assert!(!wan_only.is_configured_for(TransportScope::Lan));
+            let with_quic = compat.with_compatibility_default_protocol("quic");
+            assert_eq!(with_quic.ordered_ranks()[0], "quic");
+        }
+
+        // default_protocol must NOT hijack stealth-first or explicit CSV priority.
+        let stealth_with_default = TransportPriority::parse("auto")
+            .unwrap()
+            .with_compatibility_default_protocol("tcp");
+        assert_eq!(stealth_with_default.ordered_ranks(), &["quic-hy2"]);
+
+        let csv_stealth = TransportPriority::parse(" QUIC-HY2 ").unwrap();
+        assert_eq!(csv_stealth.posture(), TransportPosture::StealthFirst);
+        assert_eq!(
+            csv_stealth.allowed_auto_dial(),
+            &AllowedAutoDial::Only(vec!["quic-hy2".to_owned()])
+        );
+
+        let csv_multi = TransportPriority::parse(" QUIC-HY2 , quic , tcp , quic-hy2 ").unwrap();
+        assert_eq!(csv_multi.posture(), TransportPosture::Compatibility);
+        assert_eq!(csv_multi.ordered_ranks(), &["quic-hy2", "quic", "tcp"]);
+        assert!(csv_multi.allows_auto_dial("quic-hy2"));
+        assert!(csv_multi.allows_auto_dial("tcp"));
+        assert!(!csv_multi.allows_auto_dial("udp"));
+        assert!(!csv_multi.allows_stun_responder());
+        assert!(csv_multi.uses_stealth_stun_tid());
+        assert!(csv_multi.allows_tcp_hole_punch());
+        assert!(!csv_multi.allows_udp_hole_punch());
+
+        let legacy = TransportPriority::parse("wan:quic-hy2,quic,wss,tcp;lan:udp,tcp").unwrap();
+        assert_eq!(legacy.posture(), TransportPosture::Compatibility);
+        assert_eq!(
+            legacy.ordered_ranks(),
+            &["quic-hy2", "quic", "wss", "tcp", "udp"]
+        );
+        assert!(legacy.allows_stun_responder());
+        assert!(!legacy.uses_stealth_stun_tid());
+
+        let legacy_global = TransportPriority::parse("global:quic-hy2").unwrap();
+        assert_eq!(legacy_global.posture(), TransportPosture::StealthFirst);
+        assert_eq!(legacy_global.ordered_ranks(), &["quic-hy2"]);
     }
 
     #[test]
-    fn scope_classification_distinguishes_lan_and_wan_urls() {
-        let local_ips = [Ipv4Addr::new(192, 168, 1, 10)];
-        let cases = [
-            ("quic-hy2://203.0.113.9:11014", TransportScope::Wan),
-            ("quic-hy2://192.168.1.25:11014", TransportScope::Lan),
-            ("udp://10.88.0.5:11010", TransportScope::Wan),
-            ("tcp://127.0.0.1:11010", TransportScope::Lan),
-            ("quic-hy2://[2001:db8::1]:11014", TransportScope::Wan),
-            ("udp://[fd00::1]:11010", TransportScope::Lan),
-            ("wss://relay.example.com:443", TransportScope::Wan),
-        ];
-
-        for (raw, expected) in cases {
-            let url = Url::parse(raw).unwrap();
-            assert_eq!(
-                classify_url_scope(&url, Some(&local_ips)),
-                expected,
-                "url={raw}"
+    fn transport_priority_rejects_invalid_and_empty_tokens() {
+        for invalid in [
+            "foo,bar",
+            "quic-hy2,,tcp",
+            "quic-hy2,",
+            ",tcp",
+            ";",
+            "wan:",
+            "bogus:quic-hy2",
+            "quic-hy2,unknown-scheme",
+        ] {
+            assert!(
+                TransportPriority::parse(invalid).is_err(),
+                "expected error for '{invalid}'"
             );
         }
     }
 
     #[test]
     fn hysteresis_prefers_higher_priority_until_severely_degraded() {
-        let policy = TransportPriority::parse("wan:quic-hy2,quic,tcp;lan:udp,tcp");
+        let policy = TransportPriority::parse("quic-hy2,quic,tcp").unwrap();
 
         // Normal load jitter: TCP 25ms, QUIC-HY2 90ms (threshold = max(75ms, 175ms) = 175ms).
-        let quic_key =
-            policy.conn_selection_key(TransportScope::Wan, "quic-hy2", 90_000, false, 25_000);
-        let tcp_key = policy.conn_selection_key(TransportScope::Wan, "tcp", 25_000, false, 25_000);
+        let quic_key = policy.conn_selection_key("quic-hy2", 90_000, false, 25_000);
+        let tcp_key = policy.conn_selection_key("tcp", 25_000, false, 25_000);
         assert!(
             quic_key < tcp_key,
             "quic-hy2 ({quic_key:?}) must beat tcp ({tcp_key:?}) within hysteresis window"
         );
 
         // Severe degradation: TCP 25ms, QUIC-HY2 180ms (> 175ms threshold).
-        let degraded_quic =
-            policy.conn_selection_key(TransportScope::Wan, "quic-hy2", 180_000, false, 25_000);
+        let degraded_quic = policy.conn_selection_key("quic-hy2", 180_000, false, 25_000);
         assert!(
             tcp_key < degraded_quic,
             "healthy tcp ({tcp_key:?}) must beat severely degraded quic-hy2 ({degraded_quic:?})"

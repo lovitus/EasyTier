@@ -16,6 +16,9 @@ mod credential_tests;
 #[cfg(feature = "upnp")]
 mod upnp_test;
 
+#[cfg(feature = "quic")]
+mod stealth_auto_mesh;
+
 use crate::instance::test_instance::TestInstance as Instance;
 use easytier_core::config::PeerId;
 

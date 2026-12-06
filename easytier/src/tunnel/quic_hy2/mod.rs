@@ -5,6 +5,7 @@ pub mod tls;
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
     pin::Pin,
     sync::{
         Arc,
@@ -75,6 +76,9 @@ pub struct QuicHy2Options {
     pub network_secret: String,
     pub stealth_mode: String,
     pub stealth_sni: String,
+    pub stealth_cert_path: String,
+    pub stealth_key_path: String,
+    pub stealth_first: bool,
     pub quic_tx_mbps: u32,
     pub quic_rx_mbps: u32,
     pub bind_device: bool,
@@ -90,6 +94,9 @@ impl QuicHy2Options {
             network_secret: network_secret.into(),
             stealth_mode: String::new(),
             stealth_sni: String::new(),
+            stealth_cert_path: String::new(),
+            stealth_key_path: String::new(),
+            stealth_first: true,
             quic_tx_mbps: 0,
             quic_rx_mbps: 0,
             bind_device: true,
@@ -101,6 +108,11 @@ impl QuicHy2Options {
 
     pub fn from_global_ctx(global_ctx: &GlobalCtx, socket_context: SocketContext) -> Self {
         let flags = global_ctx.get_flags();
+        let stealth_first =
+            easytier_core::connectivity::transport_priority::TransportPriority::parse_or_default(
+                &flags.transport_priority,
+            )
+            .is_stealth_first();
         Self {
             network_name: global_ctx.network.network_name.clone(),
             network_secret: global_ctx
@@ -110,6 +122,9 @@ impl QuicHy2Options {
                 .unwrap_or_default(),
             stealth_mode: flags.stealth_mode.clone(),
             stealth_sni: flags.stealth_sni.clone(),
+            stealth_cert_path: flags.stealth_cert_path.clone(),
+            stealth_key_path: flags.stealth_key_path.clone(),
+            stealth_first,
             quic_tx_mbps: flags.quic_tx_mbps,
             quic_rx_mbps: flags.quic_rx_mbps,
             bind_device: flags.bind_device,
@@ -117,6 +132,16 @@ impl QuicHy2Options {
             socket_context,
             need_protect: true,
         }
+    }
+}
+
+fn apply_stealth_mode_query(url: &mut url::Url, stealth_mode: StealthMode) {
+    if stealth_mode == StealthMode::Salamander
+        && !url
+            .query_pairs()
+            .any(|(k, _)| k.eq_ignore_ascii_case("stealth"))
+    {
+        url.query_pairs_mut().append_pair("stealth", "salamander");
     }
 }
 
@@ -324,6 +349,7 @@ async fn run_accept_loop(
     server_rx_bps: u64,
     server_tx_mbps: u32,
     is_ipv6: bool,
+    stealth_mode: StealthMode,
     server_crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
     active_conns: Arc<AtomicUsize>,
     completed_tx: Sender<Box<dyn Tunnel>>,
@@ -355,7 +381,8 @@ async fn run_accept_loop(
                 let remote_addr = incoming.remote_address();
                 let brutal_state = (server_tx_mbps > 0)
                     .then(|| BrutalSharedState::from_mbps(server_tx_mbps, active_conns.clone()));
-                let per_conn_transport = build_hy2_transport_config(is_ipv6, brutal_state.clone());
+                let per_conn_transport =
+                    build_hy2_transport_config(is_ipv6, brutal_state.clone(), stealth_mode);
                 let per_conn_server_cfg = Arc::new(build_server_config(server_crypto.clone(), per_conn_transport));
 
                 match incoming.accept_with(per_conn_server_cfg) {
@@ -469,6 +496,14 @@ impl SocketListener for QuicHy2TunnelListener {
             return Ok(());
         }
 
+        if self.options.stealth_first && self.options.network_secret.trim().is_empty() {
+            tracing::warn!(
+                target: "easytier::tunnel::quic_hy2",
+                network_name = %self.options.network_name,
+                "quic-hy2 listener starting in stealth-first posture with an empty network_secret; anyone who knows network_name can authenticate to this endpoint"
+            );
+        }
+
         let bind_addr = self.resolve_listen_addr().await?;
         let tunnel_url = TunnelUrl::from(self.listen_url.clone());
         let bind_dev = match tunnel_url.bind_dev() {
@@ -499,19 +534,29 @@ impl SocketListener for QuicHy2TunnelListener {
         let mut bound_url = self.listen_url.clone();
         let _ = bound_url.set_ip_host(actual_local.ip());
         let _ = bound_url.set_port(Some(actual_local.port()));
+        apply_stealth_mode_query(&mut bound_url, stealth_mode);
 
-        let server_sni = resolve_client_sni(&self.listen_url, &self.options.stealth_sni);
-        let server_crypto = build_server_quic_crypto(&server_sni)?;
+        let server_sni = resolve_client_sni(
+            &self.listen_url,
+            &self.options.stealth_sni,
+            &self.options.network_name,
+        );
+        let cert_path = (!self.options.stealth_cert_path.trim().is_empty())
+            .then(|| Path::new(self.options.stealth_cert_path.trim()));
+        let key_path = (!self.options.stealth_key_path.trim().is_empty())
+            .then(|| Path::new(self.options.stealth_key_path.trim()));
+        let server_crypto = build_server_quic_crypto(&server_sni, cert_path, key_path)?;
         let tx_mbps = resolve_mbps_param(&self.listen_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.listen_url, "rx_mbps", self.options.quic_rx_mbps);
-        let default_transport = build_hy2_transport_config(actual_local.is_ipv6(), None);
+        let default_transport =
+            build_hy2_transport_config(actual_local.is_ipv6(), None, stealth_mode);
         let server_config = build_server_config(server_crypto.clone(), default_transport);
 
         let runtime = default_runtime().ok_or_else(|| {
             anyhow::anyhow!("no async runtime available for QuicHy2TunnelListener")
         })?;
         let endpoint = Endpoint::new_with_abstract_socket(
-            build_endpoint_config(),
+            build_endpoint_config(stealth_mode),
             Some(server_config),
             udp_socket,
             runtime,
@@ -527,6 +572,7 @@ impl SocketListener for QuicHy2TunnelListener {
             mbps_to_bytes_per_sec(rx_mbps),
             tx_mbps,
             actual_local.is_ipv6(),
+            stealth_mode,
             server_crypto,
             self.active_conns.clone(),
             completed_tx,
@@ -550,9 +596,13 @@ impl SocketListener for QuicHy2TunnelListener {
     }
 
     fn local_url(&self) -> url::Url {
-        self.bound_url
-            .clone()
-            .unwrap_or_else(|| self.listen_url.clone())
+        if let Some(bound) = &self.bound_url {
+            return bound.clone();
+        }
+        let mut url = self.listen_url.clone();
+        let stealth_mode = StealthMode::resolve(&self.listen_url, &self.options.stealth_mode);
+        apply_stealth_mode_query(&mut url, stealth_mode);
+        url
     }
 
     fn connection_counter(&self) -> Arc<dyn ListenerConnectionCounter> {
@@ -659,8 +709,12 @@ impl QuicHy2TunnelConnector {
         let runtime = default_runtime().ok_or_else(|| {
             TunnelError::InternalError("no async runtime available for quic-hy2".to_owned())
         })?;
-        let mut endpoint =
-            Endpoint::new_with_abstract_socket(build_endpoint_config(), None, udp_socket, runtime)?;
+        let mut endpoint = Endpoint::new_with_abstract_socket(
+            build_endpoint_config(stealth_mode),
+            None,
+            udp_socket,
+            runtime,
+        )?;
 
         let tx_mbps = resolve_mbps_param(&self.remote_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.remote_url, "rx_mbps", self.options.quic_rx_mbps);
@@ -668,11 +722,16 @@ impl QuicHy2TunnelConnector {
             (tx_mbps > 0).then(|| BrutalSharedState::from_mbps(tx_mbps, self.active_conns.clone()));
 
         let client_crypto = build_client_quic_crypto()?;
-        let transport = build_hy2_transport_config(remote_addr.is_ipv6(), brutal_state.clone());
+        let transport =
+            build_hy2_transport_config(remote_addr.is_ipv6(), brutal_state.clone(), stealth_mode);
         let client_cfg = build_client_config(client_crypto, transport);
         endpoint.set_default_client_config(client_cfg.clone());
 
-        let sni = resolve_client_sni(&self.remote_url, &self.options.stealth_sni);
+        let sni = resolve_client_sni(
+            &self.remote_url,
+            &self.options.stealth_sni,
+            &self.options.network_name,
+        );
         let connecting = endpoint
             .connect_with(client_cfg, remote_addr, &sni)
             .with_context(|| format!("quic-hy2 failed to initiate connect to {remote_addr}"))?;
@@ -754,7 +813,10 @@ mod tests {
     use super::{
         brutal::{BrutalController, BrutalSharedState, mbps_to_bytes_per_sec},
         stealth_udp::{SALAMANDER_SALT_LEN, SalamanderUdpSocket, derive_salamander_psk},
-        tls::{H3_DECOY_404_BODY, H3_DECOY_404_RESPONSE, H3_SETTINGS_FRAME, resolve_client_sni},
+        tls::{
+            H3_DECOY_404_BODY, H3_DECOY_404_RESPONSE, H3_SETTINGS_FRAME, derive_auto_sni,
+            resolve_client_sni,
+        },
         *,
     };
 
@@ -843,7 +905,10 @@ mod tests {
     }
 
     #[test]
-    fn client_sni_resolution_follows_query_flag_domain_and_cloudflare_fallback() {
+    fn client_sni_resolution_follows_query_flag_domain_and_auto_sni_fallback() {
+        let expected_auto = derive_auto_sni("mesh-alpha", None);
+        assert_ne!(expected_auto, "www.cloudflare.com");
+
         let cases = [
             (
                 "quic-hy2://198.51.100.10:11014?sni=cdn.example.org",
@@ -856,14 +921,16 @@ mod tests {
                 "flag.example.net",
             ),
             ("quic-hy2://edge.example.com:11014", "", "edge.example.com"),
-            ("quic-hy2://198.51.100.10:11014", "", "www.cloudflare.com"),
-            ("quic-hy2://[2001:db8::1]:11014", "", "www.cloudflare.com"),
+            ("quic-hy2://198.51.100.10:11014", "", expected_auto.as_str()),
+            ("quic-hy2://[2001:db8::1]:11014", "", expected_auto.as_str()),
+            ("quic-hy2://localhost:11014", "", expected_auto.as_str()),
+            ("quic-hy2://nas.local:11014", "", expected_auto.as_str()),
         ];
 
         for (raw_url, flag_sni, expected) in cases {
             let url: url::Url = raw_url.parse().unwrap();
             assert_eq!(
-                resolve_client_sni(&url, flag_sni),
+                resolve_client_sni(&url, flag_sni, "mesh-alpha"),
                 expected,
                 "url={raw_url}"
             );
@@ -885,13 +952,13 @@ mod tests {
 
             // 1. Raw HTTP/3 prober sending an RFC 9114 GET request without EasyTier secret.
             let client_crypto = build_client_quic_crypto().unwrap();
-            let transport = build_hy2_transport_config(false, None);
+            let transport = build_hy2_transport_config(false, None, StealthMode::H3);
             let client_cfg = build_client_config(client_crypto, transport);
             let mut prober_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             prober_ep.set_default_client_config(client_cfg);
 
             let prober_conn = prober_ep
-                .connect(server_addr, "www.cloudflare.com")
+                .connect(server_addr, &derive_auto_sni("corp-mesh", None))
                 .unwrap()
                 .await
                 .unwrap();
@@ -1243,5 +1310,69 @@ mod tests {
         assert_eq!(grease_large[0], tls::H3_GREASE_FRAME_TYPE);
         assert_eq!(&grease_large[1..3], &[0x40, 0x80]);
         assert_eq!(grease_large.len(), 3 + 128);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_url_propagates_salamander_and_mismatched_sni_with_custom_pem_succeeds() {
+        use std::io::Write as _;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let certified =
+                rcgen::generate_simple_self_signed(vec!["server-custom.example.net".to_owned()])
+                    .unwrap();
+            let mut cert_file = tempfile::NamedTempFile::new().unwrap();
+            cert_file
+                .write_all(certified.cert.pem().as_bytes())
+                .unwrap();
+            let mut key_file = tempfile::NamedTempFile::new().unwrap();
+            key_file
+                .write_all(certified.signing_key.serialize_pem().as_bytes())
+                .unwrap();
+
+            let mut server_opts = QuicHy2Options::new("sni-mesh", "sni-secret");
+            server_opts.bind_device = false;
+            server_opts.stealth_mode = "salamander".to_owned();
+            server_opts.stealth_cert_path = cert_file.path().display().to_string();
+            server_opts.stealth_key_path = key_file.path().display().to_string();
+
+            let mut listener =
+                QuicHy2TunnelListener::new("quic-hy2://127.0.0.1:0".parse().unwrap(), server_opts);
+            listener.listen().await.unwrap();
+            let dial_url = listener.local_url();
+            assert!(
+                dial_url
+                    .query_pairs()
+                    .any(|(k, v)| k == "stealth" && v == "salamander"),
+                "bound_url must advertise ?stealth=salamander when flag sets salamander: {dial_url}"
+            );
+
+            let server_task = tokio::spawn(async move {
+                let server_tunnel = listener.accept().await.unwrap();
+                let (mut rx, mut tx) = server_tunnel.split();
+                let pkt = rx.next().await.unwrap().unwrap();
+                tx.send(pkt).await.unwrap();
+                tx.flush().await.unwrap();
+                let _ = rx.next().await;
+            });
+
+            // Client uses a different explicit --stealth-sni AND lacks global stealth_mode flag,
+            // relying on advertised ?stealth=salamander + ExporterBoundCertVerifier EKM binding.
+            let mut client_opts = QuicHy2Options::new("sni-mesh", "sni-secret");
+            client_opts.bind_device = false;
+            client_opts.stealth_sni = "client-override.example.org".to_owned();
+            let connector = QuicHy2TunnelConnector::new(dial_url, client_opts);
+            let client_tunnel = connector.connect_tunnel().await.unwrap();
+            let (mut rx, mut tx) = client_tunnel.split();
+            tx.send(make_test_packet(b"ekm-cross-sni", PacketType::Data))
+                .await
+                .unwrap();
+            let echoed = rx.next().await.unwrap().unwrap();
+            assert_eq!(echoed.payload(), b"ekm-cross-sni");
+
+            tx.close().await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

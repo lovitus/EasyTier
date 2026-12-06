@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::Context;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use quanta::Instant;
 use rand::Rng;
@@ -23,10 +24,7 @@ use crate::{
             ClientProtocolUpgrader, ProtocolTransport, protocol_transport, protocol_uses_udp,
         },
         transport::{self, ConnectedTransport, UdpSessionMode},
-        transport_priority::{
-            TransportPriority, TransportScope, UpgradeCooldownTracker, classify_url_scope,
-            fingerprint_local_ips,
-        },
+        transport_priority::{TransportPriority, UpgradeCooldownTracker, fingerprint_local_ips},
     },
     foundation::expiring_set::ExpiringSet,
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
@@ -259,7 +257,9 @@ where
                         self.data.running_listeners.clone(),
                         self.data.options.udp_bind.context.clone(),
                         Some(self.data.stun.clone()),
-                    ),
+                    )
+                    .with_transport_priority(self.data.peer_manager.transport_priority_handle())
+                    .with_stealth_mode(self.data.peer_manager.stealth_mode_handle()),
                 ),
                 self.data.peer_manager.network_name(),
             );
@@ -284,7 +284,9 @@ where
                         self.data.running_listeners.clone(),
                         self.data.options.udp_bind.context.clone(),
                         Some(self.data.stun.clone()),
-                    ),
+                    )
+                    .with_transport_priority(self.data.peer_manager.transport_priority_handle())
+                    .with_stealth_mode(self.data.peer_manager.stealth_mode_handle()),
                 ),
                 self.data.peer_manager.network_name(),
             );
@@ -362,7 +364,7 @@ where
                     return static_allowed || dynamic_allowed;
                 }
                 p2p_allowed
-                    && !priority.is_empty()
+                    && !priority.ordered_ranks().is_empty()
                     && data
                         .peer_manager
                         .peer_needs_priority_upgrade(route.peer_id, &priority)
@@ -392,7 +394,7 @@ impl<H> DirectConnectorData<H>
 where
     H: DirectConnectorHost,
 {
-    async fn refresh_upgrade_context(&self) -> Vec<Ipv4Addr> {
+    async fn refresh_upgrade_context(&self) {
         let local_addrs =
             self.host
                 .interface_addrs()
@@ -409,7 +411,6 @@ where
         self.upgrade_cooldowns
             .lock()
             .sync_context(&priority_spec, fp);
-        local_addrs.interface_ipv4s
     }
 
     async fn try_direct_connect(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
@@ -469,12 +470,12 @@ where
         self: &Arc<Self>,
         dst_peer_id: PeerId,
     ) -> anyhow::Result<()> {
-        let local_lan_ipv4s = self.refresh_upgrade_context().await;
+        self.refresh_upgrade_context().await;
         let priority = self.peer_manager.transport_priority();
         let current_rank = self
             .peer_manager
             .peer_best_direct_priority_rank(dst_peer_id, &priority);
-        if priority.is_empty() || current_rank == 0 {
+        if priority.ordered_ranks().is_empty() || current_rank == 0 {
             return Ok(());
         }
 
@@ -505,14 +506,8 @@ where
             }
         };
 
-        self.try_upgrade_direct_connect_with_ip_list(
-            dst_peer_id,
-            ip_list,
-            &priority,
-            current_rank,
-            local_lan_ipv4s,
-        )
-        .await
+        self.try_upgrade_direct_connect_with_ip_list(dst_peer_id, ip_list, &priority, current_rank)
+            .await
     }
 
     async fn try_upgrade_direct_connect_with_ip_list(
@@ -521,7 +516,6 @@ where
         ip_list: GetIpListResponse,
         priority: &TransportPriority,
         current_rank: usize,
-        local_lan_ipv4s: Vec<Ipv4Addr>,
     ) -> anyhow::Result<()> {
         let listeners = ip_list
             .listeners
@@ -529,6 +523,7 @@ where
             .into_iter()
             .map(Into::<Url>::into)
             .filter(|listener| listener.scheme() != "ring")
+            .filter(|listener| priority.allows_auto_dial(listener.scheme()))
             .filter(|listener| {
                 mapped_listener_port(listener).is_some() && listener.host().is_some()
             })
@@ -545,8 +540,10 @@ where
 
         let mut ranked_higher = Vec::new();
         for candidate in raw_candidates {
-            let scope = classify_url_scope(&candidate, Some(&local_lan_ipv4s));
-            let rank = priority.effective_rank(scope, candidate.scheme());
+            if !priority.allows_auto_dial(candidate.scheme()) {
+                continue;
+            }
+            let rank = priority.effective_rank(candidate.scheme());
             if rank < current_rank && !ranked_higher.iter().any(|(_, url)| url == &candidate) {
                 ranked_higher.push((rank, candidate));
             }
@@ -629,12 +626,14 @@ where
         dst_peer_id: PeerId,
         ip_list: GetIpListResponse,
     ) -> anyhow::Result<()> {
+        let priority = self.peer_manager.transport_priority();
         let mut available_listeners = ip_list
             .listeners
             .clone()
             .into_iter()
             .map(Into::<Url>::into)
             .filter(|listener| listener.scheme() != "ring")
+            .filter(|listener| priority.allows_auto_dial(listener.scheme()))
             .filter(|listener| {
                 mapped_listener_port(listener).is_some() && listener.host().is_some()
             })
@@ -644,61 +643,21 @@ where
             .collect::<Vec<_>>();
 
         if available_listeners.is_empty() {
-            anyhow::bail!("peer {dst_peer_id} has no valid listener");
+            anyhow::bail!("peer {dst_peer_id} has no allowed direct listener");
         }
 
-        let priority = self.peer_manager.transport_priority();
-        if priority.is_empty() {
-            available_listeners.sort_by_key(|listener| {
-                if listener.scheme() == self.options.default_protocol {
-                    3
-                } else if listener.scheme() == "udp" {
-                    2
-                } else {
-                    1
-                }
-            });
-        } else {
-            let local_lan_ipv4s = self.refresh_upgrade_context().await;
-            let peer_has_local_lan = ip_list.interface_ipv4s.iter().copied().any(|raw| {
-                let peer_ip = Ipv4Addr::from(raw);
-                local_lan_ipv4s.iter().any(|local| {
-                    local.octets()[0] == peer_ip.octets()[0]
-                        && local.octets()[1] == peer_ip.octets()[1]
-                })
-            });
-            let peer_has_wan = ip_list.public_ipv4.is_some() || ip_list.public_ipv6.is_some();
-            available_listeners.sort_by_key(|listener| {
-                let legacy_tie = if listener.scheme() == self.options.default_protocol {
-                    3u8
-                } else if listener.scheme() == "udp" {
-                    2u8
-                } else {
-                    1u8
-                };
-                let rank = if listener
-                    .host_str()
-                    .and_then(|h| h.parse::<IpAddr>().ok())
-                    .is_some_and(|ip| !ip.is_unspecified())
-                {
-                    let scope = classify_url_scope(listener, Some(&local_lan_ipv4s));
-                    priority.effective_rank(scope, listener.scheme())
-                } else {
-                    let wan_rank = if peer_has_wan || !peer_has_local_lan {
-                        priority.effective_rank(TransportScope::Wan, listener.scheme())
-                    } else {
-                        usize::MAX
-                    };
-                    let lan_rank = if peer_has_local_lan {
-                        priority.effective_rank(TransportScope::Lan, listener.scheme())
-                    } else {
-                        usize::MAX
-                    };
-                    wan_rank.min(lan_rank)
-                };
-                (usize::MAX - rank, legacy_tie)
-            });
-        }
+        self.refresh_upgrade_context().await;
+        available_listeners.sort_by_key(|listener| {
+            let legacy_tie = if listener.scheme() == self.options.default_protocol {
+                3u8
+            } else if listener.scheme() == "udp" {
+                2u8
+            } else {
+                1u8
+            };
+            let rank = priority.effective_rank(listener.scheme());
+            (usize::MAX - rank, legacy_tie)
+        });
 
         let interface_ipv4s: HashSet<Ipv4Addr> = ip_list
             .interface_ipv4s
@@ -929,7 +888,8 @@ where
 
     async fn connect_to_url_once(&self, dst_peer_id: PeerId, raw_url: &str) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
-        let (peer_id, conn_id) = if url.scheme() == "udp" {
+        let priority = self.peer_manager.transport_priority();
+        let (peer_id, conn_id) = if url.scheme() == "udp" && priority.allows_udp_hole_punch() {
             match url.host() {
                 Some(Host::Ipv6(_)) => self.connect_public_ipv6(dst_peer_id, &url).await?,
                 Some(Host::Ipv4(ip)) if is_public_ipv4(ip) => {
@@ -1254,6 +1214,8 @@ where
     socket_context: SocketContext,
     foreign_network: bool,
     stun: Option<Arc<dyn StunInfoProvider>>,
+    transport_priority: Option<Arc<ArcSwap<TransportPriority>>>,
+    stealth_mode: Option<Arc<ArcSwap<String>>>,
 }
 
 impl<H> Clone for DirectConnectorRpcHandler<H>
@@ -1268,6 +1230,8 @@ where
             socket_context: self.socket_context.clone(),
             foreign_network: self.foreign_network,
             stun: self.stun.clone(),
+            transport_priority: self.transport_priority.clone(),
+            stealth_mode: self.stealth_mode.clone(),
         }
     }
 }
@@ -1289,6 +1253,8 @@ where
             socket_context,
             foreign_network: true,
             stun,
+            transport_priority: None,
+            stealth_mode: None,
         }
     }
 
@@ -1306,8 +1272,55 @@ where
             socket_context,
             foreign_network: false,
             stun,
+            transport_priority: None,
+            stealth_mode: None,
         }
     }
+
+    pub fn with_transport_priority(
+        mut self,
+        transport_priority: Arc<ArcSwap<TransportPriority>>,
+    ) -> Self {
+        self.transport_priority = Some(transport_priority);
+        self
+    }
+
+    pub fn with_stealth_mode(mut self, stealth_mode: Arc<ArcSwap<String>>) -> Self {
+        self.stealth_mode = Some(stealth_mode);
+        self
+    }
+
+    fn allows_passive_udp_hole_punch(&self) -> bool {
+        if let Some(priority) = self.transport_priority.as_ref() {
+            return priority.load().allows_passive_udp_hole_punch();
+        }
+        if let Some(pm) = self.peer_manager.as_ref().and_then(Weak::upgrade) {
+            return pm.transport_priority().allows_passive_udp_hole_punch();
+        }
+        TransportPriority::auto().allows_passive_udp_hole_punch()
+    }
+
+    fn resolved_stealth_mode(&self, peer_manager: Option<&PeerManagerCore>) -> String {
+        if let Some(stealth_mode) = self.stealth_mode.as_ref() {
+            return stealth_mode.load().as_ref().clone();
+        }
+        if let Some(pm) = peer_manager {
+            return pm.flags().stealth_mode;
+        }
+        String::new()
+    }
+}
+
+fn apply_listener_stealth_query(mut url: Url, stealth_mode: &str) -> Url {
+    if url.scheme().eq_ignore_ascii_case("quic-hy2")
+        && stealth_mode.trim().eq_ignore_ascii_case("salamander")
+        && !url
+            .query_pairs()
+            .any(|(key, _)| key.eq_ignore_ascii_case("stealth"))
+    {
+        url.query_pairs_mut().append_pair("stealth", "salamander");
+    }
+    url
 }
 
 async fn collect_address_observations<H>(
@@ -1361,6 +1374,8 @@ where
     host: Arc<H>,
     stun: Arc<dyn StunInfoProvider>,
     running_listeners: Arc<dyn LocalListenerUrls>,
+    transport_priority: Option<Arc<ArcSwap<TransportPriority>>>,
+    stealth_mode: Option<Arc<ArcSwap<String>>>,
 }
 
 impl<H> ForeignDirectConnectorRpcRegistrar<H>
@@ -1376,6 +1391,24 @@ where
             host,
             stun,
             running_listeners,
+            transport_priority: None,
+            stealth_mode: None,
+        }
+    }
+
+    pub fn new_with_posture(
+        host: Arc<H>,
+        stun: Arc<dyn StunInfoProvider>,
+        running_listeners: Arc<dyn LocalListenerUrls>,
+        transport_priority: Arc<ArcSwap<TransportPriority>>,
+        stealth_mode: Arc<ArcSwap<String>>,
+    ) -> Self {
+        Self {
+            host,
+            stun,
+            running_listeners,
+            transport_priority: Some(transport_priority),
+            stealth_mode: Some(stealth_mode),
         }
     }
 }
@@ -1390,15 +1423,20 @@ where
         network_name: &str,
         socket_context: SocketContext,
     ) {
+        let mut handler = DirectConnectorRpcHandler::new_for_foreign_network_with_stun(
+            self.host.clone(),
+            self.running_listeners.clone(),
+            socket_context,
+            Some(self.stun.clone()),
+        );
+        if let Some(priority) = self.transport_priority.as_ref() {
+            handler = handler.with_transport_priority(priority.clone());
+        }
+        if let Some(stealth_mode) = self.stealth_mode.as_ref() {
+            handler = handler.with_stealth_mode(stealth_mode.clone());
+        }
         peer_rpc.rpc_server().registry().register(
-            GeneratedDirectConnectorRpcServer::new(
-                DirectConnectorRpcHandler::new_for_foreign_network_with_stun(
-                    self.host.clone(),
-                    self.running_listeners.clone(),
-                    socket_context,
-                    Some(self.stun.clone()),
-                ),
-            ),
+            GeneratedDirectConnectorRpcServer::new(handler),
             network_name,
         );
     }
@@ -1428,11 +1466,13 @@ where
                 .as_ref(),
         )
         .await;
+        let stealth_mode = self.resolved_stealth_mode(peer_manager.as_deref());
         response.listeners = self
             .host
             .mapped_listeners()
             .into_iter()
             .chain(self.running_listeners.local_listener_urls())
+            .map(|url| apply_listener_stealth_query(url, &stealth_mode))
             .map(Into::into)
             .collect();
         Ok(response)
@@ -1443,6 +1483,10 @@ where
         _: BaseController,
         request: SendUdpHolePunchPacketRequest,
     ) -> rpc_types::error::Result<Void> {
+        if !self.allows_passive_udp_hole_punch() {
+            tracing::debug!("suppressing send_udp_hole_punch_packet under stealth-first posture");
+            return Ok(Void::default());
+        }
         let (listener_port, connector_addrs, preferred_src_ipv6) =
             connector_addrs_from_request(request)?;
         let peer_manager = self.peer_manager.as_ref().and_then(Weak::upgrade);
@@ -1657,6 +1701,8 @@ mod tests {
                 socket_context,
                 foreign_network: false,
                 stun,
+                transport_priority: None,
+                stealth_mode: None,
             }
         }
     }

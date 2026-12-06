@@ -183,6 +183,7 @@ impl CoreInstanceConfig {
         host: &CoreInstanceHostConfig,
     ) -> anyhow::Result<Self> {
         let flags = host.runtime_flags(config.get_flags());
+        crate::config::validate_flags(&flags)?;
         if flags.enable_udp_fec {
             let overhead = crate::packet::FEC_MAX_OVERHEAD as u32
                 + if flags.enable_encryption {
@@ -292,12 +293,18 @@ impl CoreInstanceConfig {
 
         let tcp_bind = TcpBindOptions::default().with_context(socket_context.clone());
         let udp_bind = UdpBindOptions::direct_connect().with_context(socket_context.clone());
+        let listener_urls: Vec<url::Url> = config
+            .get_listener_uris()
+            .into_iter()
+            .filter(|url| host.accepts_runtime_url(url))
+            .collect();
+        crate::config::warn_stealth_posture_hazards(
+            &flags,
+            &listener_urls,
+            config.get_network_identity().network_secret.as_deref(),
+        );
         let listeners = Some(ListenerRuntimeConfig::new(
-            config
-                .get_listener_uris()
-                .into_iter()
-                .filter(|url| host.accepts_runtime_url(url))
-                .collect(),
+            listener_urls,
             flags.enable_ipv6,
             socket_context.clone(),
         ));

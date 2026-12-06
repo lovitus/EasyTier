@@ -19,6 +19,7 @@ const {
   CompressionAlgoPb,
   DEFAULT_NETWORK_CONFIG,
   NetworkingMethod,
+  PEER_PROTOCOLS,
   normalizeNetworkConfig,
   normalizeVpnPortalInfo,
   toBackendNetworkConfig,
@@ -59,6 +60,9 @@ const BOOLEAN_CONFIG_FIELDS = [
   'disable_relay_data',
   'enable_udp_broadcast_relay',
   'disable_tcp_hole_punching',
+  'enable_udp_fec',
+  'enable_udp_fec_kcp',
+  'enable_udp_fec_quic',
 ]
 
 const LEGACY_NETWORK_CONFIG_FIELDS = [
@@ -271,6 +275,14 @@ function allFieldFixture() {
     disable_relay_data: true,
     enable_udp_broadcast_relay: true,
     socket_mark: 1234,
+    enable_udp_fec: true,
+    enable_udp_fec_kcp: true,
+    enable_udp_fec_quic: true,
+    transport_priority: 'stealth-first',
+    stealth_mode: 'salamander',
+    stealth_sni: 'edge.example.net',
+    quic_tx_mbps: 100,
+    quic_rx_mbps: 200,
   }
 }
 
@@ -319,6 +331,11 @@ function assertFullFieldRoundTrip() {
   assert.equal(backend.acl.acl_v1.chains[0].rules[0].action, 'Allow')
   assert.equal(backend.port_forwards[1].proto, 'udp')
   assert.equal(backend.socket_mark, 1234)
+  assert.equal(backend.transport_priority, 'stealth-first')
+  assert.equal(backend.stealth_mode, 'salamander')
+  assert.equal(backend.stealth_sni, 'edge.example.net')
+  assert.equal(backend.quic_tx_mbps, 100)
+  assert.equal(backend.quic_rx_mbps, 200)
 }
 
 function assertLegacyVpnPortalFieldsReachBackendValidation() {
@@ -597,6 +614,27 @@ function assertNumberBoundaries() {
   assert.equal(oversizedLimit.instance_recv_bps_limit, null)
 }
 
+function assertStealthDefaultsAndProtocols() {
+  assert.equal(PEER_PROTOCOLS['quic-hy2'], 11014)
+  assert.deepEqual(DEFAULT_NETWORK_CONFIG().listener_urls, ['quic-hy2://0.0.0.0:11014'])
+
+  const clearedRates = normalizeNetworkConfig({
+    ...DEFAULT_NETWORK_CONFIG(),
+    quic_tx_mbps: null,
+    quic_rx_mbps: null,
+  })
+  assert.equal(clearedRates.quic_tx_mbps, undefined)
+  assert.equal(clearedRates.quic_rx_mbps, undefined)
+
+  const backend = toBackendNetworkConfig({
+    ...DEFAULT_NETWORK_CONFIG(),
+    quic_tx_mbps: null,
+    quic_rx_mbps: 0,
+  })
+  assert.equal(backend.quic_tx_mbps, undefined)
+  assert.equal(backend.quic_rx_mbps, 0)
+}
+
 const tests = [
   assertFixtureCoversGeneratedFields,
   assertFullFieldRoundTrip,
@@ -608,6 +646,7 @@ const tests = [
   assertNetworkingMethodNormalization,
   assertPeerPublicKeysPreserved,
   assertNumberBoundaries,
+  assertStealthDefaultsAndProtocols,
 ]
 
 for (const test of tests) {

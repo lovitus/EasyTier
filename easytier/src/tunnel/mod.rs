@@ -158,15 +158,67 @@ impl IpScheme {
     }
 }
 
-/// Returns all endpoint URL schemes supported by the native runtime, including explicit
-/// opt-in schemes such as `quic-hy2` that are intentionally omitted from [`IpScheme::VARIANTS`]
-/// so bare `-l 11010` listener expansion stays 100% vanilla.
+/// Returns all endpoint URL schemes supported by the native runtime, including `quic-hy2`.
 pub fn supported_endpoint_schemes() -> Vec<String> {
     #[allow(unused_mut)]
     let mut schemes: Vec<String> = IpScheme::VARIANTS.iter().map(ToString::to_string).collect();
     #[cfg(feature = "quic")]
     schemes.push("quic-hy2".to_owned());
     schemes
+}
+
+/// Expands a bare `-l <port>` / `<ip>` / `<ip>:<port>` specification into concrete listener
+/// URLs according to the resolved [`TransportPriority`] posture:
+/// - `StealthFirst` (`auto`, `stealth-first`, `speed-first`, or CSV `quic-hy2`-only): binds
+///   only `quic-hy2://<ip>:<port+4>` (or `:0` when `addr.port() == 0`) with zero unmasked
+///   vanilla listeners (falling back to `IpScheme::VARIANTS` only when compiled without `quic`).
+/// - `Compatibility` (`compatibility-first`): expands `IpScheme::VARIANTS` plus `quic-hy2`
+///   (`+4`) when compiled with `quic`.
+/// - Explicit CSV scheme list (e.g. `quic-hy2,tcp`): expands only the listed supported schemes.
+pub fn expand_default_listeners(
+    addr: SocketAddr,
+    priority: &easytier_core::connectivity::transport_priority::TransportPriority,
+) -> Vec<String> {
+    let dynamic = addr.port() == 0;
+    let supported = supported_endpoint_schemes();
+    let format_scheme = |scheme: &str| -> Option<String> {
+        if !supported.iter().any(|s| s.eq_ignore_ascii_case(scheme)) {
+            return None;
+        }
+        let offset = easytier_core::connectivity::protocol::protocol_port_offset(scheme)?;
+        let mut target = addr;
+        if !dynamic {
+            target.set_port(addr.port().checked_add(offset)?);
+        }
+        Some(format!("{}://{}", scheme.to_ascii_lowercase(), target))
+    };
+
+    if priority.is_stealth_first() {
+        if let Some(hy2) = format_scheme("quic-hy2") {
+            return vec![hy2];
+        }
+        return IpScheme::VARIANTS
+            .iter()
+            .filter_map(|proto| format_scheme(proto.into()))
+            .collect();
+    }
+
+    if priority.is_compatibility_preset() {
+        let mut urls: Vec<String> = IpScheme::VARIANTS
+            .iter()
+            .filter_map(|proto| format_scheme(proto.into()))
+            .collect();
+        if let Some(hy2) = format_scheme("quic-hy2") {
+            urls.push(hy2);
+        }
+        return urls;
+    }
+
+    priority
+        .ordered_ranks()
+        .iter()
+        .filter_map(|scheme| format_scheme(scheme))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, EnumString, From, TryInto)]

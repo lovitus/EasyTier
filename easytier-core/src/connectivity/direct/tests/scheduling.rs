@@ -6,15 +6,21 @@ use std::{
     },
 };
 
-use super::super::*;
+use super::super::{DirectConnectorRpcHandler, apply_listener_stealth_query};
 use crate::{
     config::peers::PeerRuntimeSnapshot,
-    connectivity::{NoLocalListeners, manual::ManualInterfaceAddrs, stun::StunInfoCollector},
+    connectivity::{
+        LocalListenerUrls, NoLocalListeners, manual::ManualInterfaceAddrs, stun::StunInfoCollector,
+    },
     host::{
         packet::host_packet_channel,
         testkit::{TestDns, TestHost, TestTcpSocket, TestUdpSocket},
     },
     peers::peer_manager::PortablePeerManagerConfig,
+    proto::{
+        peer_rpc::{DirectConnectorRpc as _, GetIpListRequest, SendUdpHolePunchPacketRequest},
+        rpc_types::controller::BaseController,
+    },
     socket::tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
     tunnel::ring::create_ring_tunnel_pair,
 };
@@ -192,14 +198,21 @@ impl ClientProtocolUpgrader<TestTcpSocket> for PeerProtocol {
     }
 }
 
-fn peer_manager() -> Arc<PeerManagerCore> {
+fn peer_manager_with_priority(
+    transport_priority: &str,
+    stealth_mode: &str,
+) -> Arc<PeerManagerCore> {
     let mut runtime = PeerRuntimeSnapshot::default().runtime;
     runtime.core.peer_policy.encryption_required = false;
+    let mut cfg = PortablePeerManagerConfig::new(runtime);
+    cfg.snapshot.flags.transport_priority = transport_priority.to_owned();
+    cfg.snapshot.flags.stealth_mode = stealth_mode.to_owned();
     let (sender, _receiver) = host_packet_channel();
-    Arc::new(
-        PeerManagerCore::new_portable_for_test(PortablePeerManagerConfig::new(runtime), sender)
-            .unwrap(),
-    )
+    Arc::new(PeerManagerCore::new_portable_for_test(cfg, sender).unwrap())
+}
+
+fn peer_manager() -> Arc<PeerManagerCore> {
+    peer_manager_with_priority("compatibility-first", "")
 }
 
 type Attempts = tokio::sync::mpsc::UnboundedReceiver<(SocketAddr, tokio::time::Instant)>;
@@ -638,7 +651,7 @@ async fn external_tunnel_dialing_and_cooldown_guarded_priority_upgrade() {
     });
 
     let peer_id = protocol.remote.my_peer_id();
-    let priority = TransportPriority::parse("wan:quic-hy2,tcp");
+    let priority = TransportPriority::parse("quic-hy2,tcp").unwrap();
 
     // Seed an existing lower-priority WAN TCP direct connection.
     {
@@ -704,7 +717,6 @@ async fn external_tunnel_dialing_and_cooldown_guarded_priority_upgrade() {
         remote_list.clone(),
         &priority,
         current_rank,
-        Vec::new(),
     )
     .await
     .unwrap();
@@ -720,7 +732,6 @@ async fn external_tunnel_dialing_and_cooldown_guarded_priority_upgrade() {
         remote_list.clone(),
         &priority,
         current_rank,
-        Vec::new(),
     )
     .await
     .unwrap();
@@ -737,15 +748,9 @@ async fn external_tunnel_dialing_and_cooldown_guarded_priority_upgrade() {
     ];
     // Note: query string changed or previous URL expired after 61s; test exact previous URL first:
     remote_list.listeners[0] = Url::parse("quic-hy2://0.0.0.0:11014").unwrap().into();
-    data.try_upgrade_direct_connect_with_ip_list(
-        peer_id,
-        remote_list,
-        &priority,
-        current_rank,
-        Vec::new(),
-    )
-    .await
-    .unwrap();
+    data.try_upgrade_direct_connect_with_ip_list(peer_id, remote_list, &priority, current_rank)
+        .await
+        .unwrap();
     assert_eq!(
         external_rx.try_recv().unwrap(),
         Url::parse(&format!("quic-hy2://{PUBLIC_IP}:11014")).unwrap()
@@ -760,6 +765,126 @@ async fn external_tunnel_dialing_and_cooldown_guarded_priority_upgrade() {
             .peer_best_direct_priority_rank(peer_id, &priority),
         0
     );
+
+    stop(&data, &protocol).await;
+}
+
+#[tokio::test]
+async fn stealth_first_filters_unmasked_direct_schemes_and_suppresses_hole_punch_rpc() {
+    let (tcp_attempts, mut tcp_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (external_attempts, mut external_rx) = tokio::sync::mpsc::unbounded_channel();
+    let remote_pm = peer_manager_with_priority("auto", "salamander");
+    let protocol = Arc::new(PeerProtocol {
+        remote: remote_pm.clone(),
+        tasks: Mutex::new(JoinSet::new()),
+    });
+    let host = Arc::new(DialHost {
+        results: [(PUBLIC_IP.into(), DialResult::Success)]
+            .into_iter()
+            .collect(),
+        attempts: tcp_attempts,
+        active: Arc::new(AtomicUsize::new(0)),
+        external_quic_hy2: Mutex::new(Some(DialResult::Failure)),
+        external_attempts,
+        external_remote: Some(protocol.remote.clone()),
+    });
+    let dns = Arc::new(TestDns);
+    let stun = Arc::new(StunInfoCollector::new(
+        host.clone(),
+        dns.clone(),
+        SocketContext::default(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ));
+    let local_pm = peer_manager_with_priority("auto", "salamander");
+    let data = Arc::new(DirectConnectorData {
+        peer_manager: local_pm.clone(),
+        host: host.clone(),
+        protected_tcp_ports: Arc::new(ProtectedTcpPortRegistry::default()),
+        stun: stun.clone(),
+        running_listeners: Arc::new(NoLocalListeners),
+        dns,
+        protocol: protocol.clone(),
+        options: DirectConnectorOptions::default(),
+        listener_blacklist: ExpiringSet::default(),
+        peer_blacklist: ExpiringSet::default(),
+        upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
+    });
+
+    // Advertising only unmasked tcp/udp/quic under stealth-first yields zero dial attempts.
+    let unmasked_only = GetIpListResponse {
+        public_ipv4: Some(PUBLIC_IP.into()),
+        listeners: vec![
+            Url::parse("tcp://0.0.0.0:11010").unwrap().into(),
+            Url::parse("udp://0.0.0.0:11010").unwrap().into(),
+            Url::parse("quic://0.0.0.0:11012").unwrap().into(),
+        ],
+        ..Default::default()
+    };
+    let err = data
+        .try_direct_connect_with_ip_list(protocol.remote.my_peer_id(), unmasked_only)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no allowed direct listener"));
+    assert!(tcp_rx.try_recv().is_err());
+    assert!(external_rx.try_recv().is_err());
+
+    // RPC handler suppresses send_udp_hole_punch_packet under stealth-first and appends ?stealth=salamander.
+    struct StaticListeners(Vec<Url>);
+    impl LocalListenerUrls for StaticListeners {
+        fn local_listener_urls(&self) -> Vec<Url> {
+            self.0.clone()
+        }
+    }
+
+    let test_host = Arc::new(TestHost::default());
+    let rpc = DirectConnectorRpcHandler::new_with_running_listeners_and_stun(
+        test_host.clone(),
+        Some(Arc::downgrade(&local_pm)),
+        Arc::new(StaticListeners(vec![
+            Url::parse("quic-hy2://203.0.113.10:11014").unwrap(),
+        ])),
+        SocketContext::default(),
+        Some(stun),
+    )
+    .with_transport_priority(local_pm.transport_priority_handle())
+    .with_stealth_mode(local_pm.stealth_mode_handle());
+
+    let listed = rpc
+        .get_ip_list(BaseController::default(), GetIpListRequest {})
+        .await
+        .unwrap();
+    let advertised = listed
+        .listeners
+        .into_iter()
+        .map(Url::from)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        advertised,
+        vec![Url::parse("quic-hy2://203.0.113.10:11014?stealth=salamander").unwrap()]
+    );
+    assert_eq!(
+        apply_listener_stealth_query(
+            Url::parse("quic-hy2://203.0.113.10:11014").unwrap(),
+            "salamander",
+        )
+        .as_str(),
+        "quic-hy2://203.0.113.10:11014?stealth=salamander"
+    );
+
+    rpc.send_udp_hole_punch_packet(
+        BaseController::default(),
+        SendUdpHolePunchPacketRequest {
+            connector_addr: Some(SocketAddr::from((PUBLIC_IP, 40000)).into()),
+            listener_port: 11010,
+            preferred_src_ipv6: None,
+            connector_addrs: vec![SocketAddr::from((PUBLIC_IP, 40000)).into()],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(test_host.udp_binds.load(Ordering::Relaxed), 0);
 
     stop(&data, &protocol).await;
 }

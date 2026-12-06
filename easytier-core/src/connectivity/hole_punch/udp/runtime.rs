@@ -300,6 +300,10 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
     fn local_peer_id(&self) -> crate::config::PeerId;
     fn p2p_policy_flags(&self) -> P2pPolicyFlags;
 
+    fn allows_udp_hole_punch(&self) -> bool {
+        !self.p2p_policy_flags().disable_udp_hole_punching
+    }
+
     async fn candidates(&self) -> Vec<super::UdpPunchCandidate>;
 
     fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal>;

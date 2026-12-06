@@ -39,8 +39,8 @@
 ### Network Optimization
 
 - 📊 **UDP Loss Resistance**: KCP/QUIC proxy optimizes latency and bandwidth in high packet loss environments  
-- 🛡️ **Anti-DPI `quic-hy2://` Transport**: Optional HTTP/3 TLS 1.3 (`ALPN="h3"`, RFC 9114 `404` active-probe decoy) & zero-alloc 8-byte Salamander GSO/GRO obfuscation (`--transport-priority`)  
-- 🧦 **Single-Binary High-BDP `SOCKS5`**: RFC 1929 auth + RFC 1928 `UDP ASSOCIATE`, `1 MiB` `smoltcp` Cubic windows, automatic `--no-tun` fallback in unprivileged containers, and clean chaining with external Clash/Mihomo/`sing-box`  
+- 🛡️ **Stealth-First `quic-hy2://` Transport**: Default `auto` / `stealth-first` posture binds `quic-hy2://:11014` with zero-maintenance deterministic auto-SNI, ephemeral ECDSA P-256 certs (or optional `--stealth-sni` / `--stealth-cert-path` / `--stealth-key-path`), HTTP/3 TLS 1.3 (`ALPN="h3"`, RFC 9114 `404` active-probe decoy), optional 8-byte Salamander GSO/GRO obfuscation, and simplified `--transport-priority` presets (`auto`, `stealth-first`, `speed-first`, `compatibility-first`)
+- 🧦 **Single-Binary High-BDP `SOCKS5`**: RFC 1929 auth (via `socks5_proxy` URL credentials) + RFC 1928 `UDP ASSOCIATE`, `1 MiB` `smoltcp` Cubic windows, automatic `--no-tun` fallback in unprivileged containers, and clean chaining with external Clash/Mihomo/`sing-box`
 - 🔧 **Web Management**: Easy configuration and monitoring through web interface  
 - 🛠️ **Zero Config**: Simple deployment with statically linked executables  
 
@@ -150,22 +150,17 @@ EasyTier is fundamentally decentralized, with no distinction between server and 
 1. Start First Node (Node A):
 
 ```bash
-# Start the first node
-sudo easytier-core -i 10.144.144.1
+# Start the first node (stealth-first default binds quic-hy2://0.0.0.0:11014)
+sudo easytier-core -i 10.144.144.1 --network-name my-mesh --network-secret strong-secret
 ```
 
-After startup, this node will listen on the following ports by default:
-- TCP: 11010
-- UDP: 11010
-- WebSocket: 11011
-- WebSocket SSL: 11012
-- WireGuard: 11013
+After startup in the default `auto` (`stealth-first`) posture, this node listens on `quic-hy2` port `11014` (`11010 + 4`) with automatic SNI and ephemeral P-256 TLS certificates. To interoperate with legacy upstream `v2.6.x`/`v2.7.x` peers over unmasked ports (`tcp://:11010`, `udp://:11010`, `ws://:11011`, `wss://:11012`, `wg://:11011`, `quic://:11012`), pass `--transport-priority compatibility-first`.
 
 2. Connect Second Node (Node B):
 
 ```bash
 # Connect to the first node using its public IP
-sudo easytier-core -i 10.144.144.2 -p udp://FIRST_NODE_PUBLIC_IP:11010
+sudo easytier-core -i 10.144.144.2 --network-name my-mesh --network-secret strong-secret -p quic-hy2://FIRST_NODE_PUBLIC_IP:11014
 ```
 
 3. Verify Connection:
@@ -188,7 +183,7 @@ For more nodes to join the network, they can connect to any existing node in the
 
 ```bash
 # Connect to any existing node using its public IP
-sudo easytier-core -i 10.144.144.3 -p udp://ANY_EXISTING_NODE_PUBLIC_IP:11010
+sudo easytier-core -i 10.144.144.3 --network-name my-mesh --network-secret strong-secret -p quic-hy2://ANY_EXISTING_NODE_PUBLIC_IP:11014
 ```
 
 ### 🔍 Advanced Features
@@ -294,30 +289,31 @@ To run a public shared node:
 sudo easytier-core --network-name mysharednode --network-secret mysharednode
 ```
 
-#### Anti-DPI `quic-hy2://`, Transport Priority & External Proxy (`SOCKS5`) Chaining
+#### Stealth-First `quic-hy2://`, Simplified Transport Priority & External Proxy (`SOCKS5`) Chaining
 
-EasyTier `v4` remains 100% wire-compatible with upstream `-l 11010` deployments by default while offering explicit `quic-hy2://` listeners (default port `11014`), scope-aware `--transport-priority`, and standard single-binary `SOCKS5` (`CONNECT` + RFC 1929 auth + `UDP ASSOCIATE`) for unprivileged containers and external proxy routers (`Mihomo` / `Clash`, `sing-box`):
+EasyTier `v4` defaults to a **stealth-first** posture (`--transport-priority auto` / `stealth-first`): bare `-l 11010` binds only `quic-hy2://0.0.0.0:11014` with zero-maintenance deterministic auto-SNI and ephemeral ECDSA P-256 certificates, suppresses unmasked `0xdeadbeef` STUN and raw UDP/TCP hole-punching frames, and provides standard single-binary `SOCKS5` (`CONNECT` + RFC 1929 auth + `UDP ASSOCIATE`) for unprivileged containers and external proxy routers (`Mihomo` / `Clash`, `sing-box`):
 
 ```bash
-# Node A (Exit / Server on 203.0.113.10): listen on vanilla 11010 + stealth quic-hy2 11014
+# Node A (Exit / Server on 203.0.113.10): bare -l 11010 binds quic-hy2://0.0.0.0:11014 with auto-SNI
 sudo easytier-core \
   --network-name corp-mesh --network-secret strong-secret \
   -i 10.144.144.1/24 \
-  -l 11010 -l quic-hy2://0.0.0.0:11014 \
-  --stealth-sni www.cloudflare.com
+  -l 11010
 
-# Node B (Client or unprivileged LXC/Docker container): prefer quic-hy2 on WAN and expose local SOCKS5
+# Node B (Client or unprivileged LXC/Docker container): connect via quic-hy2 and expose local SOCKS5
 easytier-core \
   --network-name corp-mesh --network-secret strong-secret \
   -i 10.144.144.2/24 \
-  -p quic-hy2://203.0.113.10:11014?sni=www.cloudflare.com \
-  --transport-priority "wan:quic-hy2,quic,tcp;lan:udp,tcp" \
-  --socks5 127.0.0.1:1080 --socks5-auth user:password
+  -p quic-hy2://203.0.113.10:11014 \
+  --transport-priority stealth-first \
+  --socks5 1080
 ```
 
-- On constrained containers where `/dev/net/tun` is unavailable (`EPERM` / `ENOENT` / `ENODEV`), `easytier-core` automatically falls back to `--no-tun` user-space `smoltcp` without aborting startup.
+- **Optional Manual SNI / Certificates**: Advanced operators can override auto-SNI with `--stealth-sni <host>` (or `?sni=<host>`) and supply custom PEM files via `--stealth-cert-path <cert.pem> --stealth-key-path <key.pem>`.
+- **Priority Profiles & Upstream Compatibility**: `--transport-priority` accepts `auto` (default, Stealth-First), `stealth-first`, `speed-first`, `compatibility-first` (restores upstream `v2.6.x`/`v2.7.x` `tcp`/`udp`/`ws`/`wss`/`wg`/`quic` expansion and hole punching), or an explicit comma-separated protocol list (e.g., `quic-hy2,tcp,udp`).
+- On constrained containers where `/dev/net/tun` is unavailable (`EPERM` / `ENOENT` / `ENODEV` / `EOPNOTSUPP`), `easytier-core` automatically falls back to `--no-tun` user-space `smoltcp` without aborting startup.
 - Append `?stealth=salamander` (or `--stealth-mode salamander`) on `quic-hy2://` URLs when full-packet UDP obfuscation with kernel GSO/GRO offload is needed, and `--quic-tx-mbps <N>` only when explicit Brutal rate pacing is desired over default BBR.
-- Detailed `v4` benchmarks, `v3 -> v4` flag migration, and external proxy loop-prevention rules: [`docs/v4-performance-and-migration.md`](docs/v4-performance-and-migration.md) (historical pre-`v4` archive index: [`docs/archive/v3-legacy/README.md`](docs/archive/v3-legacy/README.md)).
+- Detailed `v4` benchmarks, exhaustive `v3 -> v4` migration inventory, and external proxy loop-prevention rules: [`docs/v4-performance-and-migration.md`](docs/v4-performance-and-migration.md) (historical pre-`v4` archive index: [`docs/archive/v3-legacy/README.md`](docs/archive/v3-legacy/README.md)).
 
 ## Related Projects
 

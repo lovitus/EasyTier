@@ -32,10 +32,46 @@ pub fn parse_mapped_listener_urls(
     mapped_listener_policy().parse_urls(mapped_listeners)
 }
 
+fn resolve_stealth_cert_paths_relative_to(
+    config: &TomlConfigLoader,
+    config_path: &std::path::Path,
+) {
+    let Some(base_dir) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let flags = config.get_flags();
+    let mut patch = FlagsPatch::default();
+    let mut changed = false;
+
+    let cert = flags.stealth_cert_path.trim();
+    if !cert.is_empty() {
+        let cert_path = std::path::Path::new(cert);
+        if cert_path.is_relative() {
+            patch.stealth_cert_path = Some(base_dir.join(cert_path).to_string_lossy().into_owned());
+            changed = true;
+        }
+    }
+
+    let key = flags.stealth_key_path.trim();
+    if !key.is_empty() {
+        let key_path = std::path::Path::new(key);
+        if key_path.is_relative() {
+            patch.stealth_key_path = Some(base_dir.join(key_path).to_string_lossy().into_owned());
+            changed = true;
+        }
+    }
+
+    if changed {
+        config.patch_flags(patch);
+    }
+}
+
 pub fn load_toml_config_from_path(path: &PathBuf) -> Result<TomlConfigLoader, anyhow::Error> {
     let config = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config file: {}", path.display()))?;
-    load_toml_config_from_str_with_source(&path.display().to_string(), &config)
+    let loader = load_toml_config_from_str_with_source(&path.display().to_string(), &config)?;
+    resolve_stealth_cert_paths_relative_to(&loader, path);
+    Ok(loader)
 }
 
 pub fn load_toml_config_from_str_with_source(
@@ -122,6 +158,7 @@ pub async fn load_config_from_file(
 
     let source_name = config_file.display().to_string();
     let config = load_toml_config_from_str_with_source(&source_name, &expanded_config_str)?;
+    resolve_stealth_cert_paths_relative_to(&config, config_file);
     let mut control = config_file_control_from_path(config_file.clone()).await;
 
     if uses_env_vars {
@@ -208,6 +245,32 @@ level = 123
 
         assert_eq!(config.get_inst_name(), "from-file");
         assert_eq!(control.path.as_deref(), Some(file.path()));
+    }
+
+    #[test]
+    fn relative_stealth_cert_and_key_paths_resolve_against_toml_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("node.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[flags]
+stealth_cert_path = "certs/server.crt"
+stealth_key_path = "certs/server.key"
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_toml_config_from_path(&config_path).unwrap();
+        let flags = loaded.get_flags();
+        assert_eq!(
+            flags.stealth_cert_path,
+            dir.path().join("certs/server.crt").to_string_lossy()
+        );
+        assert_eq!(
+            flags.stealth_key_path,
+            dir.path().join("certs/server.key").to_string_lossy()
+        );
     }
 }
 

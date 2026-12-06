@@ -7,16 +7,18 @@ use url::Url;
 
 use crate::{
     connectivity::{
+        hole_punch::port_mapping::UdpPortMappingPlatform,
         manual::resolve_url_addrs,
         protocol::{
             ServerProtocolAdmissionController, ServerProtocolUpgrade, ServerProtocolUpgrader, raw,
         },
+        stun::StunInfoProvider,
     },
     events::{CoreEvent, CoreEventSink},
     host::dns::DnsResolver,
     listener::{
-        AcceptedSocketHandler, ListenerFactory, ListenerManager, RunningListenerRegistry,
-        plan::ListenerPlanFailure,
+        AcceptedSocketHandler, ListenerFactory, ListenerManager, ListenerPortMappingConfig,
+        RunningListenerRegistry, plan::ListenerPlanFailure,
     },
     socket::{
         IpVersion, ListenerConnectionCounter, SocketContext, SocketListener,
@@ -677,6 +679,19 @@ where
             plan_failures,
             events,
         }
+    }
+
+    pub(crate) fn with_port_mapping(
+        mut self,
+        platform: Option<Arc<dyn UdpPortMappingPlatform>>,
+        stun: Option<Arc<dyn StunInfoProvider>>,
+        disable_upnp: bool,
+    ) -> Self {
+        if !disable_upnp && let Some(platform) = platform {
+            self.manager
+                .set_port_mapping(Some(ListenerPortMappingConfig { platform, stun }));
+        }
+        self
     }
 
     pub async fn start(&self) -> anyhow::Result<()> {

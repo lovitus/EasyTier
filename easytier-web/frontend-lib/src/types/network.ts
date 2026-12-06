@@ -43,6 +43,7 @@ export { VpnPortalClientState }
 export type { Acl, AclChain, AclRule, AclV1, GroupIdentity, GroupInfo, NetworkPeerConfig, PeerFeatureFlag, PortForwardConfig, SecureModeConfig, VpnPortalClientConfig, VpnPortalClientInfo, VpnPortalConfig, VpnPortalInfo }
 
 export const PEER_PROTOCOLS: { [proto: string]: number } = {
+  'quic-hy2': 11014,
   tcp: 11010,
   udp: 11010,
   wg: 11011,
@@ -55,6 +56,18 @@ export const PEER_PROTOCOLS: { [proto: string]: number } = {
   txt: 0,
   srv: 0,
 }
+
+export const TRANSPORT_PRIORITY_PRESETS = [
+  'auto',
+  'stealth-first',
+  'speed-first',
+  'compatibility-first',
+] as const
+
+export const STEALTH_MODE_OPTIONS = [
+  'h3',
+  'salamander',
+] as const
 
 // Configuration JSON uses transparent repeated wrappers, as Rust Serde does.
 // Derive the value types from the protocol schema rather than copying fields.
@@ -75,12 +88,16 @@ export type NetworkConfig = Omit<
   | 'mtu'
   | 'networking_method'
   | 'dns'
+  | 'quic_tx_mbps'
+  | 'quic_rx_mbps'
 > & {
   instance_id: string
   dns?: DnsConfig
   mtu: number | null
   instance_recv_bps_limit: number | string | null
   networking_method: NetworkingMethod | string
+  quic_tx_mbps?: number | null
+  quic_rx_mbps?: number | null
   /// Form-only field: an admin-issued credential secret for joining as a
   /// temporary device. Saved as secure_mode.local_private_key with an empty
   /// network_secret - the CLI `--credential` equivalent.
@@ -205,9 +222,7 @@ export function DEFAULT_NETWORK_CONFIG(): NetworkConfig {
     advanced_settings: false,
 
     listener_urls: [
-      'tcp://0.0.0.0:11010',
-      'udp://0.0.0.0:11010',
-      'wg://0.0.0.0:11011',
+      'quic-hy2://0.0.0.0:11014',
     ],
     ...newFlagValues(),
     dev_name: '',
@@ -332,6 +347,12 @@ function normalizeNumberForInput(v: number | string | null | undefined): number 
   return Number.isFinite(n) ? n : null
 }
 
+function normalizeOptionalUint32(v: number | string | null | undefined): number | undefined {
+  const n = normalizeNumberForInput(v)
+  if (n === null || n < 0 || n > 0xffffffff) return undefined
+  return Math.trunc(n)
+}
+
 function toBackendUint64(v: number | bigint | string | null | undefined): bigint | undefined {
   if (v == null || v === '') return undefined
   try {
@@ -386,6 +407,8 @@ export function normalizeNetworkConfig(config: NetworkConfig): NetworkConfig {
   normalized.instance_recv_bps_limit = normalizeUint64ForInput(
     normalized.instance_recv_bps_limit as any,
   )
+  normalized.quic_tx_mbps = normalizeOptionalUint32(normalized.quic_tx_mbps)
+  normalized.quic_rx_mbps = normalizeOptionalUint32(normalized.quic_rx_mbps)
   normalized.proxy_cidrs ??= []
   normalized.listener_urls ??= []
   normalized.relay_network_whitelist ??= []
@@ -422,6 +445,8 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
   applyNetworkingMethod(backend)
   backend.mtu = normalizeNumberForInput(config.mtu) ?? undefined
   backend.instance_recv_bps_limit = toBackendUint64(config.instance_recv_bps_limit)
+  backend.quic_tx_mbps = normalizeOptionalUint32(config.quic_tx_mbps)
+  backend.quic_rx_mbps = normalizeOptionalUint32(config.quic_rx_mbps)
   if (config.acl === undefined || isAclEmpty(config.acl)) {
     backend.acl = undefined
   }

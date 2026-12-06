@@ -12,6 +12,8 @@ import {
   normalizeNetworkConfig,
   PEER_PROTOCOLS as protos,
   removeRow,
+  STEALTH_MODE_OPTIONS,
+  TRANSPORT_PRIORITY_PRESETS,
 } from '../types/network'
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -281,6 +283,42 @@ function addVpnPortalClient() {
 function removeVpnPortalClient(index: number) {
   curNetwork.value.vpn_portal_config?.clients.splice(index, 1)
 }
+
+const transportPriorityPresetLabelKey: Record<(typeof TRANSPORT_PRIORITY_PRESETS)[number], string> = {
+  auto: 'transport_priority_preset_auto',
+  'stealth-first': 'transport_priority_preset_stealth_first',
+  'speed-first': 'transport_priority_preset_speed_first',
+  'compatibility-first': 'transport_priority_preset_compatibility_first',
+}
+
+function isTransportPriorityPresetActive(preset: (typeof TRANSPORT_PRIORITY_PRESETS)[number]): boolean {
+  const current = (curNetwork.value.transport_priority ?? '').trim().toLowerCase()
+  if (preset === 'auto') {
+    return current === '' || current === 'auto'
+  }
+  return current === preset
+}
+
+function selectTransportPriorityPreset(preset: (typeof TRANSPORT_PRIORITY_PRESETS)[number]): void {
+  curNetwork.value.transport_priority = preset
+}
+
+const stealthModeLabelKey: Record<(typeof STEALTH_MODE_OPTIONS)[number], string> = {
+  h3: 'stealth_mode_h3',
+  salamander: 'stealth_mode_salamander',
+}
+
+function isStealthModeActive(mode: (typeof STEALTH_MODE_OPTIONS)[number]): boolean {
+  const current = (curNetwork.value.stealth_mode ?? '').trim().toLowerCase()
+  if (mode === 'h3') {
+    return current === '' || current === 'auto' || current === 'h3'
+  }
+  return current === mode
+}
+
+function selectStealthMode(mode: (typeof STEALTH_MODE_OPTIONS)[number]): void {
+  curNetwork.value.stealth_mode = mode
+}
 </script>
 
 <template>
@@ -358,7 +396,7 @@ function removeVpnPortalClient(index: number) {
                   </div>
                   <div class="items-center flex flex-col p-fluid gap-y-2">
                     <UrlListInput id="initial_nodes" v-model="curNetwork.peer_urls" :protos="protos"
-                      defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
+                      defaultUrl="quic-hy2://:11014" :add-label="t('add_initial_node')"
                       :placeholder="t('initial_node_placeholder')" />
                   </div>
                 </div>
@@ -454,6 +492,67 @@ function removeVpnPortalClient(index: number) {
                   <label for="listener_urls">{{ t('listener_urls') }}</label>
                   <UrlListInput v-model="curNetwork.listener_urls" :protos="listenerProtos"
                     :add-label="t('add_listener_url')" placeholder="0.0.0.0" />
+                </div>
+              </div>
+
+              <div class="flex flex-row gap-x-9 flex-wrap">
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex items-center">
+                    <label for="transport_priority">{{ t('transport_priority') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('transport_priority_help')"></span>
+                  </div>
+                  <div class="flex flex-wrap gap-2">
+                    <Button v-for="preset in TRANSPORT_PRIORITY_PRESETS" :key="preset" type="button" size="small"
+                      :label="t(transportPriorityPresetLabelKey[preset])"
+                      :severity="isTransportPriorityPresetActive(preset) ? 'primary' : 'secondary'"
+                      :outlined="!isTransportPriorityPresetActive(preset)"
+                      @click="selectTransportPriorityPreset(preset)" />
+                  </div>
+                  <InputText id="transport_priority" v-model="curNetwork.transport_priority"
+                    :placeholder="t('transport_priority_placeholder')" fluid />
+                </div>
+              </div>
+
+              <div class="flex flex-row gap-x-9 flex-wrap">
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex items-center">
+                    <label>{{ t('stealth_mode') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('stealth_mode_help')"></span>
+                  </div>
+                  <div class="flex flex-wrap gap-2">
+                    <Button v-for="mode in STEALTH_MODE_OPTIONS" :key="mode" type="button" size="small"
+                      :label="t(stealthModeLabelKey[mode])"
+                      :severity="isStealthModeActive(mode) ? 'primary' : 'secondary'"
+                      :outlined="!isStealthModeActive(mode)"
+                      @click="selectStealthMode(mode)" />
+                  </div>
+                </div>
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex items-center">
+                    <label for="stealth_sni">{{ t('stealth_sni') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('stealth_sni_help')"></span>
+                  </div>
+                  <InputText id="stealth_sni" v-model="curNetwork.stealth_sni"
+                    :placeholder="t('stealth_sni_placeholder')" fluid />
+                </div>
+              </div>
+
+              <div class="flex flex-row gap-x-9 flex-wrap">
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex items-center">
+                    <label for="quic_tx_mbps">{{ t('quic_tx_mbps') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('quic_tx_mbps_help')"></span>
+                  </div>
+                  <InputNumber id="quic_tx_mbps" v-model="curNetwork.quic_tx_mbps" :format="false" :min="0"
+                    :placeholder="t('quic_mbps_placeholder')" fluid />
+                </div>
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex items-center">
+                    <label for="quic_rx_mbps">{{ t('quic_rx_mbps') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('quic_rx_mbps_help')"></span>
+                  </div>
+                  <InputNumber id="quic_rx_mbps" v-model="curNetwork.quic_rx_mbps" :format="false" :min="0"
+                    :placeholder="t('quic_mbps_placeholder')" fluid />
                 </div>
               </div>
 

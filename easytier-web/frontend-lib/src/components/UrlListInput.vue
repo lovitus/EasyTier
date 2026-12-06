@@ -12,7 +12,15 @@ const props = defineProps<{
 const list = defineModel<string[]>({ required: true })
 
 const addUrl = () => {
-    list.value.push(props.defaultUrl || 'tcp://0.0.0.0:11010')
+    if (props.defaultUrl) {
+        list.value.push(props.defaultUrl)
+        return
+    }
+    if ('quic-hy2' in props.protos) {
+        list.value.push(`quic-hy2://0.0.0.0:${props.protos['quic-hy2']}`)
+        return
+    }
+    list.value.push('tcp://0.0.0.0:11010')
 }
 
 const removeUrl = (index: number) => {

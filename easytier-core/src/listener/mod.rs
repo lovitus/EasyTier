@@ -6,10 +6,17 @@ use tokio::{
     sync::{Mutex, mpsc},
     task::JoinSet,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use url::Url;
 
 use crate::{
+    connectivity::{
+        hole_punch::port_mapping::{
+            UdpPortMappingPlatform, mapped_listener_url, resolve_external_mapped_socket_addr,
+            should_map_udp_listener, start_external_udp_port_mapping,
+        },
+        stun::StunInfoProvider,
+    },
     events::{CoreEvent, CoreEventSink},
     socket::{SocketContext, SocketListener},
 };
@@ -158,11 +165,18 @@ impl Default for ListenerManagerOptions {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ListenerPortMappingConfig {
+    pub(crate) platform: Arc<dyn UdpPortMappingPlatform>,
+    pub(crate) stun: Option<Arc<dyn StunInfoProvider>>,
+}
+
 pub struct ListenerManager<Accepted, H: ?Sized> {
     factories: Vec<ListenerFactory<Accepted>>,
     handler: Arc<H>,
     events: Arc<dyn CoreEventSink>,
     registry: Arc<RunningListenerRegistry>,
+    port_mapping: Option<ListenerPortMappingConfig>,
     options: ListenerManagerOptions,
     operation: Mutex<()>,
     cancel: CancellationToken,
@@ -229,6 +243,7 @@ where
             handler,
             events,
             registry,
+            port_mapping: None,
             options,
             operation: Mutex::new(()),
             cancel: CancellationToken::new(),
@@ -249,6 +264,10 @@ where
 
     pub(crate) fn add_factory(&mut self, factory: ListenerFactory<Accepted>) {
         self.factories.push(factory);
+    }
+
+    pub(crate) fn set_port_mapping(&mut self, port_mapping: Option<ListenerPortMappingConfig>) {
+        self.port_mapping = port_mapping;
     }
 
     pub async fn run(&self) -> anyhow::Result<()> {
@@ -285,7 +304,12 @@ where
             .into_iter()
             .map(|listener| {
                 listener.map(|listener| {
-                    RegisteredListener::new(listener, self.events.clone(), self.registry.clone())
+                    RegisteredListener::new(
+                        listener,
+                        self.events.clone(),
+                        self.registry.clone(),
+                        self.port_mapping.clone(),
+                    )
                 })
             })
             .collect::<Vec<_>>();
@@ -304,6 +328,7 @@ where
                 self.handler.clone(),
                 self.events.clone(),
                 self.registry.clone(),
+                self.port_mapping.clone(),
                 self.options.clone(),
                 self.accepted_tasks.clone(),
                 initial_listener,
@@ -347,11 +372,13 @@ where
     Ok(listener)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_listener<Accepted, H>(
     creator: ListenerCreatorArc<Accepted>,
     handler: Arc<H>,
     events: Arc<dyn CoreEventSink>,
     registry: Arc<RunningListenerRegistry>,
+    port_mapping: Option<ListenerPortMappingConfig>,
     options: ListenerManagerOptions,
     accepted_tasks: AcceptedTaskSpawner,
     mut initial_listener: Option<RegisteredListener<Accepted>>,
@@ -368,7 +395,12 @@ async fn run_listener<Accepted, H>(
                 match listener.listen().await {
                     Ok(()) => {
                         listen_error_count = 0;
-                        RegisteredListener::new(listener, events.clone(), registry.clone())
+                        RegisteredListener::new(
+                            listener,
+                            events.clone(),
+                            registry.clone(),
+                            port_mapping.clone(),
+                        )
                     }
                     Err(error) => {
                         listen_error_count = listen_error_count.saturating_add(1);
@@ -479,19 +511,68 @@ where
         listener: Box<dyn SocketListener<Accepted = Accepted>>,
         events: Arc<dyn CoreEventSink>,
         registry: Arc<RunningListenerRegistry>,
+        port_mapping: Option<ListenerPortMappingConfig>,
     ) -> Self {
         let url = listener.local_url();
-        let registry = registry.register(url.clone());
+        let registration = registry.register(url.clone());
         events.emit(CoreEvent::ListenerAdded {
             url: url.clone(),
             connection_counter: listener.connection_counter(),
         });
+        let port_mapping_task = if url.scheme().eq_ignore_ascii_case("quic-hy2")
+            && should_map_udp_listener(&url)
+        {
+            port_mapping.map(|pm_cfg| {
+                let url = url.clone();
+                let events = events.clone();
+                let registry = registry.clone();
+                AbortOnDropHandle::new(tokio::spawn(async move {
+                    let mapping = match start_external_udp_port_mapping(
+                        pm_cfg.platform.clone(),
+                        events,
+                        &url,
+                    )
+                    .await
+                    {
+                        Ok(Some(mapping)) => mapping,
+                        Ok(None) => return,
+                        Err(error) => {
+                            tracing::debug!(?error, %url, "quic-hy2 udp port mapping skipped/failed");
+                            return;
+                        }
+                    };
+                    let mut mapped_registration = None;
+                    for delay_secs in [0u64, 1, 2, 5, 10, 15] {
+                        if delay_secs > 0 {
+                            crate::foundation::time::sleep(Duration::from_secs(delay_secs)).await;
+                        }
+                        let stun_info = pm_cfg.stun.as_deref().map(StunInfoProvider::get_stun_info);
+                        if let Some(mapped_addr) = resolve_external_mapped_socket_addr(
+                            stun_info.as_ref(),
+                            mapping.gateway_external_ip,
+                            mapping.gateway_external_port,
+                        ) {
+                            mapping.lease.public_addr_resolved(mapped_addr);
+                            mapped_registration =
+                                Some(registry.register(mapped_listener_url(&url, mapped_addr)));
+                            break;
+                        }
+                    }
+                    let _keep_lease = mapping.lease;
+                    let _keep_reg = mapped_registration;
+                    std::future::pending::<()>().await;
+                }))
+            })
+        } else {
+            None
+        };
         Self {
             listener,
             registration: ListenerRegistration {
                 url,
                 events,
-                registry: Some(registry),
+                registry: Some(registration),
+                port_mapping_task,
             },
         }
     }
@@ -501,10 +582,12 @@ struct ListenerRegistration {
     url: Url,
     events: Arc<dyn CoreEventSink>,
     registry: Option<RunningListenerRegistration>,
+    port_mapping_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl Drop for ListenerRegistration {
     fn drop(&mut self) {
+        drop(self.port_mapping_task.take());
         drop(self.registry.take());
         self.events.emit(CoreEvent::ListenerRemoved {
             url: self.url.clone(),
@@ -1059,5 +1142,117 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn quic_hy2_listener_drives_upnp_port_mapping_and_registers_mapped_url() {
+        use crate::connectivity::hole_punch::port_mapping::{
+            ActiveUdpPortMapping, UdpPortMappingAttemptError, UdpPortMappingBackend,
+        };
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        #[derive(Debug)]
+        struct FakeMapping {
+            removals: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ActiveUdpPortMapping for FakeMapping {
+            fn backend(&self) -> UdpPortMappingBackend {
+                UdpPortMappingBackend::Igd
+            }
+            fn local_addr(&self) -> SocketAddr {
+                "192.168.1.5:11014".parse().unwrap()
+            }
+            fn gateway_external_port(&self) -> u16 {
+                41014
+            }
+            fn gateway_external_ip(&self) -> Option<Ipv4Addr> {
+                Some(Ipv4Addr::new(203, 0, 113, 55))
+            }
+            async fn renew(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn remove(&self) -> anyhow::Result<()> {
+                self.removals.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct FakePlatform {
+            removals: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl UdpPortMappingPlatform for FakePlatform {
+            async fn establish_udp_port_mapping(
+                &self,
+                _backend: UdpPortMappingBackend,
+                _local_listener: &Url,
+            ) -> Result<Box<dyn ActiveUdpPortMapping>, UdpPortMappingAttemptError> {
+                Ok(Box::new(FakeMapping {
+                    removals: self.removals.clone(),
+                }))
+            }
+        }
+
+        let removals = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(RunningListenerRegistry::default());
+        let events = Arc::new(Events::default());
+        let mut manager = ListenerManager::new_with_registry(
+            Arc::new(MockHandler::default()),
+            events.clone(),
+            registry.clone(),
+            ListenerManagerOptions::default(),
+        );
+        manager.set_port_mapping(Some(ListenerPortMappingConfig {
+            platform: Arc::new(FakePlatform {
+                removals: removals.clone(),
+            }),
+            stun: None,
+        }));
+        manager.add_listener(
+            || {
+                Box::new(MockListener {
+                    url: "quic-hy2://0.0.0.0:11014?stealth=salamander"
+                        .parse()
+                        .unwrap(),
+                    listen_results: Arc::new(Mutex::new(VecDeque::from(vec![Ok(())]))),
+                    accepts: Arc::new(Mutex::new(VecDeque::new())),
+                    listen_count: Arc::new(AtomicUsize::new(0)),
+                    drop_count: Arc::new(AtomicUsize::new(0)),
+                })
+            },
+            true,
+        );
+
+        manager.run().await.unwrap();
+        let expected_mapped: Url = "quic-hy2://203.0.113.55:41014?stealth=salamander"
+            .parse()
+            .unwrap();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if registry.running_listeners().contains(&expected_mapped) {
+                    break;
+                }
+                crate::foundation::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(events.events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            CoreEvent::UdpPortMappingEstablished { mapped_listener, .. } if mapped_listener == &expected_mapped
+        )));
+
+        manager.stop().await;
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while removals.load(Ordering::SeqCst) == 0 {
+                crate::foundation::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

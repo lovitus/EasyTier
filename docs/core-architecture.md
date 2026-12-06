@@ -243,16 +243,23 @@ Core owns:
 
 Native protocol Adapters own WebSocket/WSS, QUIC, WireGuard, and KCP engines.
 In addition to vanilla `quic://` (`ETQ1`), the native crate provides `quic-hy2://`
-(`easytier/src/tunnel/quic_hy2/`), an explicit opt-in HTTP/3-compatible QUIC
-transport (default port offset `+4` -> `11014`) with TLS 1.3 exporter-bound
-mutual authentication, RFC 9114 active-probe `404` decoy handling, optional
-zero-allocation 8-byte Salamander UDP obfuscation preserving kernel GSO/GRO
-strides, and Quinn BBR / storm-safe Brutal congestion control. Core `peers/`
-owns `TransportPriority` scope classification (`wan:` / `lan:`) and selection
-hysteresis, as well as the `PeerConn` 1-hop `transport_authenticated_aead`
-policy that skips redundant inner software AEAD only on direct 1-hop `Data`
-frames over mutually secret-authenticated `quic-hy2` links while enforcing
-end-to-end inner encryption on relayed and control traffic.
+(`easytier/src/tunnel/quic_hy2/`), an HTTP/3-compatible QUIC transport (default
+port offset `+4` -> `11014`, default listener under `auto` / `stealth-first`
+posture) with zero-maintenance deterministic auto-SNI and ephemeral ECDSA P-256
+certificates (plus optional `--stealth-sni` and PEM `--stealth-cert-path` /
+`--stealth-key-path` overrides), TLS 1.3 exporter-bound mutual authentication,
+RFC 9114 active-probe `404` decoy handling, optional zero-allocation 8-byte
+Salamander UDP obfuscation (`-8`-byte MTU/PMTU clamping) with universal GSO
+fallback on `EIO`/`EINVAL`/`EMSGSIZE` across both `h3` and `salamander`, and
+Quinn BBR / storm-safe Brutal congestion control. Core `connectivity/` and
+`peers/` own simplified `TransportPriority` preset/list resolution (`auto`,
+`stealth-first`, `speed-first`, `compatibility-first`, or ordered CSV schemes),
+`TransportPosture` gating (`StealthFirst` vs `Compatibility`), `DirectConnector`
+scheme filtering, and selection hysteresis, as well as the `PeerConn` 1-hop
+`transport_authenticated_aead` policy that skips redundant inner software AEAD
+only on direct 1-hop `Data` frames over mutually secret-authenticated
+`quic-hy2` links while enforcing end-to-end inner encryption on relayed and
+control traffic.
 Unix and FakeTCP are socket resources that feed a core protocol upgrader; they
 are not independent owners of EasyTier peer state.
 
@@ -268,12 +275,17 @@ state; it must not advertise or partially activate the unavailable transport.
 `connectivity/` owns:
 
 - manual connection and endpoint discovery policy;
+- `TransportPriority` preset/list resolution, `TransportPosture` gating
+  (`StealthFirst` suppressing `0xdeadbeef` STUN & unmasked hole-punching and
+  filtering `DirectConnector` schemes vs `Compatibility` restoring upstream
+  unmasked discovery/hole-punching), and upgrade hysteresis;
 - direct candidate selection;
 - retry, backoff, blacklists, and listener reuse;
 - STUN requests, responses, probing, NAT inference, and published endpoint
   state;
 - TCP and UDP hole-punch state machines;
-- UDP port-mapping policy and lease lifecycle;
+- UDP port-mapping policy and lease lifecycle (including `quic-hy2://` UPnP /
+  NAT-PMP port mapping preserving listener query parameters);
 - conversion of successful sockets into protocol-upgrade requests.
 
 The Host owns DNS execution, socket syscalls, interface enumeration, bind

@@ -154,14 +154,36 @@ impl UdpSessionConnectRequest {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UdpSessionListenRequest {
     pub bind: UdpBindOptions,
+    #[serde(default = "default_true")]
+    pub enable_stun_responder: bool,
+    #[serde(default = "default_true")]
+    pub enable_v4_hole_punch: bool,
 }
 
 impl UdpSessionListenRequest {
     pub fn new(bind: UdpBindOptions) -> Self {
-        Self { bind }
+        Self {
+            bind,
+            enable_stun_responder: true,
+            enable_v4_hole_punch: true,
+        }
+    }
+
+    pub fn with_enable_stun_responder(mut self, enable_stun_responder: bool) -> Self {
+        self.enable_stun_responder = enable_stun_responder;
+        self
+    }
+
+    pub fn with_enable_v4_hole_punch(mut self, enable_v4_hole_punch: bool) -> Self {
+        self.enable_v4_hole_punch = enable_v4_hole_punch;
+        self
     }
 }
 

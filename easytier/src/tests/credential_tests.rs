@@ -399,6 +399,7 @@ fn create_public_server_config(network: &TestNetwork) -> TomlConfigLoader {
     flags.private_mode = true;
     flags.relay_all_peer_rpc = true;
     flags.relay_network_whitelist = "".to_string();
+    flags.transport_priority = "compatibility-first".to_owned();
     config.set_flags(flags);
 
     config
@@ -425,6 +426,7 @@ fn create_need_p2p_admin_config(network: &TestNetwork, listener_scheme: &str) ->
     flags.disable_udp_hole_punching = true;
     flags.disable_tcp_hole_punching = true;
     flags.disable_sym_hole_punching = true;
+    flags.transport_priority = "compatibility-first".to_owned();
     config.set_flags(flags);
 
     config
@@ -467,6 +469,7 @@ fn create_public_server_credential_config(
 
     let mut flags = config.get_flags();
     flags.disable_p2p = true;
+    flags.transport_priority = "compatibility-first".to_owned();
     config.set_flags(flags);
 
     config

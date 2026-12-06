@@ -309,7 +309,12 @@ async fn init_lazy_p2p_three_node_ex<F: Fn(TomlConfigLoader) -> TomlConfigLoader
     init_three_node_ex_with_inst3(
         network,
         proto,
-        cfg_cb,
+        |cfg| {
+            let mut flags = cfg.get_flags();
+            flags.transport_priority = "compatibility-first".to_owned();
+            cfg.set_flags(flags);
+            cfg_cb(cfg)
+        },
         false,
         network.namespace("net_e"),
         "10.144.144.3",
@@ -2934,6 +2939,7 @@ async fn foreign_network_advertises_listeners_for_direct_connect(
         flags.disable_udp_hole_punching = true;
         flags.disable_tcp_hole_punching = true;
         flags.relay_all_peer_rpc = true;
+        flags.transport_priority = "compatibility-first".to_owned();
         if index == 1 {
             // The second server only relays RPC, as in the reported topology.
             flags.relay_network_whitelist = String::new();

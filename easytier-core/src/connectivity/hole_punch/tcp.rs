@@ -519,6 +519,9 @@ where
         _controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(anyhow::anyhow!("tcp hole punch server is disabled or stopping").into());
+        }
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch rpc received");
@@ -730,6 +733,10 @@ where
     }
 
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {
+        if self.peer_source.tcp_hole_punching_disabled() {
+            tracing::trace!("tcp hole punch task collect skipped (disabled by policy/posture)");
+            return Vec::new();
+        }
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         if is_symmetric_tcp_nat(local_nat_type) || local_nat_type == NatType::Unknown {
@@ -1119,5 +1126,97 @@ mod tests {
         assert!(options.bind.only_v6);
         assert_eq!(options.bind.reuse_addr, None);
         assert!(!options.bind.reuse_port);
+    }
+
+    #[tokio::test]
+    async fn unstarted_or_stopped_tcp_hole_punch_server_rejects_exchange_mapped_addr() {
+        struct MockHost;
+        #[async_trait]
+        impl TcpHolePunchHost for MockHost {
+            type ConnectedSocket = ();
+            type AcceptedSocket = ();
+
+            fn local_peer_id(&self) -> PeerId {
+                1
+            }
+
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::ConnectedSocket> {
+                unreachable!()
+            }
+
+            async fn listen_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpListenOptions,
+            ) -> anyhow::Result<Box<dyn TcpHolePunchListener<Accepted = Self::AcceptedSocket>>>
+            {
+                unreachable!()
+            }
+        }
+
+        struct MockSink;
+        #[async_trait]
+        impl TcpHolePunchTransportSink for MockSink {
+            type ConnectedSocket = ();
+            type AcceptedSocket = ();
+
+            async fn add_connected_transport(
+                &self,
+                _socket: (),
+                _requested_url: url::Url,
+                _admission: TcpHolePunchAdmission,
+            ) -> Result<(), TcpHolePunchTransportError> {
+                unreachable!()
+            }
+
+            async fn add_accepted_transport(
+                &self,
+                _socket: (),
+                _local_url: url::Url,
+            ) -> Result<(), TcpHolePunchTransportError> {
+                unreachable!()
+            }
+        }
+
+        struct MockStun;
+        #[async_trait]
+        impl StunInfoProvider for MockStun {
+            fn get_stun_info(&self) -> crate::proto::common::StunInfo {
+                crate::proto::common::StunInfo {
+                    tcp_nat_type: NatType::FullCone as i32,
+                    ..Default::default()
+                }
+            }
+
+            async fn get_udp_port_mapping(
+                &self,
+                _port: u16,
+            ) -> anyhow::Result<std::net::SocketAddr> {
+                unreachable!()
+            }
+
+            async fn get_tcp_port_mapping(
+                &self,
+                _port: u16,
+            ) -> anyhow::Result<std::net::SocketAddr> {
+                unreachable!()
+            }
+
+            fn update_stun_info(&self) {}
+        }
+
+        let server = TcpHolePunchServer::new(
+            Arc::new(MockHost),
+            Arc::new(MockStun),
+            SocketContext::default(),
+            Arc::new(MockSink),
+        );
+        let err = server
+            .exchange_mapped_addr(BaseController::default(), TcpHolePunchRequest::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disabled"));
     }
 }

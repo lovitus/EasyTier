@@ -1,4 +1,4 @@
-use crate::proto::common::PeerFeatureFlag;
+use crate::{connectivity::transport_priority::TransportPriority, proto::common::PeerFeatureFlag};
 
 #[derive(Debug)]
 pub struct BackOff {
@@ -61,6 +61,34 @@ pub fn should_background_p2p_with_peer(
         local_disable_p2p,
         local_need_p2p,
     ) && (!lazy_p2p || feature_flag.map(|flag| flag.need_p2p).unwrap_or(false))
+}
+
+pub fn should_try_hole_punch_for_scheme(priority: &TransportPriority, scheme: &str) -> bool {
+    match crate::connectivity::transport_priority::normalize_tunnel_scheme(scheme)
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "udp" => priority.allows_udp_hole_punch(),
+        "tcp" => priority.allows_tcp_hole_punch(),
+        _ => false,
+    }
+}
+
+pub fn should_try_p2p_with_peer_and_posture(
+    priority: &TransportPriority,
+    scheme: &str,
+    feature_flag: Option<&PeerFeatureFlag>,
+    allow_public_server: bool,
+    local_disable_p2p: bool,
+    local_need_p2p: bool,
+) -> bool {
+    should_try_hole_punch_for_scheme(priority, scheme)
+        && should_try_p2p_with_peer(
+            feature_flag,
+            allow_public_server,
+            local_disable_p2p,
+            local_need_p2p,
+        )
 }
 
 #[cfg(test)]
@@ -206,6 +234,33 @@ mod tests {
             Some(&disable_need_peer),
             false,
             true,
+            false
+        ));
+    }
+
+    #[test]
+    fn posture_gates_unmasked_udp_and_tcp_hole_punching() {
+        let stealth = TransportPriority::auto();
+        assert!(!should_try_hole_punch_for_scheme(&stealth, "udp"));
+        assert!(!should_try_hole_punch_for_scheme(&stealth, "tcp"));
+        assert!(!should_try_p2p_with_peer_and_posture(
+            &stealth,
+            "udp",
+            Some(&PeerFeatureFlag::default()),
+            false,
+            false,
+            false
+        ));
+
+        let compat = TransportPriority::compatibility_first();
+        assert!(should_try_hole_punch_for_scheme(&compat, "udp"));
+        assert!(should_try_hole_punch_for_scheme(&compat, "tcp"));
+        assert!(should_try_p2p_with_peer_and_posture(
+            &compat,
+            "udp",
+            Some(&PeerFeatureFlag::default()),
+            false,
+            false,
             false
         ));
     }

@@ -288,6 +288,19 @@ pub fn u32_to_tid(tid: u32) -> TransactionId {
     TransactionId::new(tid_arr)
 }
 
+/// Builds an RFC 5389 STUN transaction ID with a random 8-byte prefix guaranteed
+/// not to match EasyTier's legacy `0xdeadbeef` signature in bytes `0..4`, while
+/// preserving `tid.to_le_bytes()` in bytes `8..12`.
+pub fn u32_to_stealth_tid(tid: u32) -> TransactionId {
+    let mut tid_arr = rand::random::<[u8; 12]>();
+    while tid_arr[..4] == 0xdeadbeefu32.to_be_bytes() {
+        let prefix = rand::random::<[u8; 4]>();
+        tid_arr[..4].copy_from_slice(&prefix);
+    }
+    tid_arr[8..12].copy_from_slice(&tid.to_le_bytes());
+    TransactionId::new(tid_arr)
+}
+
 define_attribute_enums!(
     Attribute,
     AttributeDecoder,
@@ -315,5 +328,14 @@ mod tests {
 
         assert_eq!(&tid.as_bytes()[..4], &[0xde, 0xad, 0xbe, 0xef]);
         assert_eq!(tid_to_u32(&tid), 0x1122_3344);
+    }
+
+    #[test]
+    fn stealth_transaction_id_omits_deadbeef_and_roundtrips_u32() {
+        for sample in [0u32, 1, 0x1122_3344, u32::MAX] {
+            let tid = u32_to_stealth_tid(sample);
+            assert_ne!(&tid.as_bytes()[..4], &[0xde, 0xad, 0xbe, 0xef]);
+            assert_eq!(tid_to_u32(&tid), sample);
+        }
     }
 }

@@ -82,12 +82,35 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpSessionLayerOptions {
+    pub enable_stun_responder: bool,
+    pub enable_v4_hole_punch: bool,
+}
+
+impl Default for UdpSessionLayerOptions {
+    fn default() -> Self {
+        Self {
+            enable_stun_responder: true,
+            enable_v4_hole_punch: true,
+        }
+    }
+}
+
 impl<S, R> UdpSessionLayer<S, R>
 where
     S: VirtualUdpSocket,
     R: UdpSessionStunResponder<S>,
 {
     pub fn new_with_stun_responder(socket: Arc<S>, stun_responder: Arc<R>) -> Self {
+        Self::new_with_options(socket, stun_responder, UdpSessionLayerOptions::default())
+    }
+
+    pub fn new_with_options(
+        socket: Arc<S>,
+        stun_responder: Arc<R>,
+        options: UdpSessionLayerOptions,
+    ) -> Self {
         let sessions = Arc::new(DashMap::new());
         let classified_sessions = Arc::new(DashMap::new());
         let classified_accepts = create_classified_udp_session_accepts();
@@ -107,6 +130,7 @@ where
             control_tx,
             stun_responder.clone(),
             session_shutdown_tx.clone(),
+            options,
         ));
 
         Self {
@@ -463,6 +487,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
     control: mpsc::Sender<UdpSessionLayerControl>,
     stun_responder: Arc<R>,
     session_shutdown_tx: watch::Sender<bool>,
+    options: UdpSessionLayerOptions,
 ) where
     S: VirtualUdpSocket,
     R: UdpSessionStunResponder<S>,
@@ -504,20 +529,22 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
         }
         match classify_udp_datagram(payload) {
             UdpDatagramClassification::Stun(datagram_payload) => {
-                spawn_stun_control_handler(
-                    socket.clone(),
-                    stun_responder.clone(),
-                    control_permits.clone(),
-                    datagram_payload.clone(),
-                    remote_addr,
-                );
-                dispatch_control_packet(
-                    &control,
-                    UdpSessionLayerControl::Stun {
+                if options.enable_stun_responder {
+                    spawn_stun_control_handler(
+                        socket.clone(),
+                        stun_responder.clone(),
+                        control_permits.clone(),
+                        datagram_payload.clone(),
                         remote_addr,
-                        datagram: datagram_payload,
-                    },
-                );
+                    );
+                    dispatch_control_packet(
+                        &control,
+                        UdpSessionLayerControl::Stun {
+                            remote_addr,
+                            datagram: datagram_payload,
+                        },
+                    );
+                }
             }
             UdpDatagramClassification::SessionPacket {
                 kind,
@@ -552,6 +579,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
                     packet,
                     recv_meta,
                     &session_shutdown_tx,
+                    options.enable_v4_hole_punch,
                 );
                 if let Some(packet) = unconsumed {
                     let datagram = BytesMut::from(packet.into_bytes());
@@ -604,6 +632,7 @@ fn dispatch_easy_tier_udp_datagram<S>(
     packet: ZCPacket,
     recv_meta: UdpSocketRecvMeta,
     session_shutdown: &watch::Sender<bool>,
+    enable_v4_hole_punch: bool,
 ) -> Option<ZCPacket>
 where
     S: VirtualUdpSocket,
@@ -625,6 +654,9 @@ where
             dispatch_sack_packet(sessions, pending_connects, remote_addr, conn_id, &packet)
         }
         EasyTierUdpPacketKind::HolePunch => {
+            if !enable_v4_hole_punch {
+                return None;
+            }
             let mut observed = false;
             if packet.udp_payload().len() == crate::packet::HOLE_PUNCH_PACKET_BODY_LEN as usize
                 && let Some(observer) = hole_punch_observers.get(&conn_id)
@@ -640,20 +672,30 @@ where
             }
             dispatch_hole_punch_packet(pending_connects, remote_addr) || observed
         }
-        EasyTierUdpPacketKind::V4HolePunch => dispatch_v4_hole_punch_control(
-            socket.clone(),
-            control_permits.clone(),
-            control,
-            remote_addr,
-            &packet,
-        ),
-        EasyTierUdpPacketKind::V6HolePunch => dispatch_v6_hole_punch_control(
-            socket.clone(),
-            control_permits.clone(),
-            control,
-            remote_addr,
-            &packet,
-        ),
+        EasyTierUdpPacketKind::V4HolePunch => {
+            if !enable_v4_hole_punch {
+                return None;
+            }
+            dispatch_v4_hole_punch_control(
+                socket.clone(),
+                control_permits.clone(),
+                control,
+                remote_addr,
+                &packet,
+            )
+        }
+        EasyTierUdpPacketKind::V6HolePunch => {
+            if !enable_v4_hole_punch {
+                return None;
+            }
+            dispatch_v6_hole_punch_control(
+                socket.clone(),
+                control_permits.clone(),
+                control,
+                remote_addr,
+                &packet,
+            )
+        }
     };
     if consumed { None } else { Some(packet) }
 }

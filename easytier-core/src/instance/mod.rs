@@ -24,6 +24,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
+use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "test-utils")]
@@ -56,6 +57,7 @@ use crate::{
             ClientProtocolUpgrader, CoreClientProtocolConfig, CoreClientProtocolUpgrader,
             ServerProtocolUpgrader,
         },
+        transport_priority::TransportPriority,
     },
     events::CoreEventSink,
     gateway::dhcp::DhcpHost,
@@ -66,7 +68,7 @@ use crate::{
     listener::{
         AcceptedSocketHandler, ExternalListenerFactory, ExternalListenerRequest,
         HostListenerRegistration, ListenerFactory, RunningListenerRegistry,
-        plan::{ListenerRuntimeConfig, PreparedListenerPlan, prepare_listener_plan},
+        plan::{ListenerRuntimeConfig, PreparedListenerPlan, prepare_listener_plan_with_posture},
         transport::{
             AcceptedTransport, CoreListenerRuntime, HostAcceptedTcpSocket,
             ProtocolAcceptedTransportHandler,
@@ -419,6 +421,8 @@ where
     tcp_hole_punch: Option<TcpHolePunchConnector<H, PeerManagerCore>>,
     pub(super) listener: Option<Arc<CoreListenerRuntime<H>>>,
     running_listeners: Arc<RunningListenerRegistry>,
+    foreign_transport_priority: Arc<ArcSwap<TransportPriority>>,
+    foreign_stealth_mode: Arc<ArcSwap<String>>,
     pub(super) udp_hole_punch: Option<CoreUdpHolePunchService<H, PeerManagerCore>>,
     #[cfg(feature = "wrapped-transport")]
     wrapped_transport: Option<Arc<WrappedTransportProxyModule>>,
@@ -460,18 +464,22 @@ where
     fn prepare_stun(
         adapters: &CoreHostAdapters<H>,
         config: &CoreConnectivityConfig,
+        stealth_tid: bool,
     ) -> Arc<dyn StunSocketMapper<<H as VirtualUdpSocketFactory>::Socket>> {
         #[cfg(any(test, feature = "test-utils"))]
         if let Some(stun_override) = &adapters.stun_override {
             return stun_override.clone();
         }
-        Arc::new(StunInfoCollector::new_with_server_config(
-            adapters.host.clone(),
-            adapters.dns.clone(),
-            config.direct.udp_bind.context.clone(),
-            config.direct.tcp_bind.context.clone(),
-            config.stun.clone(),
-        ))
+        Arc::new(
+            StunInfoCollector::new_with_server_config(
+                adapters.host.clone(),
+                adapters.dns.clone(),
+                config.direct.udp_bind.context.clone(),
+                config.direct.tcp_bind.context.clone(),
+                config.stun.clone(),
+            )
+            .with_stealth_tid(stealth_tid),
+        )
     }
 
     /// Constructs the complete portable runtime for one EasyTier instance.
@@ -531,19 +539,34 @@ where
             public_ipv6_host,
             public_ipv6_events,
         );
+        let initial_flags = &config.peer.snapshot.flags;
+        let initial_priority =
+            TransportPriority::parse_or_default(&initial_flags.transport_priority)
+                .with_compatibility_default_protocol(&initial_flags.default_protocol);
+        let disable_upnp = initial_flags.disable_upnp;
+        let foreign_transport_priority = Arc::new(ArcSwap::from_pointee(initial_priority.clone()));
+        let foreign_stealth_mode =
+            Arc::new(ArcSwap::from_pointee(initial_flags.stealth_mode.clone()));
         let running_listeners = Arc::new(RunningListenerRegistry::default());
-        let stun = (connectivity_mode == CoreConnectivityMode::Full)
-            .then(|| Self::prepare_stun(&adapters, &config.connectivity));
+        let stun = (connectivity_mode == CoreConnectivityMode::Full).then(|| {
+            Self::prepare_stun(
+                &adapters,
+                &config.connectivity,
+                initial_priority.uses_stealth_stun_tid(),
+            )
+        });
         let (peer_stun, foreign_rpc_registrar): (
             Arc<dyn PeerStunInfoSource>,
             Arc<dyn crate::peers::foreign_network::ForeignNetworkRpcRegistrar>,
         ) = match &stun {
             Some(stun) => (
                 Arc::new(CoreStunPeerInfoSource(stun.clone())),
-                Arc::new(ForeignDirectConnectorRpcRegistrar::new(
+                Arc::new(ForeignDirectConnectorRpcRegistrar::new_with_posture(
                     adapters.host.clone(),
                     stun.clone(),
                     running_listeners.clone(),
+                    foreign_transport_priority.clone(),
+                    foreign_stealth_mode.clone(),
                 )),
             ),
             None => (Arc::new(()), Arc::new(())),
@@ -563,11 +586,13 @@ where
         let configured_listeners = (connectivity_mode != CoreConnectivityMode::OutboundOnly)
             .then_some(config.listeners.as_ref())
             .flatten();
-        let listener_plan = prepare_listener_plan(
+        let peer_priority = peer_manager.transport_priority();
+        let listener_plan = prepare_listener_plan_with_posture(
             configured_listeners,
             peer_manager.instance_id(),
             adapters.server_protocol.as_deref(),
             adapters.external_listener_factory.as_deref(),
+            Some(&peer_priority),
         )?;
         let CoreHostAdapters {
             host,
@@ -673,18 +698,29 @@ where
         }
         let has_listener_work =
             !transports.is_empty() || !external_factories.is_empty() || !failures.is_empty();
+        let stun_for_listeners = stun
+            .as_ref()
+            .map(|s| s.clone() as Arc<dyn StunInfoProvider>);
+        let port_mapping_platform = udp_hole_punch_platform.clone();
         let listener = has_listener_work.then(|| {
-            Arc::new(CoreListenerRuntime::new_with_events(
-                host.clone(),
-                dns.clone(),
-                ring_registry.clone(),
-                transports,
-                external_factories,
-                failures,
-                accepted_transport_handler,
-                events.clone(),
-                running_listeners.clone(),
-            ))
+            Arc::new(
+                CoreListenerRuntime::new_with_events(
+                    host.clone(),
+                    dns.clone(),
+                    ring_registry.clone(),
+                    transports,
+                    external_factories,
+                    failures,
+                    accepted_transport_handler,
+                    events.clone(),
+                    running_listeners.clone(),
+                )
+                .with_port_mapping(
+                    port_mapping_platform,
+                    stun_for_listeners,
+                    disable_upnp,
+                ),
+            )
         });
         let protocol = (connectivity_mode != CoreConnectivityMode::InboundOnly).then(|| {
             protocol.unwrap_or_else(|| {
@@ -870,6 +906,8 @@ where
             tcp_hole_punch,
             listener,
             running_listeners,
+            foreign_transport_priority,
+            foreign_stealth_mode,
             udp_hole_punch,
             #[cfg(feature = "wrapped-transport")]
             wrapped_transport,
@@ -980,6 +1018,13 @@ where
                 cleanup
             })
             .await?;
+        let updated_flags = self.peer_manager.flags();
+        self.foreign_transport_priority.store(Arc::new(
+            TransportPriority::parse_or_default(&updated_flags.transport_priority)
+                .with_compatibility_default_protocol(&updated_flags.default_protocol),
+        ));
+        self.foreign_stealth_mode
+            .store(Arc::new(updated_flags.stealth_mode));
         #[cfg(feature = "test-utils")]
         if reload_acl {
             self.acl_reload_count.fetch_add(1, Ordering::Relaxed);
@@ -1002,6 +1047,7 @@ where
         &self,
         config: &CoreInstanceRuntimeConfig,
     ) -> anyhow::Result<()> {
+        crate::config::validate_flags(&config.peer.flags)?;
         build_capabilities::validate_runtime(config)?;
         #[cfg(feature = "vpn-portal")]
         self.vpn_portal.validate_runtime_config(config)?;

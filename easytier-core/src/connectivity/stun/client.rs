@@ -29,7 +29,15 @@ use crate::{
     },
 };
 
-use crate::packet::stun::{Attribute, ChangeRequest, tid_to_u32, u32_to_tid};
+use crate::packet::stun::{Attribute, ChangeRequest, tid_to_u32, u32_to_stealth_tid, u32_to_tid};
+
+fn build_stun_tid(tid: u32, stealth_tid: bool) -> stun_codec::TransactionId {
+    if stealth_tid {
+        u32_to_stealth_tid(tid)
+    } else {
+        u32_to_tid(tid)
+    }
+}
 use stun_codec::rfc5389::methods::BINDING;
 
 pub trait StunSocketRuntime: VirtualUdpSocketFactory + VirtualTcpSocketFactory {}
@@ -193,6 +201,7 @@ struct StunClient<S> {
     req_repeat: u32,
     socket: Arc<S>,
     stun_packet_receiver: Arc<Mutex<StunPacketReceiver>>,
+    stealth_tid: bool,
 }
 
 impl<S> StunClient<S>
@@ -210,7 +219,13 @@ where
             req_repeat: 2,
             socket,
             stun_packet_receiver: Arc::new(Mutex::new(stun_packet_receiver)),
+            stealth_tid: false,
         }
+    }
+
+    fn with_stealth_tid(mut self, stealth_tid: bool) -> Self {
+        self.stealth_tid = stealth_tid;
+        self
     }
 
     async fn wait_stun_response(
@@ -286,8 +301,11 @@ where
         let mut tids = Vec::new();
         for _ in 0..self.req_repeat {
             let tid = rand::random::<u32>();
-            let mut message =
-                Message::<Attribute>::new(MessageClass::Request, BINDING, u32_to_tid(tid));
+            let mut message = Message::<Attribute>::new(
+                MessageClass::Request,
+                BINDING,
+                build_stun_tid(tid, self.stealth_tid),
+            );
             message.add_attribute(ChangeRequest::new(change_ip, change_port));
             let bytes = MessageEncoder::new()
                 .encode_into_bytes(message.clone())
@@ -330,6 +348,7 @@ where
     socket: Arc<S>,
     tasks: JoinSet<()>,
     stun_packet_sender: broadcast::Sender<StunPacket>,
+    stealth_tid: bool,
 }
 
 impl<S> StunClientBuilder<S>
@@ -361,7 +380,13 @@ where
             socket,
             tasks,
             stun_packet_sender,
+            stealth_tid: false,
         }
+    }
+
+    fn with_stealth_tid(mut self, stealth_tid: bool) -> Self {
+        self.stealth_tid = stealth_tid;
+        self
     }
 
     fn new_stun_client(&self, stun_server: SocketAddr) -> StunClient<S> {
@@ -370,6 +395,7 @@ where
             self.socket.clone(),
             self.stun_packet_sender.subscribe(),
         )
+        .with_stealth_tid(self.stealth_tid)
     }
 
     async fn stop(&mut self) {
@@ -581,6 +607,7 @@ pub struct UdpNatTypeDetector<R, D: ?Sized> {
     socket_context: SocketContext,
     stun_server_hosts: Vec<String>,
     max_ip_per_domain: u32,
+    stealth_tid: bool,
 }
 
 impl<R, D> UdpNatTypeDetector<R, D>
@@ -601,7 +628,13 @@ where
             socket_context,
             stun_server_hosts,
             max_ip_per_domain,
+            stealth_tid: false,
         }
+    }
+
+    pub fn with_stealth_tid(mut self, stealth_tid: bool) -> Self {
+        self.stealth_tid = stealth_tid;
+        self
     }
 
     pub(super) async fn get_extra_bind_result(
@@ -617,7 +650,7 @@ where
                 SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), source_port),
             ))
             .await?;
-        udp_bind_request(socket, stun_server).await
+        udp_bind_request_with_stealth(socket, stun_server, self.stealth_tid).await
     }
 
     pub async fn detect_nat_type(
@@ -652,7 +685,8 @@ where
             stun_servers.push(addr);
         }
 
-        let client_builder = StunClientBuilder::new(socket.clone());
+        let client_builder =
+            StunClientBuilder::new(socket.clone()).with_stealth_tid(self.stealth_tid);
         let mut tasks = JoinSet::new();
         for stun_server in stun_servers {
             tasks.spawn(
@@ -693,7 +727,18 @@ pub(super) async fn udp_bind_request<S>(
 where
     S: VirtualUdpSocket,
 {
-    let mut clients = StunClientBuilder::new(socket);
+    udp_bind_request_with_stealth(socket, stun_server, false).await
+}
+
+pub(super) async fn udp_bind_request_with_stealth<S>(
+    socket: Arc<S>,
+    stun_server: SocketAddr,
+    stealth_tid: bool,
+) -> anyhow::Result<BindRequestResponse>
+where
+    S: VirtualUdpSocket,
+{
+    let mut clients = StunClientBuilder::new(socket).with_stealth_tid(stealth_tid);
     let result = clients
         .new_stun_client(stun_server)
         .bind_request(false, false)
@@ -719,6 +764,7 @@ struct TcpStunClient<R> {
     conn_timeout: Duration,
     io_timeout: Duration,
     source_port: u16,
+    stealth_tid: bool,
 }
 
 impl<R> TcpStunClient<R>
@@ -738,7 +784,13 @@ where
             conn_timeout: Duration::from_millis(1500),
             io_timeout: Duration::from_millis(3000),
             source_port,
+            stealth_tid: false,
         }
+    }
+
+    fn with_stealth_tid(mut self, stealth_tid: bool) -> Self {
+        self.stealth_tid = stealth_tid;
+        self
     }
 
     fn extract_mapped_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
@@ -824,7 +876,11 @@ where
         let local_addr = stream.local_addr()?;
         let stun_host = self.stun_server;
         let tid = rand::random::<u32>();
-        let message = Message::<Attribute>::new(MessageClass::Request, BINDING, u32_to_tid(tid));
+        let message = Message::<Attribute>::new(
+            MessageClass::Request,
+            BINDING,
+            build_stun_tid(tid, self.stealth_tid),
+        );
         let bytes = MessageEncoder::new()
             .encode_into_bytes(message)
             .with_context(|| "encode tcp stun message")?;
@@ -863,7 +919,21 @@ pub(super) async fn tcp_bind_request<R>(
 where
     R: StunSocketRuntime,
 {
+    tcp_bind_request_with_stealth(runtime, socket_context, stun_server, source_port, false).await
+}
+
+pub(super) async fn tcp_bind_request_with_stealth<R>(
+    runtime: Arc<R>,
+    socket_context: SocketContext,
+    stun_server: SocketAddr,
+    source_port: u16,
+    stealth_tid: bool,
+) -> anyhow::Result<BindRequestResponse>
+where
+    R: StunSocketRuntime,
+{
     TcpStunClient::new(runtime, socket_context, stun_server, source_port)
+        .with_stealth_tid(stealth_tid)
         .bind_request()
         .await
 }
@@ -874,6 +944,7 @@ pub struct TcpNatTypeDetector<R, D: ?Sized> {
     socket_context: SocketContext,
     stun_server_hosts: Vec<String>,
     max_ip_per_domain: u32,
+    stealth_tid: bool,
 }
 
 impl<R, D> TcpNatTypeDetector<R, D>
@@ -894,7 +965,13 @@ where
             socket_context,
             stun_server_hosts,
             max_ip_per_domain,
+            stealth_tid: false,
         }
+    }
+
+    pub fn with_stealth_tid(mut self, stealth_tid: bool) -> Self {
+        self.stealth_tid = stealth_tid;
+        self
     }
 
     #[tracing::instrument(skip(self))]
@@ -924,6 +1001,7 @@ where
                 server,
                 selected_source_port.unwrap_or(0),
             )
+            .with_stealth_tid(self.stealth_tid)
             .bind_request()
             .await;
             if let Ok(response) = response {
@@ -1030,5 +1108,16 @@ mod tests {
             options.purpose,
             crate::socket::udp::UdpSocketPurpose::StunProbe
         );
+    }
+
+    #[test]
+    fn stealth_stun_tid_helper_omits_deadbeef_prefix_while_compat_keeps_it() {
+        let compat = build_stun_tid(0xdead_c0de, false);
+        assert_eq!(&compat.as_bytes()[..4], &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(tid_to_u32(&compat), 0xdead_c0de);
+
+        let stealth = build_stun_tid(0xdead_c0de, true);
+        assert_ne!(&stealth.as_bytes()[..4], &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(tid_to_u32(&stealth), 0xdead_c0de);
     }
 }
