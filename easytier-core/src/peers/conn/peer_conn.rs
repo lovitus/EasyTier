@@ -473,10 +473,6 @@ impl PeerConn {
         self.tunnel_scheme().eq_ignore_ascii_case("quic-hy2")
     }
 
-    pub(crate) fn tunnel_info(&self) -> Option<&TunnelInfo> {
-        self.tunnel_info.as_ref()
-    }
-
     pub(crate) fn tunnel_scheme(&self) -> &str {
         self.tunnel_info
             .as_ref()

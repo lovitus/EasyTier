@@ -340,6 +340,10 @@ where
         Arc::new(Self { inner })
     }
 
+    pub(super) fn set_enabled(&self, enabled: bool) {
+        self.inner.set_enabled(enabled);
+    }
+
     pub(super) async fn start(&self) {
         self.inner.start().await;
     }

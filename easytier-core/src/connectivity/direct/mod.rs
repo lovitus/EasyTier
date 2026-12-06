@@ -1382,20 +1382,6 @@ impl<H> ForeignDirectConnectorRpcRegistrar<H>
 where
     H: DirectConnectorHost,
 {
-    pub fn new(
-        host: Arc<H>,
-        stun: Arc<dyn StunInfoProvider>,
-        running_listeners: Arc<dyn LocalListenerUrls>,
-    ) -> Self {
-        Self {
-            host,
-            stun,
-            running_listeners,
-            transport_priority: None,
-            stealth_mode: None,
-        }
-    }
-
     pub fn new_with_posture(
         host: Arc<H>,
         stun: Arc<dyn StunInfoProvider>,

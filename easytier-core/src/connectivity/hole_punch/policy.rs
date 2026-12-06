@@ -1,4 +1,6 @@
-use crate::{connectivity::transport_priority::TransportPriority, proto::common::PeerFeatureFlag};
+#[cfg(test)]
+use crate::connectivity::transport_priority::TransportPriority;
+use crate::proto::common::PeerFeatureFlag;
 
 #[derive(Debug)]
 pub struct BackOff {
@@ -63,6 +65,7 @@ pub fn should_background_p2p_with_peer(
     ) && (!lazy_p2p || feature_flag.map(|flag| flag.need_p2p).unwrap_or(false))
 }
 
+#[cfg(test)]
 pub fn should_try_hole_punch_for_scheme(priority: &TransportPriority, scheme: &str) -> bool {
     match crate::connectivity::transport_priority::normalize_tunnel_scheme(scheme)
         .to_ascii_lowercase()
@@ -74,6 +77,7 @@ pub fn should_try_hole_punch_for_scheme(priority: &TransportPriority, scheme: &s
     }
 }
 
+#[cfg(test)]
 pub fn should_try_p2p_with_peer_and_posture(
     priority: &TransportPriority,
     scheme: &str,

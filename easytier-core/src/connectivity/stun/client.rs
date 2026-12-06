@@ -720,16 +720,6 @@ where
     }
 }
 
-pub(super) async fn udp_bind_request<S>(
-    socket: Arc<S>,
-    stun_server: SocketAddr,
-) -> anyhow::Result<BindRequestResponse>
-where
-    S: VirtualUdpSocket,
-{
-    udp_bind_request_with_stealth(socket, stun_server, false).await
-}
-
 pub(super) async fn udp_bind_request_with_stealth<S>(
     socket: Arc<S>,
     stun_server: SocketAddr,
@@ -908,18 +898,6 @@ where
             latency_us: now.elapsed().as_micros() as u32,
         })
     }
-}
-
-pub(super) async fn tcp_bind_request<R>(
-    runtime: Arc<R>,
-    socket_context: SocketContext,
-    stun_server: SocketAddr,
-    source_port: u16,
-) -> anyhow::Result<BindRequestResponse>
-where
-    R: StunSocketRuntime,
-{
-    tcp_bind_request_with_stealth(runtime, socket_context, stun_server, source_port, false).await
 }
 
 pub(super) async fn tcp_bind_request_with_stealth<R>(

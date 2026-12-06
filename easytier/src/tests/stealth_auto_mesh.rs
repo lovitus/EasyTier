@@ -117,7 +117,8 @@ fn build_loopback_toml(
     config.set_tcp_stun_servers(Some(Vec::new()));
 
     let mut flags = config.get_flags();
-    flags.no_tun = true;
+    flags.no_tun = false;
+    flags.use_smoltcp = false;
     flags.enable_ipv6 = false;
     flags.bind_device = false;
     flags.disable_upnp = true;
@@ -627,8 +628,8 @@ async fn mixed_sni_pem_override_and_salamander_advertisement_end_to_end() {
             vec!["quic-hy2://127.0.0.1:0".parse().unwrap()],
             |flags| {
                 flags.stealth_sni = "edge.example.org".to_owned();
-                flags.stealth_cert_path = cert_path_str.clone();
-                flags.stealth_key_path = key_path_str.clone();
+                flags.stealth_cert_path = cert_path_str;
+                flags.stealth_key_path = key_path_str;
                 flags.stealth_mode = "salamander".to_owned();
             },
         ),

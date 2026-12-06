@@ -2571,10 +2571,9 @@ async fn stealth_layer_options_drop_stun_and_hole_punch_silently() {
         },
     );
 
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), layer.recv_control())
-            .await
-            .is_err()
-    );
+    let control = tokio::time::timeout(Duration::from_millis(80), layer.recv_control()).await;
+    assert!(matches!(control, Ok(None) | Err(_)));
     assert!(socket.sent.lock().unwrap().is_empty());
+    assert!(stun_responder.sockets().is_empty());
+    assert!(stun_responder.bind_options().is_empty());
 }

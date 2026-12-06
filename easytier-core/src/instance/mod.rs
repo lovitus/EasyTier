@@ -544,6 +544,7 @@ where
             TransportPriority::parse_or_default(&initial_flags.transport_priority)
                 .with_compatibility_default_protocol(&initial_flags.default_protocol);
         let disable_upnp = initial_flags.disable_upnp;
+        let initial_disable_udp_hole_punching = initial_flags.disable_udp_hole_punching;
         let foreign_transport_priority = Arc::new(ArcSwap::from_pointee(initial_priority.clone()));
         let foreign_stealth_mode =
             Arc::new(ArcSwap::from_pointee(initial_flags.stealth_mode.clone()));
@@ -757,7 +758,7 @@ where
             .as_ref()
             .zip(protocol.as_ref())
             .map(|(stun, protocol)| {
-                CoreUdpHolePunchService::new(
+                let service = CoreUdpHolePunchService::new(
                     peer_manager.clone(),
                     host.clone(),
                     stun.clone(),
@@ -765,7 +766,12 @@ where
                     events.clone(),
                     direct_options.udp_bind.context.clone(),
                     protocol.clone(),
-                )
+                );
+                service.set_server_enabled(
+                    !initial_disable_udp_hole_punching
+                        && peer_priority.allows_passive_udp_hole_punch(),
+                );
+                service
             });
         let proxy_cidr_table = Arc::new(ProxyCidrTable::from_snapshot(proxy_cidr_snapshot(
             runtime_config.snapshot().as_ref(),
@@ -1019,10 +1025,17 @@ where
             })
             .await?;
         let updated_flags = self.peer_manager.flags();
-        self.foreign_transport_priority.store(Arc::new(
+        let updated_priority = Arc::new(
             TransportPriority::parse_or_default(&updated_flags.transport_priority)
                 .with_compatibility_default_protocol(&updated_flags.default_protocol),
-        ));
+        );
+        if let Some(udp_hole_punch) = &self.udp_hole_punch {
+            udp_hole_punch.set_server_enabled(
+                !updated_flags.disable_udp_hole_punching
+                    && updated_priority.allows_passive_udp_hole_punch(),
+            );
+        }
+        self.foreign_transport_priority.store(updated_priority);
         self.foreign_stealth_mode
             .store(Arc::new(updated_flags.stealth_mode));
         #[cfg(feature = "test-utils")]

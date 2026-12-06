@@ -502,13 +502,14 @@ mod tests {
         assert_eq!(mapped_addr, "203.0.113.42:41010".parse().unwrap());
         ext.lease.public_addr_resolved(mapped_addr);
 
-        let emitted = events.0.lock().unwrap();
-        assert!(matches!(
-            emitted.as_slice(),
-            [CoreEvent::UdpPortMappingEstablished { mapped_listener, .. }]
-                if mapped_listener.as_str() == "quic-hy2://203.0.113.42:41010?stealth=salamander"
-        ));
-        drop(emitted);
+        {
+            let emitted = events.0.lock().unwrap();
+            assert!(matches!(
+                emitted.as_slice(),
+                [CoreEvent::UdpPortMappingEstablished { mapped_listener, .. }]
+                    if mapped_listener.as_str() == "quic-hy2://203.0.113.42:41010?stealth=salamander"
+            ));
+        }
         drop(ext);
         tokio::time::timeout(Duration::from_secs(1), async {
             while removals.load(Ordering::SeqCst) == 0 {

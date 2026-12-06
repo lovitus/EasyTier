@@ -192,17 +192,26 @@ impl ClientProtocolUpgrader<TestTcpSocket> for PeerProtocol {
     }
 }
 
-fn peer_manager_with_priority(
+fn peer_manager_with_priority_and_default_protocol(
     transport_priority: &str,
     stealth_mode: &str,
+    default_protocol: &str,
 ) -> Arc<PeerManagerCore> {
     let mut runtime = PeerRuntimeSnapshot::default().runtime;
     runtime.core.peer_policy.encryption_required = false;
     let mut cfg = PortablePeerManagerConfig::new(runtime);
     cfg.snapshot.flags.transport_priority = transport_priority.to_owned();
     cfg.snapshot.flags.stealth_mode = stealth_mode.to_owned();
+    cfg.snapshot.flags.default_protocol = default_protocol.to_owned();
     let (sender, _receiver) = host_packet_channel();
     Arc::new(PeerManagerCore::new_portable_for_test(cfg, sender).unwrap())
+}
+
+fn peer_manager_with_priority(
+    transport_priority: &str,
+    stealth_mode: &str,
+) -> Arc<PeerManagerCore> {
+    peer_manager_with_priority_and_default_protocol(transport_priority, stealth_mode, "")
 }
 
 fn peer_manager() -> Arc<PeerManagerCore> {
@@ -214,6 +223,18 @@ type Attempts = tokio::sync::mpsc::UnboundedReceiver<(SocketAddr, tokio::time::I
 fn connector(
     interface_result: DialResult,
     public_result: DialResult,
+) -> (
+    Arc<DirectConnectorData<DialHost>>,
+    Arc<PeerProtocol>,
+    Attempts,
+) {
+    connector_with_default_protocol(interface_result, public_result, "")
+}
+
+fn connector_with_default_protocol(
+    interface_result: DialResult,
+    public_result: DialResult,
+    default_protocol: &str,
 ) -> (
     Arc<DirectConnectorData<DialHost>>,
     Arc<PeerProtocol>,
@@ -249,7 +270,11 @@ fn connector(
         Vec::new(),
     ));
     let data = Arc::new(DirectConnectorData {
-        peer_manager: peer_manager(),
+        peer_manager: peer_manager_with_priority_and_default_protocol(
+            "compatibility-first",
+            "",
+            default_protocol,
+        ),
         host,
         protected_tcp_ports: Arc::new(ProtectedTcpPortRegistry::default()),
         stun,
@@ -574,8 +599,11 @@ async fn existing_or_new_ordinary_connection_prevents_fallback() {
 #[tokio::test(start_paused = true)]
 async fn interface_priority_stays_within_the_default_protocol_group() {
     for default_protocol in ["tcp", "ws"] {
-        let (mut data, protocol, mut attempts) =
-            connector(DialResult::Success, DialResult::Success);
+        let (mut data, protocol, mut attempts) = connector_with_default_protocol(
+            DialResult::Success,
+            DialResult::Success,
+            default_protocol,
+        );
         Arc::get_mut(&mut data).unwrap().options.default_protocol = default_protocol.to_owned();
         let mut list = ip_list();
         list.listeners = [

@@ -24,6 +24,7 @@ pub struct StunResponse {
     pub send_source: StunResponseSendSource,
 }
 
+#[cfg(test)]
 pub fn build_stun_response_if_enabled(
     enabled: bool,
     addr: SocketAddr,

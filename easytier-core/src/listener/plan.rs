@@ -123,6 +123,7 @@ pub(crate) struct PreparedListenerPlan {
     pub failures: Vec<ListenerPlanFailure>,
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_listener_plan<Accepted, TcpSocket: 'static>(
     config: Option<&ListenerRuntimeConfig>,
     self_id: uuid::Uuid,

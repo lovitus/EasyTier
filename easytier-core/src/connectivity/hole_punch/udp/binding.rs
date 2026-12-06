@@ -178,12 +178,12 @@ where
         }
     }
 
+    pub(crate) fn set_server_enabled(&self, enabled: bool) {
+        self.server.set_enabled(enabled);
+    }
+
     pub(crate) async fn start(&self) -> anyhow::Result<()> {
-        if self
-            .peer_source
-            .p2p_policy_flags()
-            .disable_udp_hole_punching
-        {
+        if !self.peer_source.allows_udp_hole_punch() {
             return Ok(());
         }
 
