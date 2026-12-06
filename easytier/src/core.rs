@@ -546,6 +546,7 @@ impl Cli {
         expand_default_listeners(addr, priority)
     }
 
+    #[cfg(test)]
     fn parse_listeners(no_listener: bool, listeners: Vec<String>) -> anyhow::Result<Vec<String>> {
         Self::parse_listeners_with_priority(no_listener, listeners, &TransportPriority::auto())
     }
@@ -1827,9 +1828,10 @@ mod tests {
     #[test]
     fn test_parse_listeners() {
         type IpSchemeMap = fn(&IpScheme) -> String;
+        type ListenerCase = (&'static str, fn(&str, u16) -> String, IpSchemeMap);
 
         let compat = TransportPriority::compatibility_first();
-        let cases: [(&str, fn(&str, u16) -> String, IpSchemeMap); _] = [
+        let cases: [ListenerCase; _] = [
             (
                 "0",
                 |s, _| format!("{s}://0.0.0.0:0"),

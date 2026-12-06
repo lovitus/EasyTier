@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
-use blake2::{Blake2b, Digest as _, digest::consts::U32};
+use blake2::{Blake2b, digest::consts::U32};
 use chrono::{Datelike as _, Duration as ChronoDuration, Utc};
 use easytier_core::tunnel::TunnelError;
 use hmac::{Hmac, Mac};
