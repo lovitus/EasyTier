@@ -1130,41 +1130,17 @@ mod tests {
 
     #[tokio::test]
     async fn unstarted_or_stopped_tcp_hole_punch_server_rejects_exchange_mapped_addr() {
-        struct MockHost;
-        #[async_trait]
-        impl TcpHolePunchHost for MockHost {
-            type ConnectedSocket = ();
-            type AcceptedSocket = ();
-
-            fn local_peer_id(&self) -> PeerId {
-                1
-            }
-
-            async fn connect_tcp(
-                &self,
-                _options: crate::socket::tcp::TcpConnectOptions,
-            ) -> anyhow::Result<Self::ConnectedSocket> {
-                unreachable!()
-            }
-
-            async fn listen_tcp(
-                &self,
-                _options: crate::socket::tcp::TcpListenOptions,
-            ) -> anyhow::Result<Box<dyn TcpHolePunchListener<Accepted = Self::AcceptedSocket>>>
-            {
-                unreachable!()
-            }
-        }
+        use crate::host::testkit::{TestHost, TestTcpSocket};
 
         struct MockSink;
         #[async_trait]
         impl TcpHolePunchTransportSink for MockSink {
-            type ConnectedSocket = ();
-            type AcceptedSocket = ();
+            type ConnectedSocket = TestTcpSocket;
+            type AcceptedSocket = TestTcpSocket;
 
             async fn add_connected_transport(
                 &self,
-                _socket: (),
+                _socket: TestTcpSocket,
                 _requested_url: url::Url,
                 _admission: TcpHolePunchAdmission,
             ) -> Result<(), TcpHolePunchTransportError> {
@@ -1173,7 +1149,7 @@ mod tests {
 
             async fn add_accepted_transport(
                 &self,
-                _socket: (),
+                _socket: TestTcpSocket,
                 _local_url: url::Url,
             ) -> Result<(), TcpHolePunchTransportError> {
                 unreachable!()
@@ -1208,7 +1184,7 @@ mod tests {
         }
 
         let server = TcpHolePunchServer::new(
-            Arc::new(MockHost),
+            Arc::new(TestHost::default()),
             Arc::new(MockStun),
             SocketContext::default(),
             Arc::new(MockSink),

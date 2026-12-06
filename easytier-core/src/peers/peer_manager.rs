@@ -1108,6 +1108,9 @@ impl PeerManagerCore {
             peer_session_store.clone(),
         );
         let recent_traffic = RecentTrafficTracker::new(my_peer_id);
+        let transport_priority = Arc::new(ArcSwap::from_pointee(
+            resolve_transport_priority_from_flags(&core_context.flags()),
+        ));
         let peer_connection_admission = PeerConnectionAdmission::new(
             my_peer_id,
             context.clone(),
@@ -1116,10 +1119,8 @@ impl PeerManagerCore {
             foreign_network_manager.clone(),
             peer_session_store.clone(),
             recent_traffic.clone(),
+            transport_priority.clone(),
         );
-        let transport_priority = Arc::new(ArcSwap::from_pointee(
-            resolve_transport_priority_from_flags(&core_context.flags()),
-        ));
         let stealth_mode = Arc::new(ArcSwap::from_pointee(core_context.flags().stealth_mode));
         let route = route_algo_inst.route_arc();
         let outbound_packet_router = PeerOutboundPacketRouter::new(
@@ -2087,10 +2088,12 @@ pub(crate) struct PeerConnectionAdmission {
     foreign_network_manager: Arc<ForeignNetworkManager>,
     peer_session_store: Arc<PeerSessionStore>,
     recent_traffic: RecentTrafficTracker,
+    transport_priority: Arc<ArcSwap<crate::connectivity::transport_priority::TransportPriority>>,
     reserved_my_peer_id_map: DashMap<String, PeerId>,
 }
 
 impl PeerConnectionAdmission {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         my_peer_id: PeerId,
         context: ArcPeerContext,
@@ -2099,6 +2102,9 @@ impl PeerConnectionAdmission {
         foreign_network_manager: Arc<ForeignNetworkManager>,
         peer_session_store: Arc<PeerSessionStore>,
         recent_traffic: RecentTrafficTracker,
+        transport_priority: Arc<
+            ArcSwap<crate::connectivity::transport_priority::TransportPriority>,
+        >,
     ) -> Self {
         Self {
             my_peer_id,
@@ -2108,6 +2114,7 @@ impl PeerConnectionAdmission {
             foreign_network_manager,
             peer_session_store,
             recent_traffic,
+            transport_priority,
             reserved_my_peer_id_map: DashMap::new(),
         }
     }

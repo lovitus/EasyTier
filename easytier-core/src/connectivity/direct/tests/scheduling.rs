@@ -6,21 +6,15 @@ use std::{
     },
 };
 
-use super::super::{DirectConnectorRpcHandler, apply_listener_stealth_query};
+use super::super::*;
 use crate::{
     config::peers::PeerRuntimeSnapshot,
-    connectivity::{
-        LocalListenerUrls, NoLocalListeners, manual::ManualInterfaceAddrs, stun::StunInfoCollector,
-    },
+    connectivity::{NoLocalListeners, manual::ManualInterfaceAddrs, stun::StunInfoCollector},
     host::{
         packet::host_packet_channel,
         testkit::{TestDns, TestHost, TestTcpSocket, TestUdpSocket},
     },
     peers::peer_manager::PortablePeerManagerConfig,
-    proto::{
-        peer_rpc::{DirectConnectorRpc as _, GetIpListRequest, SendUdpHolePunchPacketRequest},
-        rpc_types::controller::BaseController,
-    },
     socket::tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
     tunnel::ring::create_ring_tunnel_pair,
 };
@@ -831,6 +825,7 @@ async fn stealth_first_filters_unmasked_direct_schemes_and_suppresses_hole_punch
     assert!(external_rx.try_recv().is_err());
 
     // RPC handler suppresses send_udp_hole_punch_packet under stealth-first and appends ?stealth=salamander.
+    #[derive(Debug)]
     struct StaticListeners(Vec<Url>);
     impl LocalListenerUrls for StaticListeners {
         fn local_listener_urls(&self) -> Vec<Url> {
