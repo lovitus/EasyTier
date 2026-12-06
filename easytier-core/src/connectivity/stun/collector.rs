@@ -63,6 +63,8 @@ pub trait StunInfoProvider: Send + Sync {
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
     fn update_stun_info(&self);
+
+    fn set_stealth_tid(&self, _stealth_tid: bool) {}
 }
 
 #[async_trait]
@@ -567,6 +569,10 @@ where
 
     fn update_stun_info(&self) {
         self.redetect_notify.notify_waiters();
+    }
+
+    fn set_stealth_tid(&self, stealth_tid: bool) {
+        StunInfoCollector::set_stealth_tid(self, stealth_tid);
     }
 }
 

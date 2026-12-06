@@ -35,7 +35,7 @@ where
     I: IntoIterator<Item = UdpPunchCandidate>,
     F: Fn(PeerId) -> bool,
 {
-    if my_nat_type.is_open() {
+    if policy.disable_udp_hole_punching || my_nat_type.is_open() {
         return Vec::new();
     }
 
@@ -213,5 +213,20 @@ mod tests {
 
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].dst_peer_id, 2);
+    }
+
+    #[test]
+    fn disabled_udp_hole_punching_returns_no_tasks() {
+        let tasks = collect(
+            1,
+            NatType::PortRestricted,
+            P2pPolicyFlags {
+                disable_udp_hole_punching: true,
+                ..Default::default()
+            },
+            vec![candidate(2, NatType::PortRestricted)],
+        );
+
+        assert!(tasks.is_empty());
     }
 }

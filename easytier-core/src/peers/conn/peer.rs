@@ -60,18 +60,26 @@ fn resolve_cached_priority_entry(flags: &easytier_proto::common::Flags) -> Cache
 
 fn load_cached_priority(
     cache: &ArcSwap<CachedTransportPriority>,
-    flags: &easytier_proto::common::Flags,
+    context: &ArcPeerContext,
 ) -> Arc<TransportPriority> {
+    let flags = context.flags();
     let guard = cache.load();
     if guard.priority_spec == flags.transport_priority
         && guard.default_protocol == flags.default_protocol
     {
         return guard.priority.clone();
     }
-    let next = resolve_cached_priority_entry(flags);
-    let priority = next.priority.clone();
-    cache.store(Arc::new(next));
-    priority
+    cache.rcu(|current| {
+        let latest = context.flags();
+        if current.priority_spec == latest.transport_priority
+            && current.default_protocol == latest.default_protocol
+        {
+            current.clone()
+        } else {
+            Arc::new(resolve_cached_priority_entry(&latest))
+        }
+    });
+    cache.load().priority.clone()
 }
 
 fn conn_selection_key(
@@ -279,10 +287,8 @@ impl Peer {
                 crate::foundation::time::sleep(Duration::from_secs(5)).await;
                 if conns_copy.len() > 1 {
                     default_conn_copy.store(None);
-                    let priority = load_cached_priority(
-                        &cached_priority_for_clear,
-                        &context_for_clear.flags(),
-                    );
+                    let priority =
+                        load_cached_priority(&cached_priority_for_clear, &context_for_clear);
                     for conn_id in
                         collect_superseded_direct_conns(&conns_copy, &priority, TimeInstant::now())
                     {
@@ -379,7 +385,7 @@ impl Peer {
 
     fn select_conn(&self) -> Option<ArcPeerConn> {
         let _update_guard = self.default_conn_update_lock.lock();
-        let priority = load_cached_priority(&self.cached_priority, &self.context.flags());
+        let priority = load_cached_priority(&self.cached_priority, &self.context);
         let min_latency_us = if priority.ordered_ranks().is_empty() {
             0
         } else {

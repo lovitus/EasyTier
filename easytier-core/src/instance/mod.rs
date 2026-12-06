@@ -415,6 +415,7 @@ where
     pub(super) cancel: CancellationToken,
     pub(super) peer_manager: Arc<PeerManagerCore>,
     packet_plane: Arc<CorePacketPlane>,
+    stun: Option<Arc<dyn StunInfoProvider>>,
     pub(super) manual: Option<ManualConnectorManager<H>>,
     pub(super) direct: Option<DirectConnectorManager<H>>,
     #[cfg(feature = "tcp-hole-punch")]
@@ -545,6 +546,8 @@ where
                 .with_compatibility_default_protocol(&initial_flags.default_protocol);
         let disable_upnp = initial_flags.disable_upnp;
         let initial_disable_udp_hole_punching = initial_flags.disable_udp_hole_punching;
+        #[cfg(feature = "tcp-hole-punch")]
+        let initial_disable_tcp_hole_punching = initial_flags.disable_tcp_hole_punching;
         let foreign_transport_priority = Arc::new(ArcSwap::from_pointee(initial_priority.clone()));
         let foreign_stealth_mode =
             Arc::new(ArcSwap::from_pointee(initial_flags.stealth_mode.clone()));
@@ -702,6 +705,7 @@ where
         let stun_for_listeners = stun
             .as_ref()
             .map(|s| s.clone() as Arc<dyn StunInfoProvider>);
+        let stun_for_instance = stun_for_listeners.clone();
         let port_mapping_platform = udp_hole_punch_platform.clone();
         let listener = has_listener_work.then(|| {
             Arc::new(
@@ -840,7 +844,7 @@ where
             .as_ref()
             .zip(protocol.as_ref())
             .map(|(stun, protocol)| {
-                TcpHolePunchConnector::new(
+                let connector = TcpHolePunchConnector::new(
                     peer_manager.clone(),
                     host.clone(),
                     stun.clone(),
@@ -851,7 +855,11 @@ where
                     >::new(
                         crate::connectivity::protocol::CoreServerProtocolConfig::default(),
                     )),
-                )
+                );
+                connector.set_enabled(
+                    !initial_disable_tcp_hole_punching && peer_priority.allows_tcp_hole_punch(),
+                );
+                connector
             });
         let direct = match (stun, protocol) {
             (Some(stun), Some(protocol)) => {
@@ -906,6 +914,7 @@ where
             cancel: CancellationToken::new(),
             peer_manager,
             packet_plane,
+            stun: stun_for_instance,
             manual,
             direct,
             #[cfg(feature = "tcp-hole-punch")]
@@ -1029,15 +1038,32 @@ where
             TransportPriority::parse_or_default(&updated_flags.transport_priority)
                 .with_compatibility_default_protocol(&updated_flags.default_protocol),
         );
+        if let Some(stun) = &self.stun {
+            stun.set_stealth_tid(updated_priority.uses_stealth_stun_tid());
+        }
         if let Some(udp_hole_punch) = &self.udp_hole_punch {
             udp_hole_punch.set_server_enabled(
                 !updated_flags.disable_udp_hole_punching
                     && updated_priority.allows_passive_udp_hole_punch(),
             );
+            if self.state() == CoreInstanceState::Running {
+                udp_hole_punch.start().await?;
+            }
+        }
+        #[cfg(feature = "tcp-hole-punch")]
+        if let Some(tcp_hole_punch) = &self.tcp_hole_punch {
+            tcp_hole_punch.set_enabled(
+                !updated_flags.disable_tcp_hole_punching
+                    && updated_priority.allows_tcp_hole_punch(),
+            );
+            if self.state() == CoreInstanceState::Running {
+                tcp_hole_punch.run();
+            }
         }
         self.foreign_transport_priority.store(updated_priority);
         self.foreign_stealth_mode
             .store(Arc::new(updated_flags.stealth_mode));
+        self.peer_manager.p2p_demand_notify().notify();
         #[cfg(feature = "test-utils")]
         if reload_acl {
             self.acl_reload_count.fetch_add(1, Ordering::Relaxed);

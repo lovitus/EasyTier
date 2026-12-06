@@ -450,6 +450,7 @@ where
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
+    enabled: Arc<AtomicBool>,
 }
 
 impl<H> TcpHolePunchServer<H>
@@ -470,7 +471,12 @@ where
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
+            enabled: Arc::new(AtomicBool::new(true)),
         })
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
     }
 
     fn start(&self) {
@@ -519,7 +525,7 @@ where
         _controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
-        if self.stopping.load(Ordering::Acquire) {
+        if !self.enabled.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             return Err(anyhow::anyhow!("tcp hole punch server is disabled or stopping").into());
         }
         let local_nat_type =
@@ -566,6 +572,9 @@ where
         let socket_context = self.socket_context.clone();
         let transport_sink = self.transport_sink.clone();
         let mut tasks = self.tasks.lock().unwrap();
+        if !self.enabled.load(Ordering::Acquire) {
+            return Err(anyhow::anyhow!("tcp hole punch server is disabled or stopping").into());
+        }
         if self.stopping.load(Ordering::Acquire) {
             return Err(rpc_types::error::Error::Shutdown);
         }
@@ -599,6 +608,7 @@ where
     peer_source: Arc<P>,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
     blacklist: TcpHolePunchBlacklist,
+    enabled: Arc<AtomicBool>,
 }
 
 impl<H, P> TcpHolePunchConnectorData<H, P>
@@ -733,7 +743,7 @@ where
     }
 
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {
-        if self.peer_source.tcp_hole_punching_disabled() {
+        if !self.enabled.load(Ordering::Acquire) || self.peer_source.tcp_hole_punching_disabled() {
             tracing::trace!("tcp hole punch task collect skipped (disabled by policy/posture)");
             return Vec::new();
         }
@@ -876,22 +886,33 @@ where
                 server_protocol,
                 peer_source.clone(),
             ));
+        let server = TcpHolePunchServer::new(
+            host.clone(),
+            stun.clone(),
+            socket_context.clone(),
+            transport_sink.clone(),
+        );
         let data = Arc::new(TcpHolePunchConnectorData {
-            host: host.clone(),
-            stun: stun.clone(),
-            socket_context: socket_context.clone(),
+            host,
+            stun,
+            socket_context,
             peer_source: peer_source.clone(),
-            transport_sink: transport_sink.clone(),
+            transport_sink,
             blacklist: TcpHolePunchBlacklist::new(),
+            enabled: server.enabled.clone(),
         });
         Self {
-            server: TcpHolePunchServer::new(host, stun, socket_context, transport_sink),
+            server,
             client: PeerTaskManager::new_with_external_signal(
                 TcpHolePunchPeerTaskLauncher(data),
                 Some(peer_source.p2p_demand_notify()),
             ),
             peer_source,
         }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.server.set_enabled(enabled);
     }
 
     pub fn run(&self) {
@@ -1194,5 +1215,146 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("disabled"));
+    }
+
+    #[tokio::test]
+    async fn disabled_tcp_hole_punch_server_rejects_rpc_and_skips_task_collection() {
+        use crate::host::testkit::{TestHost, TestTcpSocket};
+
+        struct MockSink;
+        #[async_trait]
+        impl TcpHolePunchTransportSink for MockSink {
+            type ConnectedSocket = TestTcpSocket;
+            type AcceptedSocket = TestTcpSocket;
+
+            async fn add_connected_transport(
+                &self,
+                _socket: TestTcpSocket,
+                _requested_url: url::Url,
+                _admission: TcpHolePunchAdmission,
+            ) -> Result<(), TcpHolePunchTransportError> {
+                unreachable!()
+            }
+
+            async fn add_accepted_transport(
+                &self,
+                _socket: TestTcpSocket,
+                _local_url: url::Url,
+            ) -> Result<(), TcpHolePunchTransportError> {
+                unreachable!()
+            }
+        }
+
+        struct MockStun;
+        #[async_trait]
+        impl StunInfoProvider for MockStun {
+            fn get_stun_info(&self) -> crate::proto::common::StunInfo {
+                crate::proto::common::StunInfo {
+                    tcp_nat_type: NatType::FullCone as i32,
+                    ..Default::default()
+                }
+            }
+
+            async fn get_udp_port_mapping(
+                &self,
+                _port: u16,
+            ) -> anyhow::Result<std::net::SocketAddr> {
+                unreachable!()
+            }
+
+            async fn get_tcp_port_mapping(
+                &self,
+                _port: u16,
+            ) -> anyhow::Result<std::net::SocketAddr> {
+                unreachable!()
+            }
+
+            fn update_stun_info(&self) {}
+        }
+
+        struct MockPeerSource {
+            signal: Arc<ExternalTaskSignal>,
+        }
+        #[async_trait]
+        impl TcpHolePunchPeerSource for MockPeerSource {
+            fn local_peer_id(&self) -> PeerId {
+                1
+            }
+
+            fn p2p_policy_flags(&self) -> P2pPolicyFlags {
+                P2pPolicyFlags::default()
+            }
+
+            fn tcp_hole_punching_disabled(&self) -> bool {
+                false
+            }
+
+            fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+                self.signal.clone()
+            }
+
+            async fn candidates(&self) -> Vec<TcpPunchCandidate> {
+                vec![TcpPunchCandidate {
+                    peer_id: 2,
+                    tcp_nat_type: NatType::FullCone,
+                    feature_flag: Some(PeerFeatureFlag::default()),
+                    has_direct_connection: false,
+                    has_recent_traffic: false,
+                }]
+            }
+
+            fn rpc_stub(
+                &self,
+                _dst_peer_id: PeerId,
+            ) -> Box<dyn TcpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static>
+            {
+                unreachable!()
+            }
+        }
+
+        let host = Arc::new(TestHost::default());
+        let stun: Arc<dyn StunInfoProvider> = Arc::new(MockStun);
+        let sink: Arc<TcpHolePunchTransportSinkFor<TestHost>> = Arc::new(MockSink);
+        let server = TcpHolePunchServer::new(
+            host.clone(),
+            stun.clone(),
+            SocketContext::default(),
+            sink.clone(),
+        );
+        let data = TcpHolePunchConnectorData {
+            host,
+            stun,
+            socket_context: SocketContext::default(),
+            peer_source: Arc::new(MockPeerSource {
+                signal: Arc::new(ExternalTaskSignal::new()),
+            }),
+            transport_sink: sink,
+            blacklist: TcpHolePunchBlacklist::new(),
+            enabled: server.enabled.clone(),
+        };
+
+        server.start();
+        assert_eq!(data.collect_peers_need_task().await, vec![2]);
+
+        server.set_enabled(false);
+        let err = server
+            .exchange_mapped_addr(BaseController::default(), TcpHolePunchRequest::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disabled"));
+        assert!(data.collect_peers_need_task().await.is_empty());
+
+        server.set_enabled(true);
+        let err = server
+            .exchange_mapped_addr(BaseController::default(), TcpHolePunchRequest::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("connector_mapped_addr is required")
+        );
+        assert_eq!(data.collect_peers_need_task().await, vec![2]);
+
+        server.stop().await;
     }
 }
