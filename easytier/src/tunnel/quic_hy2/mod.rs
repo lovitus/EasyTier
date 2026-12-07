@@ -648,6 +648,7 @@ fn build_hybrid_packet_stream(
     Box::pin(stream)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_quic_hy2_tunnel(
     conn: Connection,
     endpoint: Endpoint,

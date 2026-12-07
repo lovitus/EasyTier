@@ -368,21 +368,10 @@ impl BrutalController {
             self.current_window = pre_rtt_window.clamp(min_window, BRUTAL_MAX_WINDOW_BYTES);
         }
     }
-}
 
-impl Controller for BrutalController {
-    fn on_ack(
-        &mut self,
-        now: Instant,
-        _sent: Instant,
-        bytes: u64,
-        _app_limited: bool,
-        rtt: &RttEstimator,
-    ) {
+    fn record_ack_sample(&mut self, now: Instant, bytes: u64, srtt: Duration, min_rtt: Duration) {
         self.last_now = now;
         self.has_rtt_sample = true;
-        let srtt = rtt.get();
-        let min_rtt = rtt.min();
         self.capped_srtt = if min_rtt.is_zero() {
             srtt.max(MIN_EFFECTIVE_SRTT)
         } else {
@@ -404,6 +393,19 @@ impl Controller for BrutalController {
             }
         }
         self.recompute_window(now, true);
+    }
+}
+
+impl Controller for BrutalController {
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        _sent: Instant,
+        bytes: u64,
+        _app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.record_ack_sample(now, bytes, rtt.get(), rtt.min());
     }
 
     fn on_congestion_event(
@@ -675,13 +677,13 @@ mod tests {
         let shared = BrutalSharedState::from_mbps(100, active_conns);
         let t0 = Instant::now();
         let mut ctrl = BrutalController::new(shared, t0, 1200);
-        let rtt = RttEstimator::new(Duration::from_millis(40));
+        let rtt = Duration::from_millis(40);
 
         // Record heavy loss at t0 (e.g. startup burst), then advance 10s (> ACK_LOSS_SLOTS).
         ctrl.on_congestion_event(t0, t0, false, 64 * 1200);
         let t1 = t0 + Duration::from_secs(10);
         // Simulate sustained clean ACKs at t1 (32 * 1444 bytes).
-        ctrl.on_ack(t1, t1, 40 * 1444, false, &rtt);
+        ctrl.record_ack_sample(t1, 40 * 1444, rtt, rtt);
         assert!(
             !ctrl.severe_congestion_stepdown,
             "clean ACKs at t1 must have cleared stepdown"
@@ -705,10 +707,10 @@ mod tests {
         assert_eq!(ctrl.window(), 32 * 1400);
 
         // Persistent congestion sets stepdown; a small ACK < 2s / < 32*mtu must NOT clear it.
-        let rtt = RttEstimator::new(Duration::from_millis(50));
+        let rtt = Duration::from_millis(50);
         ctrl.on_congestion_event(t0, t0, true, 1400);
         assert!(ctrl.severe_congestion_stepdown);
-        ctrl.on_ack(t0 + Duration::from_millis(500), t0, 1400, false, &rtt);
+        ctrl.record_ack_sample(t0 + Duration::from_millis(500), 1400, rtt, rtt);
         assert!(
             ctrl.severe_congestion_stepdown,
             "single small ACK before 2s hold and 32*mtu sample must not clear stepdown"
@@ -716,14 +718,14 @@ mod tests {
 
         // Even after 3s, < 32*mtu sample bytes must NOT clear stepdown.
         let t3 = t0 + Duration::from_secs(3);
-        ctrl.on_ack(t3, t3, 1400, false, &rtt);
+        ctrl.record_ack_sample(t3, 1400, rtt, rtt);
         assert!(
             ctrl.severe_congestion_stepdown,
             "insufficient sample bytes (< 32*mtu) must not clear stepdown"
         );
 
         // With >= 2s elapsed and >= 32*mtu ACKed cleanly, stepdown clears.
-        ctrl.on_ack(t3, t3, 32 * 1400, false, &rtt);
+        ctrl.record_ack_sample(t3, 32 * 1400, rtt, rtt);
         assert!(!ctrl.severe_congestion_stepdown);
 
         // Smooth piecewise loss curve across 0.45..0.65 (no 4x cliff at 0.50).
