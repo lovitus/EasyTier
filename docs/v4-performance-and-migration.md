@@ -15,7 +15,7 @@ For archived `v3` (`origin/codex/archive/v3.0.16-legacy`, `cec4ad83`) historical
    - **Auto-SNI & Ephemeral P-256 Certs + Optional Manual Overrides**: When neither `?sni=` nor `--stealth-sni` nor a domain literal is provided, `quic-hy2` deterministically derives a valid synthetic DNS SNI from `network_name` (`derive_auto_sni`) and generates an ephemeral ECDSA P-256 certificate (random 16-byte serial, rolling 90-day validity) — zero manual SNI or certificate management required. Advanced deployments can still specify `?sni=<host>` / `--stealth-sni <host>` and custom PEM files via `--stealth-cert-path` + `--stealth-key-path`.
    - **Real TLS 1.3 `h3` + Active-Probe `404` Decoy (`?stealth=h3`, default)**: Negotiates TLS 1.3 with `ALPN = "h3"`, opens the RFC 9114 unidirectional HTTP/3 Control Stream (`0x00 || SETTINGS`), and performs mutual secret-bound RFC 5705/8446 TLS exporter (`easytier-quic-hy2-v1`) authentication on Stream 0 with variable-length RFC 9114 GREASE (`0x21`) padding. Unauthorized probes receive a compliant HTTP/3 `404 Not Found` (`HEADERS` + `DATA`) response and clean `H3_NO_ERROR` close with zero EasyTier frames emitted. Because authentication is bound to TLS EKM + `(network_name, network_secret)`, mismatched client/server SNIs still authenticate cleanly.
    - **Zero-Allocation 8-Byte Salamander + Universal GSO Fallback (`?stealth=salamander`)**: Prepends a SplitMix64-whitened 8-byte per-segment salt and XORs `BLAKE2b-256(psk || salt)` while subtracting 8 bytes from `ENDPOINT_MAX_UDP_PAYLOAD` (`1464`) and IPv4/IPv6 PMTU bounds (`1436` / `1416`) so `segment_size + 8` preserves kernel GSO/GRO without IP fragmentation. **Both** `h3` and `salamander` sockets use a GSO-fallback `AsyncUdpSocket::try_send` wrapper that latches GSO off and retries unsegmented inline if a middlebox or virtual NIC rejects `UDP_SEGMENT` (`EIO`/`EINVAL`/`EMSGSIZE`).
-   - **Tuned Quinn BBR Default & Storm-Safe Brutal**: `--quic-tx-mbps 0` (default) uses Quinn BBR with `32 MiB` send / `16 MiB` receive windows and `2 MiB` OS UDP buffers. Setting `--quic-tx-mbps <N>` enables `BrutalController` with `4/5` pacer-gain cancellation, `2 * min_rtt` bufferbloat clamping, negotiated `peer_rx_bps` bounding, and automatic `0.5x` step-down under severe loss.
+   - **Tuned Quinn BBR Default, Jitter-Tolerant Profiles & Storm-Safe Brutal**: `--quic-tx-mbps 0` (default) uses Quinn BBR with `32 MiB` send / `16 MiB` receive windows and `2 MiB` OS UDP buffers. Default `--quic-hy2-profile ""` / `"auto"` resolves to `jitter-bbr` (reordering-tolerant `packet_threshold = 64`, `time_threshold = 2.0`, `AckFrequencyConfig(2, 10ms, 63)`, `initial_mtu = upper_bound`, `min_mtu = 1200`, `black_hole_cooldown = 3s`, 100% wire-compatible with `v4.0.0-2`). Setting `--quic-tx-mbps <N>` enables fixed `BrutalController` with `4/5` pacer-gain cancellation, `2 * min_rtt` bufferbloat clamping, conservative pre-RTT initial window, smooth `0.65..0.45` loss taper, negotiated `peer_rx_bps` bounding, and held `0.5x` step-down under severe loss. Opt-in `--quic-hy2-profile hybrid-stream` shards TCP (`FlowKey.protocol == 6`) `Data` packets across `8` reliable `0x54` unidirectional QUIC streams while keeping UDP/FEC on `QUIC DATAGRAM`.
    - **1x Hardware AEAD on Direct 1-Hop `Data`**: Direct 1-hop `Data` packets (`from_peer == local_peer && to_peer == conn_peer && forward_counter <= 1`) over mutually secret-authenticated `quic-hy2` links (`et-tls-auth-v1`, plus `NetworkSecretConfirmed` under Noise `--secure-mode`) skip redundant inner software AEAD; multi-hop relayed packets and control/proxy traffic always retain inner end-to-end encryption.
 3. **Simplified `--transport-priority` & Automatic Hysteresis**:
    - Replaces the complex `wan:...;lan:...` scope DSL with 4 clear presets (`auto`, `stealth-first`, `speed-first`, `compatibility-first`) plus optional ordered comma-separated protocol lists (e.g., `quic-hy2,tcp,udp`), while retaining `60s`–`3600s` upgrade cooldown backoff and `15s` stabilization hysteresis.
@@ -84,6 +84,7 @@ Every custom `v3` (`origin/codex/archive/v3.0.16-legacy`, `cec4ad83`) feature, s
 | *(New in `v4`)* `--stealth-sni <HOST>` (`ET_STEALTH_SNI`) | `simplified/replaced` | Optional SNI override for `quic-hy2://` (default uses deterministic `network_name`-bound auto-SNI; overridden by URL `?sni=`). |
 | *(New in `v4`)* `--stealth-cert-path <PATH>` / `--stealth-key-path <PATH>` | `simplified/replaced` | Optional paired PEM certificate chain and private key for `quic-hy2` listeners (both must be set if used; empty default generates ephemeral ECDSA P-256 certs automatically). |
 | *(New in `v4`)* `--quic-tx-mbps <N>` / `--quic-rx-mbps <M>` | `modified` | Replaces `quic-brutal://?tx_mbps=N`. `0` (default) uses tuned Quinn BBR; `>0` enables storm-safe `BrutalController` bounded by peer `rx_mbps`. |
+| *(New in `v4`)* `--quic-hy2-profile <PROFILE>` (`ET_QUIC_HY2_PROFILE`; URL `?profile=`) | `simplified/replaced` | Selects `quic-hy2` transport tuning: `""` / `auto` -> `jitter-bbr` (finalized default, wire-compatible with `v4.0.0-2`), `baseline`, `jitter-bbr`, `jitter-bbr-fixed-mtu`, `jitter-cubic`, `jitter-brutal`, or `hybrid-stream` (TCP on `8` sharded `0x54` uni-streams, UDP/FEC on `DATAGRAM`). |
 | *(New in `v4` upstream alignment)* `--state-dir`, `--shared-runtime`, `--dhcpv6`, `--tcp-stun-servers`, `--vpn-portal-private-key`, `--vpn-portal-client`, `--vpn-portal-client-group` | `modified` | Added by `easytier-core` upstream alignment (`bootstrap_peers_<instance>.json` persistence in `--state-dir`, shared Tokio runtime, DHCPv6, TCP STUN, and named WireGuard portal clients). |
 
 ### 2.4 TOML Configuration Keys & Sections
@@ -94,7 +95,7 @@ Every custom `v3` (`origin/codex/archive/v3.0.16-legacy`, `cec4ad83`) feature, s
 | `[flags].stealth_window_secs`, `stealth_protocols`, `disable_legacy_udp_hole_punch`, `underlay_candidate_guard`, `underlay_exclude_cidrs`, `disable_p2p_storm_throttle` | `deprecated/removed` | Removed from `common.Flags` and `FlagsPatch`. |
 | `[flags].stealth_mode` (`bool`) | `modified` | Now `string` (`""` / `"h3"` / `"salamander"`). |
 | `[flags].transport_priority` (`string`) | `simplified/replaced` | Presets (`"auto"`, `"stealth-first"`, `"speed-first"`, `"compatibility-first"`) or CSV (`"quic-hy2,tcp,udp"`). |
-| `[flags].stealth_sni`, `quic_tx_mbps`, `quic_rx_mbps`, `stealth_cert_path`, `stealth_key_path` | `simplified/replaced` | Optional `v4` `[flags]` keys (`stealth_sni = ""`, `quic_tx_mbps = 0`, `quic_rx_mbps = 0`, `stealth_cert_path = ""`, `stealth_key_path = ""`). |
+| `[flags].stealth_sni`, `quic_tx_mbps`, `quic_rx_mbps`, `stealth_cert_path`, `stealth_key_path`, `quic_hy2_profile` | `simplified/replaced` | Optional `v4` `[flags]` keys (`stealth_sni = ""`, `quic_tx_mbps = 0`, `quic_rx_mbps = 0`, `stealth_cert_path = ""`, `stealth_key_path = ""`, `quic_hy2_profile = ""`). |
 | `socks5_proxy = "socks5://[user:pass@]ip:port"` | `modified` | Now natively parses `user:pass` from URL userinfo into `Socks5AuthConfig` (RFC 1929) and supports `UDP ASSOCIATE`. |
 | `[file_logger]` / `[console_logger]` in TOML | `modified` | Ignored with a startup warning in `v4` (`easytier/src/common/config.rs`) because logging is process-wide; configure via CLI flags or `ET_*_LOG_*` env vars. |
 | `[vpn_portal_config]` (`client_cidr` in `v3`) | `modified` | `client_cidr` replaced by `enabled`, `wireguard_listen`, `wireguard_private_key`, and `[[vpn_portal_config.clients]]` (`name`, `virtual_ip`, `groups`). |
@@ -104,7 +105,7 @@ Every custom `v3` (`origin/codex/archive/v3.0.16-legacy`, `cec4ad83`) feature, s
 
 | `v3` Proto Item (`cec4ad83`) | Category | `v4` Equivalent / Action |
 | --- | --- | --- |
-| `common.FlagsInConfig` tags `44..51` (`stealth_mode`, `stealth_window_secs`, `disable_legacy_udp_hole_punch`, `transport_priority`, `stealth_protocols`, `underlay_candidate_guard`, `underlay_exclude_cidrs`, `disable_p2p_storm_throttle`) | `deprecated/removed` | Removed. `common.Flags` tags `44..47` align with upstream (`prefer_peer_relay`, `enable_udp_fec*`); `v4` stealth/priority fields use reserved extension block `180..186` (`transport_priority = 180`, `stealth_mode = 181`, `stealth_sni = 182`, `quic_tx_mbps = 183`, `quic_rx_mbps = 184`, `stealth_cert_path = 185`, `stealth_key_path = 186`). |
+| `common.FlagsInConfig` tags `44..51` (`stealth_mode`, `stealth_window_secs`, `disable_legacy_udp_hole_punch`, `transport_priority`, `stealth_protocols`, `underlay_candidate_guard`, `underlay_exclude_cidrs`, `disable_p2p_storm_throttle`) | `deprecated/removed` | Removed. `common.Flags` tags `44..47` align with upstream (`prefer_peer_relay`, `enable_udp_fec*`); `v4` stealth/priority fields use reserved extension block `180..187` (`transport_priority = 180`, `stealth_mode = 181`, `stealth_sni = 182`, `quic_tx_mbps = 183`, `quic_rx_mbps = 184`, `stealth_cert_path = 185`, `stealth_key_path = 186`, `quic_hy2_profile = 187` with `form: false`). |
 | `common.PeerFeatureFlag` fields `12..14` (`stealth_supported`, `stealth_capabilities`, `proxy_prepare_ack_version`), `StealthTransportProtocol`, `TransportStealthCapability`, `LimiterConfig` | `deprecated/removed` | Removed from `common.proto`. |
 | `api.manage.NetworkConfig` tags `68..86` (`stealth_*`, `transport_priority`, `underlay_*`, `enable_policy_proxy`, `policy_*`, `disable_p2p_storm_throttle`) | `deprecated/removed` | Removed; tags `68..80` match upstream `NetworkConfig`, and form-exposed `v4` fields use tags `180..184` (`transport_priority`, `stealth_mode`, `stealth_sni`, `quic_tx_mbps`, `quic_rx_mbps`). |
 | `api.manage.MihomoProcessStatus`, `NeutralMeshEntryStatus`, `PolicyConfigDiagnostic`, `NetworkInstanceRunningInfo` tags `10..13`, `WebClientService.{OpenMihomoConfig, SaveMihomoConfig, PrepareMihomoGeoxResources, GetMihomoDashboardUrl, ControlMihomoRuntime, UpdatePolicyRuleData, ListPolicyRuleDataCategories, ListPolicyOutboundInterfaces}` | `deprecated/removed` | Removed completely from `api_manage.proto` and `easytier-web`. |
@@ -144,6 +145,7 @@ sudo easytier-core \
 
 - **Optional Advanced Overrides**: Pass `--stealth-sni edge.example.net` (or `?sni=edge.example.net`) and optional `--stealth-cert-path /path/cert.pem --stealth-key-path /path/key.pem` when terminating with an operator-managed certificate.
 - **Full-Packet UDP Obfuscation**: Add `--stealth-mode salamander` (or `?stealth=salamander` on URLs).
+- **Weak-Network & Lossy-Path Profile (`--quic-hy2-profile`)**: Default `""` / `"auto"` selects `jitter-bbr` (reordering-tolerant BBR, 100% wire-compatible with `v4.0.0-2`). On lossy or cross-border TCP links where both ends run `v4.0.0-3+`, opt into `--quic-hy2-profile hybrid-stream` (or `?profile=hybrid-stream`).
 - **Upstream `v2.6.x`/`v2.7.x` Interoperability**: Pass `--transport-priority compatibility-first` to expand bare `-l 11010` to `tcp`/`udp`/`ws`/`wss`/`wg`/`quic` and enable `0xdeadbeef` STUN + UDP/TCP hole-punching.
 
 ### 3.2 External Clash / `Mihomo` / `sing-box` Chaining (`--no-tun` + `SOCKS5`)
@@ -295,3 +297,54 @@ For reference prior to the M1–M3 stealth-first realignment, initial `v4.0.0-1`
 3. **Minimal Stealth Framing Overhead (`2.35%`) & Lower Memory Footprint (`~24%`)**: Adding full-packet BLAKE2b Salamander whitening on WAN (`240.66 Mbps`) introduces only **`2.35%` (`~2.3%`)** throughput overhead relative to `h3` (`246.45 Mbps`) with virtually identical p50 RTT (`0.75 ms` vs `0.73 ms`), CPU (`~31.3%`), and RSS (`29.90 MiB` vs `29.89 MiB`). Compared to `v3` stealth baselines (`39.17–39.44 MiB`), `v4` uses **`~24%–25%` less RSS** while eliminating all cleartext protocol signatures (`0xd1e1a5e1`, `0xdeadbeef`, `ETQ1`, `network_name`) on the wire.
 4. **High-Throughput Single-Stream `SOCKS5` & `UDP ASSOCIATE`**: On single-stream `SOCKS5` TCP `CONNECT`, `v4` (`343.98 Mbps` LAN / `235.76 Mbps` WAN on `quic-hy2`; `624.91 Mbps` LAN / `319.65 Mbps` WAN on `compat` TCP) is **`4.95x` (`quic-hy2`) to `9.0x` (`compat` TCP) faster on LAN** than `v3` (`69.46 Mbps`), while `SOCKS5` `UDP ASSOCIATE` achieves `99.94–100.00 Mbps` (`>10,410 PPS`) at `≤0.06%` loss across both LAN and WAN.
 5. **Faster P2P Convergence**: On `Host-03 <-> Host-04` direct P2P setup, `quic-hy2` reaches first-byte (`3,109.4 ms`) `1.22 s` sooner than `compat` UDP (`4,328.0 ms`) and stabilizes at `780.76 Mbps` (`0.59 ms` p50 RTT).
+
+### 4.3 `quic-hy2` Weak-Network Optimization A/B/C Comparison (`2576c541`)
+
+To resolve the weak-network jitter collapse (`lan_06`), spurious PMTU collapse to `1200` onto `Stream 0`, and `BrutalController` step-down/LAN-overrun defects identified in Section 4.2, `v4` exposes selectable `--quic-hy2-profile` strategies (CLI `--quic-hy2-profile`, env `ET_QUIC_HY2_PROFILE`, TOML `[flags].quic_hy2_profile`, or URL `?profile=<name>`):
+
+| Profile Token | Wire Compat (`v4.0.0-2`) | Loss Detection & `AckFrequencyConfig` | PMTU (`initial` / `min` / `cooldown`) | Congestion Controller | Data Plane |
+| --- | --- | --- | --- | --- | --- |
+| `""` / `"auto"` -> **`jitter-bbr`** *(Finalized Default)* | Yes | `packet_threshold = 64`, `time_threshold = 2.0`, `AckFrequency(2, 10ms, 63)` | `upper_bound` / `1200` / `3s` | Quinn `BbrConfig::default()` (`tx_mbps == 0`) or fixed `Brutal` (`tx_mbps > 0`) | `is_lossy()` -> `DATAGRAM` (fallback `Stream 0` only if `> max_dgram`) |
+| `baseline` | Yes | `3` / `1.125` / `None` | `1200` / `1200` / `60s` | Quinn `BbrConfig::default()` or `Brutal` | `is_lossy()` -> `DATAGRAM` / `Stream 0` |
+| `jitter-bbr-fixed-mtu` | Yes | `64` / `2.0` / `(2, 10ms, 63)` | `upper_bound` / `upper_bound` / `3s` | Quinn `BbrConfig::default()` or `Brutal` | `is_lossy()` -> `DATAGRAM` (**caveat**: Initial padding to `upper_bound` breaks `<1444` MTU paths) |
+| `jitter-cubic` | Yes | `64` / `2.0` / `(2, 10ms, 63)` | `upper_bound` / `1200` / `3s` | `CubicConfig` (`initial_window = 32 * 1444`) | `is_lossy()` -> `DATAGRAM` / `Stream 0` |
+| `jitter-brutal` | Yes | `64` / `2.0` / `(2, 10ms, 63)` | `upper_bound` / `1200` / `3s` | Fixed `BrutalController` (`tx_mbps > 0`), else `BbrConfig::default()` | `is_lossy()` -> `DATAGRAM` / `Stream 0` |
+| **`hybrid-stream`** *(Opt-in Lossy/Cross-Border)* | Requires `v4.0.0-3+` on both peers | `64` / `2.0` / `(2, 10ms, 63)` | `upper_bound` / `1200` / `3s` | Fixed `BrutalController` (`tx_mbps > 0`), else `BbrConfig::default()` | `PacketType::Data` + TCP (`FlowKey.protocol == 6`) -> `N=8` `0x54` uni-streams; UDP/FEC -> `DATAGRAM`; Control -> `Stream 0` |
+
+#### Weak-Network (`tc netem`) LAN (`Host-03 <-> Host-04`) & Unshaped WAN (`Host-06 <-> Host-07`) (`2576c541`)
+
+- **Tested Binary (`2026-12-07`)**: `easytier-core 2.7.1-2576c541-20261207` (`7,715,396` bytes, SHA-256 `966770d222370dcb...`), isolated to `etv4bench0` and ports `27410..27439` with production daemons verified untouched.
+
+| Scenario | `baseline` | `jitter-bbr` (`auto`) | `jitter-bbr-fixed-mtu` | `jitter-cubic` | `jitter-brutal` 100M | `jitter-brutal` 600M | `hybrid-stream` | `compat` TCP | `compat` UDP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lan_00_baseline` (Unshaped LAN baseline) | 719.16 (57.07) | 754.75 (36.0) | 876.4 (80.99) | 775.56 (21.07) | 79.85 (3.11) | 238.93 (9.53) | 774.68 (37.0) | 1022.34 (68.28) | 615.95 (48.19) |
+| `lan_01_loss_1pct_oneway` (LAN one-way 1% loss) | 98.41 (7.26) | 100.36 (1.89) | 98.54 (1.43) | 104.65 (5.76) | 59.85 (2.48) | 90.15 (7.43) | 686.43 (25.07) | 408.81 (47.81) | 103.27 (6.42) |
+| `lan_02_loss_3pct_oneway` (LAN one-way 3% loss) | 40.23 (2.76) | 43.63 (7.35) | 45.21 (6.57) | 39.62 (4.87) | 30.11 (0.35) | 44.0 (2.9) | 656.92 (8.95) | 90.01 (21.46) | 44.81 (4.11) |
+| `lan_03_loss_5pct_oneway` (LAN one-way 5% loss) | 25.82 (1.6) | 23.68 (5.44) | 23.45 (5.56) | 21.82 (1.44) | 14.38 (2.45) | 21.73 (52.32) | 626.69 (22.89) | 30.71 (7.0) | 22.36 (3.59) |
+| `lan_04_rtt_50ms_sym` (LAN +50 ms RTT symmetric) | 170.74 (28.1) | 173.8 (22.27) | 170.54 (10.09) | 179.41 (38.3) | 77.06 (0.1) | 194.84 (31.95) | 180.33 (21.7) | 99.31 (59.76) | 117.11 (20.3) |
+| `lan_06_jitter_20ms_sym` (+50 ms RTT, 20 ms jitter ±10 ms/dir) | 4.53 (1.78) | 24.64 (1.9) | 30.42 (0.53) | 23.08 (0.39) | 24.03 (1.47) | 25.0 (0.84) | 30.64 (2.58) | 42.41 (12.04) | 32.52 (0.37) |
+| `lan_07_comb_50ms_1pct_20ms_sym` (+50 ms RTT, ~1% loss, 20 ms jitter) | 4.55 (0.22) | 3.68 (0.55) | 3.28 (0.26) | 2.62 (0.32) | 3.03 (1.05) | 3.42 (0.44) | 21.07 (0.12) | 6.16 (0.4) | 3.6 (0.33) |
+| `lan_08_comb_150ms_3pct_20ms_sym` (+150 ms RTT, ~3% loss, 20 ms jitter) | 3.94 (1.48) | 0.85 (0.17) | 0.75 (0.11) | 1.0 (0.13) | 0.9 (0.16) | 1.24 (0.24) | 3.5 (0.85) | 1.37 (0.37) | 1.1 (0.28) |
+| `wan_unshaped` (Unshaped WAN `Host-06 <-> Host-07`) | 225.1 (8.57) | 236.26 (8.95) | 231.78 (7.26) | 232.85 (2.18) | 62.41 (2.39) | 126.5 (0.87) | 220.12 (8.24) | 158.3 (4.71) | 224.83 (4.5) |
+
+#### UDP 50M Sanity (`Host-03 <-> Host-04`, `iperf3 -u -b 50M -l 1200`)
+
+| Scenario | `jitter-bbr` Mbps / Loss% / Jitter | `hybrid-stream` Mbps / Loss% / Jitter | `compat` UDP Mbps / Loss% / Jitter |
+| --- | ---: | ---: | ---: |
+| `lan_00_baseline` | 49.19 / 8.788% / 0.009 ms | 49.19 / 7.663% / 0.011 ms | 49.19 / 9.802% / 0.014 ms |
+| `lan_06_jitter_20ms_sym` | 49.19 / 46.456% / 0.002 ms | 49.19 / 51.577% / 0.008 ms | 49.19 / 96.842% / 0.394 ms |
+
+#### Real Cross-Pacific Internet WAN (`Host-09 <-> Host-06`, `~180.6 ms` RTT, `--no-tun --socks5`)
+
+| Profile | Route Converged | 15 s Download Bytes | Effective Rate (bytes/s) |
+| --- | ---: | ---: | ---: |
+| `baseline` | 1 | 118,579 | 7,905 |
+| `jitter-bbr` | 1 | 120,007 | 8,000 |
+| `hybrid-stream` | 1 | 1,236,098 | 82,407 |
+
+- **Wire Audit (`2576c541`, `auto` Default)**: `h3` (`81` packets) and `salamander` (`62` packets) both emitted exclusively on UDP `27414` with `0` legacy markers (`0xd1e1a5e1`, `0xdeadbeef`, `ETQ1`, `network_name`).
+
+#### Finalized Profile Recommendations
+
+1. **Default `auto` -> `jitter-bbr` (Safe, Wire-Compatible Default)**: Eliminates the `lan_06` pure-jitter collapse (**`4.53 -> 24.64 Mbps`**, **`5.4x`**), leads unshaped WAN (`236.26 Mbps` vs `compat` TCP `158.30 Mbps`), avoids `<1444` MTU handshake failures (`min_mtu = 1200`), keeps Brutal target-respecting (`79.85 Mbps` on `100M` LAN instead of `282.90 Mbps` overrun), and preserves 100% wire compatibility with `v4.0.0-2` (`cecbd6a1`).
+2. **Opt-In `hybrid-stream` for Lossy & Cross-Border TCP Paths (`v4.0.0-3+` Both Ends)**: Because QUIC handles packet recovery across `N=8` TCP-flow-sharded `0x54` streams without HoL-blocking UDP/FEC (`DATAGRAM`) or Control (`Stream 0`), `hybrid-stream` delivers **`626.69–686.43 Mbps` at 1–5% packet loss (`6.8x–26x` faster than pure-datagram profiles)**, **`21.07 Mbps` under `+50 ms + 1% loss + 20 ms` jitter (`5.7x` vs `jitter-bbr`)**, and **`10.3x` faster real cross-Pacific Internet transfer** (`82,407 B/s` vs `8,000 B/s` on `Host-09 <-> Host-06`). Use `--quic-hy2-profile hybrid-stream` (or `?profile=hybrid-stream`) whenever both peers run `v4.0.0-3+` over lossy WAN/cross-border links.
