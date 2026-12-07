@@ -9,7 +9,6 @@ mod parsing;
 
 use std::{collections::HashMap, fmt, net::SocketAddr, time::Duration};
 
-#[cfg(test)]
 use std::net::IpAddr;
 
 use bytes::Bytes;
@@ -28,7 +27,6 @@ use rand::Rng as _;
 use tokio::time::timeout;
 
 pub(crate) use errors::AddAnyPortError;
-#[cfg(test)]
 use errors::GetExternalIpError;
 #[cfg(test)]
 pub(crate) use errors::GetGenericPortMappingEntryError;
@@ -263,7 +261,6 @@ impl Gateway {
         parsing::parse_response(response, expected_response)
     }
 
-    #[cfg(test)]
     pub(crate) async fn get_external_ip(&self) -> Result<IpAddr, GetExternalIpError> {
         let result = self
             .perform_request(

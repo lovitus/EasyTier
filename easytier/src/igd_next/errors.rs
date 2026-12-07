@@ -95,7 +95,6 @@ pub(crate) enum RemovePortError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[cfg(test)]
 pub(crate) enum GetExternalIpError {
     #[error("the client is not authorized to get the external IP address")]
     ActionNotAuthorized,

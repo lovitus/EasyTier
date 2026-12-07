@@ -6,12 +6,11 @@ use std::str::FromStr;
 use url::Url;
 use xmltree::Element;
 
-use super::errors::{AddAnyPortError, AddPortError, RemovePortError, RequestError, SearchError};
-#[cfg(test)]
-use super::{
-    PortMappingEntry, PortMappingProtocol,
-    errors::{GetExternalIpError, GetGenericPortMappingEntryError},
+use super::errors::{
+    AddAnyPortError, AddPortError, GetExternalIpError, RemovePortError, RequestError, SearchError,
 };
+#[cfg(test)]
+use super::{PortMappingEntry, PortMappingProtocol, errors::GetGenericPortMappingEntryError};
 
 pub(super) fn parse_search_result(text: &str) -> Result<(SocketAddr, String), SearchError> {
     for line in text.lines().map(str::trim) {
@@ -171,7 +170,6 @@ pub(super) fn parse_response(text: String, expected: &str) -> RequestResult {
     Err(RequestError::ErrorCode(code, description))
 }
 
-#[cfg(test)]
 pub(super) fn parse_get_external_ip_response(
     result: RequestResult,
 ) -> Result<std::net::IpAddr, GetExternalIpError> {
