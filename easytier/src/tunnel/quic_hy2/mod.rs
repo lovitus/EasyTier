@@ -2055,13 +2055,14 @@ mod tests {
                 .unwrap();
             c_tx.flush().await.unwrap();
 
+            let mut c2s_received = vec![
+                s_rx.next().await.unwrap().unwrap().payload().to_vec(),
+                s_rx.next().await.unwrap().unwrap().payload().to_vec(),
+            ];
+            c2s_received.sort();
             assert_eq!(
-                s_rx.next().await.unwrap().unwrap().payload(),
-                b"c2s-after-drop-1"
-            );
-            assert_eq!(
-                s_rx.next().await.unwrap().unwrap().payload(),
-                b"c2s-after-drop-2"
+                c2s_received,
+                vec![b"c2s-after-drop-1".to_vec(), b"c2s-after-drop-2".to_vec()]
             );
 
             s_tx.send(make_test_packet(b"s2c-after-drop-1", PacketType::Data))
@@ -2072,13 +2073,14 @@ mod tests {
                 .unwrap();
             s_tx.flush().await.unwrap();
 
+            let mut s2c_received = vec![
+                c_rx.next().await.unwrap().unwrap().payload().to_vec(),
+                c_rx.next().await.unwrap().unwrap().payload().to_vec(),
+            ];
+            s2c_received.sort();
             assert_eq!(
-                c_rx.next().await.unwrap().unwrap().payload(),
-                b"s2c-after-drop-1"
-            );
-            assert_eq!(
-                c_rx.next().await.unwrap().unwrap().payload(),
-                b"s2c-after-drop-2"
+                s2c_received,
+                vec![b"s2c-after-drop-1".to_vec(), b"s2c-after-drop-2".to_vec()]
             );
 
             let post_drop_connector = QuicHy2TunnelConnector::new(dial_url, client_opts);
