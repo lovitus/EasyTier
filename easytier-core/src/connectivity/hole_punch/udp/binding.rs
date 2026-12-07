@@ -864,9 +864,6 @@ mod tests {
         }
 
         #[async_trait]
-        impl UdpSessionStunResponder<TestUdpSocket> for ServiceHost {}
-
-        #[async_trait]
         impl crate::socket::tcp::VirtualTcpSocketFactory for ServiceHost {
             type Socket = TestTcpSocket;
 
@@ -1007,6 +1004,52 @@ mod tests {
             }
         }
 
+        struct ServiceStun;
+
+        #[async_trait]
+        impl StunInfoProvider for ServiceStun {
+            fn get_stun_info(&self) -> StunInfo {
+                StunInfo::default()
+            }
+
+            async fn get_udp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+                anyhow::bail!("unused")
+            }
+
+            async fn get_tcp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+                anyhow::bail!("unused")
+            }
+
+            fn update_stun_info(&self) {}
+        }
+
+        #[async_trait]
+        impl StunSocketMapper<TestUdpSocket> for ServiceStun {
+            async fn get_udp_port_mapping_with_socket(
+                &self,
+                _socket: Arc<TestUdpSocket>,
+            ) -> anyhow::Result<SocketAddr> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        struct ServiceProtocol;
+
+        #[async_trait]
+        impl ClientProtocolUpgrader<TestTcpSocket> for ServiceProtocol {
+            fn supports_scheme(&self, _scheme: &str) -> bool {
+                true
+            }
+
+            async fn upgrade_client(
+                &self,
+                _connected: crate::connectivity::transport::ConnectedTransport<TestTcpSocket>,
+                _requested_url: url::Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                anyhow::bail!("unused")
+            }
+        }
+
         let peer = Arc::new(MockPeer {
             allow_punch: AtomicBool::new(false),
             registers: AtomicUsize::new(0),
@@ -1016,11 +1059,11 @@ mod tests {
         let service = CoreUdpHolePunchService::new(
             peer.clone(),
             Arc::new(ServiceHost(TestHost::default())),
-            Arc::new(MockStun::failing()),
+            Arc::new(ServiceStun),
             None,
             Arc::new(()),
             SocketContext::default(),
-            Arc::new(MockProtocol::default()),
+            Arc::new(ServiceProtocol),
         );
 
         // Disabled at startup -> no RPC registration; stop is a no-op.

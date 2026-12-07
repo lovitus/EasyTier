@@ -150,7 +150,7 @@ where
         let (mux_accepted_tx, mux_accepted_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
         let (control_tx, control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
         let (session_shutdown_tx, session_shutdown_rx) = watch::channel(false);
-        let recv_task = tokio::spawn(udp_session_layer_recv_task(
+        let recv_task = tokio::spawn(udp_session_layer_recv_task_with_gates(
             socket.clone(),
             sessions.clone(),
             classified_sessions.clone(),
@@ -519,8 +519,42 @@ fn move_pending_udp_session_sender(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn udp_session_layer_recv_task<S, R>(
+    socket: Arc<S>,
+    sessions: Arc<UdpSessionRegistry>,
+    classified_sessions: Arc<ClassifiedUdpSessionRegistry>,
+    classified_accepts: Arc<ClassifiedUdpSessionAccepts>,
+    pending_connects: Arc<PendingUdpSessionConnects>,
+    hole_punch_observers: Arc<UdpHolePunchObserverMap>,
+    mux_accepted: mpsc::Sender<UdpSession>,
+    control: mpsc::Sender<UdpSessionLayerControl>,
+    stun_responder: Arc<R>,
+    session_shutdown_tx: watch::Sender<bool>,
+    options: UdpSessionLayerOptions,
+) where
+    S: VirtualUdpSocket,
+    R: UdpSessionStunResponder<S>,
+{
+    udp_session_layer_recv_task_with_gates(
+        socket,
+        sessions,
+        classified_sessions,
+        classified_accepts,
+        pending_connects,
+        hole_punch_observers,
+        mux_accepted,
+        control,
+        stun_responder,
+        session_shutdown_tx,
+        UdpSessionLayerGates::from_options(options),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn udp_session_layer_recv_task_with_gates<S, R>(
     socket: Arc<S>,
     sessions: Arc<UdpSessionRegistry>,
     classified_sessions: Arc<ClassifiedUdpSessionRegistry>,
@@ -1294,6 +1328,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_gates_toggle_stun_and_v4_hole_punch_on_running_layer() {
+        use bytecodec::EncodeExt as _;
         use std::{
             collections::VecDeque, net::Ipv4Addr, sync::atomic::AtomicUsize, time::Duration,
         };

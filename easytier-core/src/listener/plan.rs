@@ -137,6 +137,7 @@ where
     prepare_listener_plan_with_posture(config, self_id, server_protocol, external_factory, None)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_listener_plan_with_posture<Accepted, TcpSocket: 'static>(
     config: Option<&ListenerRuntimeConfig>,
     self_id: uuid::Uuid,

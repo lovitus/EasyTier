@@ -5372,7 +5372,7 @@ mod tests {
             "compatibility-first|default_protocol=tcp"
         );
 
-        let mut next = pm.runtime_config_snapshot().as_ref().clone();
+        let mut next = pm.runtime_config.snapshot().as_ref().clone();
         let peer_snapshot = Arc::make_mut(&mut next.peer);
         peer_snapshot.flags.default_protocol = "quic".to_owned();
         pm.update_runtime_config(next).await.unwrap();
@@ -5381,7 +5381,7 @@ mod tests {
             "compatibility-first|default_protocol=quic"
         );
 
-        let mut stealth_next = pm.runtime_config_snapshot().as_ref().clone();
+        let mut stealth_next = pm.runtime_config.snapshot().as_ref().clone();
         let peer_snapshot = Arc::make_mut(&mut stealth_next.peer);
         peer_snapshot.flags.transport_priority = "auto".to_owned();
         peer_snapshot.flags.default_protocol = "udp".to_owned();

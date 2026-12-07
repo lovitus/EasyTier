@@ -322,7 +322,7 @@ impl QuicHy2PacketSink {
 impl Sink<ZCPacket> for QuicHy2PacketSink {
     type Error = TunnelError;
 
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         let mut any_pending = false;
         if let Some(shards) = this.hybrid_shards.as_mut() {
@@ -358,7 +358,7 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
         }
     }
 
-    fn start_send(mut self: Pin<&mut Self>, pkt: ZCPacket) -> Result<(), Self::Error> {
+    fn start_send(self: Pin<&mut Self>, pkt: ZCPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
         if this.hybrid_shards.is_some()
             && let Some(hdr) = pkt.peer_manager_header()
@@ -402,7 +402,7 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
         Pin::new(&mut this.framed_writer).start_send(pkt)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         let mut any_pending = Pin::new(&mut this.framed_writer)
             .poll_flush(cx)?
@@ -428,7 +428,7 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
         }
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         let mut any_pending = false;
         if !this.stream0_closed {
