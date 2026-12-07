@@ -38,7 +38,7 @@ const MIN_SAMPLE_PACKETS_FOR_LOSS_RATE: u64 = 32;
 const SEVERE_LOSS_RECOVERY_ACK_RATE: f64 = 0.65;
 const SEVERE_LOSS_TAPER_LOW_ACK_RATE: f64 = 0.45;
 const SEVERE_STEPDOWN_HOLD_DURATION: Duration = Duration::from_secs(2);
-const MIN_EFFECTIVE_SRTT: Duration = Duration::from_millis(1);
+const MIN_EFFECTIVE_SRTT: Duration = Duration::from_micros(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuicHy2Profile {

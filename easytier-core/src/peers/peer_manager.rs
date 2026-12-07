@@ -5360,9 +5360,7 @@ mod tests {
     #[tokio::test]
     async fn transport_priority_spec_includes_default_protocol_for_compatibility_preset() {
         let (packet_tx, _packet_rx) = crate::host::packet::host_packet_channel();
-        let mut runtime = crate::config::peers::PeerRuntimeSnapshot::default().runtime;
-        runtime.core.node.network_name = "spec-net".to_owned();
-        let mut config = PortablePeerManagerConfig::new(runtime.clone());
+        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("spec-net"));
         config.snapshot.flags.transport_priority = "compatibility-first".to_owned();
         config.snapshot.flags.default_protocol = "tcp".to_owned();
 

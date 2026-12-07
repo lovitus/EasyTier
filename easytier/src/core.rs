@@ -2649,6 +2649,8 @@ virtual_ip = "10.144.144.9/24"
 
         let mut cert_a_file = tempfile::NamedTempFile::new().unwrap();
         cert_a_file.write_all(cert_a.cert.pem().as_bytes()).unwrap();
+        let mut cert_b_file = tempfile::NamedTempFile::new().unwrap();
+        cert_b_file.write_all(cert_b.cert.pem().as_bytes()).unwrap();
         let mut key_a_file = tempfile::NamedTempFile::new().unwrap();
         key_a_file
             .write_all(cert_a.signing_key.serialize_pem().as_bytes())
@@ -2661,12 +2663,14 @@ virtual_ip = "10.144.144.9/24"
         let mut toml_file = tempfile::NamedTempFile::new().unwrap();
         writeln!(
             toml_file,
-            "network_name = \"split-cert-mesh\"\n[flags]\nstealth_key_path = {:?}\n",
+            "network_name = \"split-cert-mesh\"\n[flags]\nstealth_cert_path = {:?}\nstealth_key_path = {:?}\n",
+            cert_b_file.path().display().to_string(),
             key_a_file.path().display().to_string()
         )
         .unwrap();
 
-        // Split CLI (--stealth-cert-path) + TOML (stealth_key_path) must validate cleanly.
+        // CLI override (--stealth-cert-path cert_a) merges with TOML (stealth_key_path = key_a)
+        // before validate_flags/validate_stealth_cert_key_files runs.
         let matches = cli_command()
             .try_get_matches_from([
                 "easytier-core",
