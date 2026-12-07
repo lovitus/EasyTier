@@ -955,8 +955,12 @@ impl SocketListener for QuicHy2TunnelListener {
 
 impl Drop for QuicHy2TunnelListener {
     fn drop(&mut self) {
+        self.accept_task.take();
+        self.completed_rx.take();
         if let Some(endpoint) = self.endpoint.take() {
-            endpoint.close(0u32.into(), b"listener closed");
+            // Stop accepting new inbound handshakes without killing already-accepted tunnels;
+            // each accepted Tunnel retains its own Endpoint + Connection inside QuicHy2ConnGuard.
+            endpoint.set_server_config(None);
         }
     }
 }
@@ -2008,6 +2012,82 @@ mod tests {
             conn.close(0u32.into(), b"done");
             client_ep.close(0u32.into(), b"done");
             server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_listener_keeps_already_accepted_tunnel_alive() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut server_opts = QuicHy2Options::new("drop-listener-mesh", "drop-listener-secret");
+            server_opts.bind_device = false;
+            let mut listener =
+                QuicHy2TunnelListener::new("quic-hy2://127.0.0.1:0".parse().unwrap(), server_opts);
+            listener.listen().await.unwrap();
+            let dial_url = listener.local_url();
+
+            let mut client_opts = QuicHy2Options::new("drop-listener-mesh", "drop-listener-secret");
+            client_opts.bind_device = false;
+            let connector = QuicHy2TunnelConnector::new(dial_url.clone(), client_opts.clone());
+
+            let (server_res, client_res) =
+                tokio::join!(listener.accept(), connector.connect_tunnel());
+            let server_tunnel = server_res.unwrap();
+            // Immediately drop the listener as soon as accept() completes; existing tunnels must stay alive.
+            drop(listener);
+            let client_tunnel = client_res.unwrap();
+
+            let (mut s_rx, mut s_tx) = server_tunnel.split();
+            let (mut c_rx, mut c_tx) = client_tunnel.split();
+
+            c_tx.send(make_test_packet(b"c2s-after-drop-1", PacketType::Control))
+                .await
+                .unwrap();
+            c_tx.send(make_test_packet(b"c2s-after-drop-2", PacketType::Data))
+                .await
+                .unwrap();
+            c_tx.flush().await.unwrap();
+
+            assert_eq!(
+                s_rx.next().await.unwrap().unwrap().payload(),
+                b"c2s-after-drop-1"
+            );
+            assert_eq!(
+                s_rx.next().await.unwrap().unwrap().payload(),
+                b"c2s-after-drop-2"
+            );
+
+            s_tx.send(make_test_packet(b"s2c-after-drop-1", PacketType::Data))
+                .await
+                .unwrap();
+            s_tx.send(make_test_packet(b"s2c-after-drop-2", PacketType::Control))
+                .await
+                .unwrap();
+            s_tx.flush().await.unwrap();
+
+            assert_eq!(
+                c_rx.next().await.unwrap().unwrap().payload(),
+                b"s2c-after-drop-1"
+            );
+            assert_eq!(
+                c_rx.next().await.unwrap().unwrap().payload(),
+                b"s2c-after-drop-2"
+            );
+
+            let post_drop_connector = QuicHy2TunnelConnector::new(dial_url, client_opts);
+            let post_drop_attempt = tokio::time::timeout(
+                Duration::from_millis(200),
+                post_drop_connector.connect_tunnel(),
+            )
+            .await;
+            assert!(
+                !matches!(post_drop_attempt, Ok(Ok(_))),
+                "post-drop dial must not succeed after listener stops accepting new connections"
+            );
+
+            c_tx.close().await.unwrap();
+            s_tx.close().await.unwrap();
         })
         .await
         .unwrap();
