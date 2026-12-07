@@ -2031,17 +2031,23 @@ mod tests {
             client_opts.bind_device = false;
             let connector = QuicHy2TunnelConnector::new(dial_url.clone(), client_opts.clone());
 
-            let (server_res, client_res) =
-                tokio::join!(listener.accept(), connector.connect_tunnel());
+            let (server_res, client_res) = tokio::join!(
+                async {
+                    let accepted = listener.accept().await;
+                    // Immediately drop the listener as soon as accept() completes (even before
+                    // connect_tunnel finishes reading the auth reply); existing tunnels must stay alive.
+                    drop(listener);
+                    accepted
+                },
+                connector.connect_tunnel()
+            );
             let server_tunnel = server_res.unwrap();
-            // Immediately drop the listener as soon as accept() completes; existing tunnels must stay alive.
-            drop(listener);
             let client_tunnel = client_res.unwrap();
 
             let (mut s_rx, mut s_tx) = server_tunnel.split();
             let (mut c_rx, mut c_tx) = client_tunnel.split();
 
-            c_tx.send(make_test_packet(b"c2s-after-drop-1", PacketType::Control))
+            c_tx.send(make_test_packet(b"c2s-after-drop-1", PacketType::Ping))
                 .await
                 .unwrap();
             c_tx.send(make_test_packet(b"c2s-after-drop-2", PacketType::Data))
@@ -2061,7 +2067,7 @@ mod tests {
             s_tx.send(make_test_packet(b"s2c-after-drop-1", PacketType::Data))
                 .await
                 .unwrap();
-            s_tx.send(make_test_packet(b"s2c-after-drop-2", PacketType::Control))
+            s_tx.send(make_test_packet(b"s2c-after-drop-2", PacketType::Pong))
                 .await
                 .unwrap();
             s_tx.flush().await.unwrap();
