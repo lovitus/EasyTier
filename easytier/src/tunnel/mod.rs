@@ -172,53 +172,85 @@ pub fn supported_endpoint_schemes() -> Vec<String> {
 /// - `StealthFirst` (`auto`, `stealth-first`, `speed-first`, or CSV `quic-hy2`-only): binds
 ///   only `quic-hy2://<ip>:<port+4>` (or `:0` when `addr.port() == 0`) with zero unmasked
 ///   vanilla listeners (falling back to `IpScheme::VARIANTS` only when compiled without `quic`).
+///   Returns an error if `port + offset` overflows `u16`.
 /// - `Compatibility` (`compatibility-first`): expands `IpScheme::VARIANTS` plus `quic-hy2`
 ///   (`+4`) when compiled with `quic`.
 /// - Explicit CSV scheme list (e.g. `quic-hy2,tcp`): expands only the listed supported schemes.
+pub fn try_expand_default_listeners(
+    addr: SocketAddr,
+    priority: &easytier_core::connectivity::transport_priority::TransportPriority,
+) -> anyhow::Result<Vec<String>> {
+    let dynamic = addr.port() == 0;
+    let supported = supported_endpoint_schemes();
+    let format_scheme = |scheme: &str| -> anyhow::Result<Option<String>> {
+        if !supported.iter().any(|s| s.eq_ignore_ascii_case(scheme)) {
+            return Ok(None);
+        }
+        let Some(offset) = easytier_core::connectivity::protocol::protocol_port_offset(scheme)
+        else {
+            return Ok(None);
+        };
+        let mut target = addr;
+        if !dynamic {
+            let port = addr.port().checked_add(offset).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "listener port {} + offset {} for '{}' overflows u16",
+                    addr.port(),
+                    offset,
+                    scheme
+                )
+            })?;
+            target.set_port(port);
+        }
+        Ok(Some(format!(
+            "{}://{}",
+            scheme.to_ascii_lowercase(),
+            target
+        )))
+    };
+
+    if priority.is_stealth_first() {
+        if supported.iter().any(|s| s.eq_ignore_ascii_case("quic-hy2")) {
+            let hy2 = format_scheme("quic-hy2")?
+                .ok_or_else(|| anyhow::anyhow!("missing quic-hy2 protocol metadata"))?;
+            return Ok(vec![hy2]);
+        }
+        let mut urls = Vec::new();
+        for proto in IpScheme::VARIANTS {
+            if let Some(url) = format_scheme(proto.into())? {
+                urls.push(url);
+            }
+        }
+        return Ok(urls);
+    }
+
+    if priority.is_compatibility_preset() {
+        let mut urls = Vec::new();
+        for proto in IpScheme::VARIANTS {
+            if let Some(url) = format_scheme(proto.into())? {
+                urls.push(url);
+            }
+        }
+        if let Some(hy2) = format_scheme("quic-hy2")? {
+            urls.push(hy2);
+        }
+        return Ok(urls);
+    }
+
+    let mut urls = Vec::new();
+    for scheme in priority.ordered_ranks() {
+        if let Some(url) = format_scheme(scheme)? {
+            urls.push(url);
+        }
+    }
+    Ok(urls)
+}
+
 pub fn expand_default_listeners(
     addr: SocketAddr,
     priority: &easytier_core::connectivity::transport_priority::TransportPriority,
 ) -> Vec<String> {
-    let dynamic = addr.port() == 0;
-    let supported = supported_endpoint_schemes();
-    let format_scheme = |scheme: &str| -> Option<String> {
-        if !supported.iter().any(|s| s.eq_ignore_ascii_case(scheme)) {
-            return None;
-        }
-        let offset = easytier_core::connectivity::protocol::protocol_port_offset(scheme)?;
-        let mut target = addr;
-        if !dynamic {
-            target.set_port(addr.port().checked_add(offset)?);
-        }
-        Some(format!("{}://{}", scheme.to_ascii_lowercase(), target))
-    };
-
-    if priority.is_stealth_first() {
-        if let Some(hy2) = format_scheme("quic-hy2") {
-            return vec![hy2];
-        }
-        return IpScheme::VARIANTS
-            .iter()
-            .filter_map(|proto| format_scheme(proto.into()))
-            .collect();
-    }
-
-    if priority.is_compatibility_preset() {
-        let mut urls: Vec<String> = IpScheme::VARIANTS
-            .iter()
-            .filter_map(|proto| format_scheme(proto.into()))
-            .collect();
-        if let Some(hy2) = format_scheme("quic-hy2") {
-            urls.push(hy2);
-        }
-        return urls;
-    }
-
-    priority
-        .ordered_ranks()
-        .iter()
-        .filter_map(|scheme| format_scheme(scheme))
-        .collect()
+    try_expand_default_listeners(addr, priority).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, EnumString, From, TryInto)]
@@ -251,5 +283,22 @@ impl TryFrom<&url::Url> for TunnelScheme {
                     .map_err(|_| Error::InvalidUrl(value.to_string()))?,
             ))
         })
+    }
+}
+
+#[cfg(all(test, feature = "quic"))]
+mod tests {
+    use super::*;
+    use easytier_core::connectivity::transport_priority::TransportPriority;
+
+    #[test]
+    fn try_expand_default_listeners_errors_on_port_overflow_without_unmasked_fallback() {
+        for port in 65532..=65535 {
+            let addr = SocketAddr::new("0.0.0.0".parse().unwrap(), port);
+            assert!(
+                try_expand_default_listeners(addr, &TransportPriority::auto()).is_err(),
+                "stealth-first port {port} + 4 must error rather than falling back to tcp/udp"
+            );
+        }
     }
 }

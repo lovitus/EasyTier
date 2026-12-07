@@ -342,7 +342,8 @@ function normalizeUint64ForInput(v: bigint | number | string | null | undefined)
 }
 
 function normalizeNumberForInput(v: number | string | null | undefined): number | null {
-  if (v == null) return null
+  if (v == null || (typeof v === 'string' && v.trim() === '')) return null
+  if (typeof v !== 'number' && typeof v !== 'string') return null
   const n = Number(v)
   return Number.isFinite(n) ? n : null
 }

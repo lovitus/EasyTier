@@ -2,7 +2,10 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::Context as _;
@@ -120,6 +123,7 @@ where
     server: Arc<CoreUdpHolePunchEndpoint<H, P>>,
     client: CoreUdpHolePunchConnector<H, P>,
     peer_source: Arc<P>,
+    started: AtomicBool,
 }
 
 impl<H, P> CoreUdpHolePunchService<H, P>
@@ -175,6 +179,7 @@ where
             ),
             client,
             peer_source,
+            started: AtomicBool::new(false),
         }
     }
 
@@ -182,8 +187,23 @@ where
         self.server.set_enabled(enabled);
     }
 
+    pub(crate) async fn reconcile_server(&self, enabled: bool) {
+        self.server.set_enabled(enabled);
+        if self.started.load(Ordering::Acquire) {
+            if enabled {
+                self.server.start().await;
+            } else {
+                self.server.begin_stop();
+                self.server.stop().await;
+            }
+        }
+    }
+
     pub(crate) async fn start(&self) -> anyhow::Result<()> {
         if !self.peer_source.allows_udp_hole_punch() {
+            return Ok(());
+        }
+        if self.started.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
 
@@ -195,11 +215,20 @@ where
     }
 
     pub(crate) async fn stop(&self) {
+        if !self.started.swap(false, Ordering::AcqRel) {
+            return;
+        }
+
         self.client.stop().await;
         self.server.begin_stop();
         self.peer_source
             .unregister_rpc_service(UdpHolePunchRpcServer::new(Arc::downgrade(&self.server)));
         self.server.stop().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
     }
 }
 
@@ -800,5 +829,221 @@ mod tests {
             Some("local address is easytier-managed ipv6")
         );
         assert_eq!(managed_local_addr_error(managed_ipv6, false, false), None);
+    }
+
+    #[tokio::test]
+    async fn core_udp_hole_punch_service_guards_duplicate_start_and_unregisters_on_stop() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::{
+            config::P2pPolicyFlags,
+            connectivity::{
+                hole_punch::udp::UdpPunchCandidate,
+                manual::{ManualConnectorHost, ManualInterfaceAddrs},
+            },
+            foundation::task::ExternalTaskSignal,
+            host::testkit::{TestHost, TestTcpSocket, TestUdpSocket},
+            peers::PeerConnectionOrigin,
+            proto::{
+                peer_rpc::{GetIpListResponse, UdpHolePunchRpc},
+                rpc_types::{controller::BaseController, handler::Handler},
+            },
+            socket::udp::PreferredIpv6Source,
+            tunnel::Tunnel,
+        };
+
+        struct ServiceHost(TestHost);
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for ServiceHost {
+            type Socket = TestUdpSocket;
+
+            async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                self.0.bind_udp(options).await
+            }
+        }
+
+        #[async_trait]
+        impl UdpSessionStunResponder<TestUdpSocket> for ServiceHost {}
+
+        #[async_trait]
+        impl crate::socket::tcp::VirtualTcpSocketFactory for ServiceHost {
+            type Socket = TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                self.0.connect_tcp(options).await
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for ServiceHost {
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                Ok("127.0.0.1:0".parse().unwrap())
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                Ok(ManualInterfaceAddrs {
+                    interface_ipv4s: Vec::new(),
+                    interface_ipv6s: Vec::new(),
+                    public_ipv6: None,
+                })
+            }
+        }
+
+        #[async_trait]
+        impl DirectConnectorHost for ServiceHost {
+            async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
+                GetIpListResponse::default()
+            }
+
+            fn mapped_listeners(&self) -> Vec<url::Url> {
+                Vec::new()
+            }
+
+            fn is_local_ip(&self, _ip: &IpAddr) -> bool {
+                false
+            }
+
+            async fn preferred_ipv6_source(
+                &self,
+                _ip: Ipv6Addr,
+                _context: SocketContext,
+            ) -> Option<PreferredIpv6Source> {
+                None
+            }
+        }
+
+        struct MockPeer {
+            allow_punch: AtomicBool,
+            registers: AtomicUsize,
+            unregisters: AtomicUsize,
+            signal: Arc<ExternalTaskSignal>,
+        }
+
+        #[async_trait]
+        impl UdpHolePunchPeerSource for MockPeer {
+            fn local_peer_id(&self) -> crate::config::PeerId {
+                1
+            }
+
+            fn p2p_policy_flags(&self) -> P2pPolicyFlags {
+                P2pPolicyFlags {
+                    disable_udp_hole_punching: !self.allow_punch.load(Ordering::Acquire),
+                    ..Default::default()
+                }
+            }
+
+            async fn candidates(&self) -> Vec<UdpPunchCandidate> {
+                Vec::new()
+            }
+
+            fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+                self.signal.clone()
+            }
+
+            fn is_local_virtual_ip(&self, _ip: &IpAddr) -> bool {
+                false
+            }
+
+            async fn is_easytier_managed_ipv6(&self, _ip: &Ipv6Addr) -> bool {
+                false
+            }
+        }
+
+        #[async_trait]
+        impl HolePunchTunnelSink for MockPeer {
+            async fn add_client_tunnel(
+                &self,
+                _tunnel: Box<dyn Tunnel>,
+                _origin: PeerConnectionOrigin,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn add_server_tunnel(
+                &self,
+                _tunnel: Box<dyn Tunnel>,
+                _origin: PeerConnectionOrigin,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl UdpHolePunchRpcSource for MockPeer {
+            fn local_peer_id(&self) -> crate::config::PeerId {
+                1
+            }
+
+            fn rpc_stub(
+                &self,
+                _dst_peer_id: crate::config::PeerId,
+            ) -> Box<dyn UdpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static>
+            {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl HolePunchRpcRegistry for MockPeer {
+            fn register_rpc_service<H>(&self, _service: H)
+            where
+                H: Handler<Controller = BaseController>,
+            {
+                self.registers.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn unregister_rpc_service<H>(&self, _service: H)
+            where
+                H: Handler<Controller = BaseController>,
+            {
+                self.unregisters.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let peer = Arc::new(MockPeer {
+            allow_punch: AtomicBool::new(false),
+            registers: AtomicUsize::new(0),
+            unregisters: AtomicUsize::new(0),
+            signal: Arc::new(ExternalTaskSignal::new()),
+        });
+        let service = CoreUdpHolePunchService::new(
+            peer.clone(),
+            Arc::new(ServiceHost(TestHost::default())),
+            Arc::new(MockStun::failing()),
+            None,
+            Arc::new(()),
+            SocketContext::default(),
+            Arc::new(MockProtocol::default()),
+        );
+
+        // Disabled at startup -> no RPC registration; stop is a no-op.
+        service.start().await.unwrap();
+        assert_eq!(peer.registers.load(Ordering::SeqCst), 0);
+        service.stop().await;
+        assert_eq!(peer.unregisters.load(Ordering::SeqCst), 0);
+
+        // Enable and call start twice -> registers RPC exactly once.
+        peer.allow_punch.store(true, Ordering::Release);
+        service.start().await.unwrap();
+        service.start().await.unwrap();
+        assert_eq!(peer.registers.load(Ordering::SeqCst), 1);
+
+        // Stop twice -> unregisters RPC exactly once.
+        service.stop().await;
+        service.stop().await;
+        assert_eq!(peer.unregisters.load(Ordering::SeqCst), 1);
+
+        // Re-enable -> registers again cleanly.
+        service.start().await.unwrap();
+        assert_eq!(peer.registers.load(Ordering::SeqCst), 2);
+        service.stop().await;
+        assert_eq!(peer.unregisters.load(Ordering::SeqCst), 2);
     }
 }

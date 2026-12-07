@@ -141,6 +141,9 @@ core_clap:
   quic_rx_mbps:
     en: "advertised maximum quic-hy2 receive rate in Mbps communicated to peers during mutual handshake to bound remote Brutal senders (0 means unlimited)"
     zh-CN: "在双向握手中向对端通告的 quic-hy2 最大接收速率（Mbps），用于限制远端 Brutal 发送速率（0 表示不限制）"
+  quic_hy2_profile:
+    en: "quic-hy2 transport optimization profile: '' / 'auto' / 'jitter-bbr' (default, reordering-tolerant BBR + 1200..PMTU DPLPMTUD), 'baseline' (legacy defaults), 'jitter-bbr-fixed-mtu' (pinned upper-bound MTU), 'jitter-cubic', 'jitter-brutal', or 'hybrid-stream' (TCP flows on 8 sharded reliable uni-streams, UDP/FEC on QUIC DATAGRAM)"
+    zh-CN: "quic-hy2 传输优化配置档位：'' / 'auto' / 'jitter-bbr'（默认，抗乱序 BBR 与 1200..PMTU 探测）、'baseline'（原始默认参数）、'jitter-bbr-fixed-mtu'（固定上限 MTU）、'jitter-cubic'、'jitter-brutal' 或 'hybrid-stream'（TCP 流走 8 分片可靠单向流，UDP/FEC 走 QUIC DATAGRAM）"
   enable_encryption:
     en: "encrypt traffic between peers (enabled by default); peers must use the same setting"
     zh-CN: "加密对等节点之间的流量（默认启用）；各节点的设置必须一致"

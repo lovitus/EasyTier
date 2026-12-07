@@ -3,7 +3,10 @@ pub mod stealth_udp;
 pub mod tls;
 
 use std::{
+    collections::VecDeque,
     fmt,
+    future::Future,
+    hash::{Hash as _, Hasher as _},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     pin::Pin,
@@ -20,7 +23,7 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use easytier_core::{
     connectivity::protocol::raw::TunnelDialer,
-    packet::{PEER_MANAGER_HEADER_SIZE, ZCPacket, ZCPacketType},
+    packet::{FlowKey, PEER_MANAGER_HEADER_SIZE, PacketType, ZCPacket, ZCPacketType},
     socket::{ListenerConnectionCounter, SocketContext, SocketListener},
     tunnel::{
         Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
@@ -28,7 +31,10 @@ use easytier_core::{
         wrapper::TunnelWrapper,
     },
 };
-use futures::{Sink, StreamExt, stream};
+use futures::{
+    Sink, Stream, StreamExt,
+    stream::{self, FuturesUnordered, SelectAll},
+};
 use quinn::{
     Connection, ConnectionError, Endpoint, Incoming, RecvStream, SendStream, default_runtime,
 };
@@ -50,7 +56,7 @@ use crate::{
 
 use self::{
     brutal::{
-        BrutalSharedState, build_endpoint_config, build_hy2_transport_config,
+        BrutalSharedState, QuicHy2Profile, build_endpoint_config, build_hy2_transport_config,
         mbps_to_bytes_per_sec, resolve_mbps_param,
     },
     stealth_udp::{
@@ -67,8 +73,11 @@ pub const QUIC_HY2_SCHEME: &str = "quic-hy2";
 pub const QUIC_HY2_PORT_OFFSET: u16 = 4;
 pub const QUIC_HY2_DEFAULT_PORT: u16 = 11010 + QUIC_HY2_PORT_OFFSET;
 pub const QUIC_HY2_MAX_FRAME_SIZE: usize = 65_536;
+pub const ET_DATA_STREAM_MAGIC: u8 = 0x54;
+pub const HYBRID_TCP_SHARD_COUNT: usize = 8;
 const QUIC_HY2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIC_HY2_MAX_CONCURRENT_HANDSHAKES: usize = 64;
+const HYBRID_SHARD_MAX_OPENING_QUEUE: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct QuicHy2Options {
@@ -81,10 +90,12 @@ pub struct QuicHy2Options {
     pub stealth_first: bool,
     pub quic_tx_mbps: u32,
     pub quic_rx_mbps: u32,
+    pub quic_hy2_profile: String,
     pub bind_device: bool,
     pub enable_ipv6: bool,
     pub socket_context: SocketContext,
     pub need_protect: bool,
+    pub active_conns: Option<Arc<AtomicUsize>>,
 }
 
 impl QuicHy2Options {
@@ -99,10 +110,12 @@ impl QuicHy2Options {
             stealth_first: true,
             quic_tx_mbps: 0,
             quic_rx_mbps: 0,
+            quic_hy2_profile: String::new(),
             bind_device: true,
             enable_ipv6: true,
             socket_context: SocketContext::default(),
             need_protect: true,
+            active_conns: None,
         }
     }
 
@@ -127,22 +140,42 @@ impl QuicHy2Options {
             stealth_first,
             quic_tx_mbps: flags.quic_tx_mbps,
             quic_rx_mbps: flags.quic_rx_mbps,
+            quic_hy2_profile: flags.quic_hy2_profile.clone(),
             bind_device: flags.bind_device,
             enable_ipv6: flags.enable_ipv6,
             socket_context,
             need_protect: true,
+            active_conns: None,
         }
+    }
+
+    pub fn with_active_conns(mut self, active_conns: Arc<AtomicUsize>) -> Self {
+        self.active_conns = Some(active_conns);
+        self
     }
 }
 
 fn apply_stealth_mode_query(url: &mut url::Url, stealth_mode: StealthMode) {
-    if stealth_mode == StealthMode::Salamander
-        && !url
-            .query_pairs()
-            .any(|(k, _)| k.eq_ignore_ascii_case("stealth"))
-    {
-        url.query_pairs_mut().append_pair("stealth", "salamander");
+    if stealth_mode != StealthMode::Salamander {
+        return;
     }
+    let has_non_empty_stealth = url
+        .query_pairs()
+        .any(|(k, v)| k.eq_ignore_ascii_case("stealth") && !v.trim().is_empty());
+    if has_non_empty_stealth {
+        return;
+    }
+    let preserved: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("stealth"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut pairs = url.query_pairs_mut();
+    pairs.clear();
+    for (k, v) in preserved {
+        pairs.append_pair(&k, &v);
+    }
+    pairs.append_pair("stealth", "salamander");
 }
 
 struct QuicHy2ConnGuard {
@@ -176,21 +209,112 @@ impl Drop for QuicHy2ConnGuard {
     }
 }
 
+type OpenShardFut = Pin<Box<dyn Future<Output = Result<SendStream, TunnelError>> + Send>>;
+
+enum HybridShard {
+    Unopened,
+    Opening {
+        fut: OpenShardFut,
+        pending: VecDeque<ZCPacket>,
+    },
+    Ready(FramedWriter<SendStream, TcpZCPacketToBytes>),
+    Closed,
+}
+
+#[inline]
+fn hybrid_shard_index(flow_key: &FlowKey) -> usize {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    flow_key.hash(&mut hasher);
+    (hasher.finish() as usize) % HYBRID_TCP_SHARD_COUNT
+}
+
+fn poll_opening_shard(
+    shard: &mut HybridShard,
+    guard: &Arc<QuicHy2ConnGuard>,
+    cx: &mut Context<'_>,
+) -> Poll<Result<(), TunnelError>> {
+    let HybridShard::Opening { fut, pending } = shard else {
+        return Poll::Ready(Ok(()));
+    };
+    match fut.as_mut().poll(cx) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(Ok(send)) => {
+            let mut writer =
+                FramedWriter::new_with_associate_data(send, Some(Box::new(guard.clone())));
+            for pkt in pending.drain(..) {
+                Pin::new(&mut writer).start_send(pkt)?;
+            }
+            *shard = HybridShard::Ready(writer);
+            Poll::Ready(Ok(()))
+        }
+        Poll::Ready(Err(err)) => {
+            *shard = HybridShard::Closed;
+            Poll::Ready(Err(err))
+        }
+    }
+}
+
 struct QuicHy2PacketSink {
     framed_writer: FramedWriter<SendStream, TcpZCPacketToBytes>,
+    stream0_closed: bool,
     conn: Connection,
     _guard: Arc<QuicHy2ConnGuard>,
+    hybrid_shards: Option<[HybridShard; HYBRID_TCP_SHARD_COUNT]>,
 }
 
 impl QuicHy2PacketSink {
-    fn new(send: SendStream, conn: Connection, guard: Arc<QuicHy2ConnGuard>) -> Self {
+    fn new(
+        send: SendStream,
+        conn: Connection,
+        guard: Arc<QuicHy2ConnGuard>,
+        profile: QuicHy2Profile,
+    ) -> Self {
+        let hybrid_shards = profile
+            .is_hybrid_stream()
+            .then(|| std::array::from_fn(|_| HybridShard::Unopened));
         Self {
             framed_writer: FramedWriter::new_with_associate_data(
                 send,
                 Some(Box::new(guard.clone())),
             ),
+            stream0_closed: false,
             conn,
             _guard: guard,
+            hybrid_shards,
+        }
+    }
+
+    fn send_on_hybrid_shard(&mut self, idx: usize, pkt: ZCPacket) -> Result<(), TunnelError> {
+        let Some(shards) = self.hybrid_shards.as_mut() else {
+            return Pin::new(&mut self.framed_writer).start_send(pkt);
+        };
+        let shard = &mut shards[idx];
+        match shard {
+            HybridShard::Unopened => {
+                let conn = self.conn.clone();
+                let fut: OpenShardFut = Box::pin(async move {
+                    let mut send = conn.open_uni().await.map_err(|err| {
+                        anyhow::Error::new(err).context("quic-hy2 hybrid-stream open_uni failed")
+                    })?;
+                    send.write_all(&[ET_DATA_STREAM_MAGIC])
+                        .await
+                        .map_err(|err| {
+                            anyhow::Error::new(err)
+                                .context("quic-hy2 hybrid-stream magic write failed")
+                        })?;
+                    Ok(send)
+                });
+                let mut pending = VecDeque::with_capacity(4);
+                pending.push_back(pkt);
+                *shard = HybridShard::Opening { fut, pending };
+                Ok(())
+            }
+            HybridShard::Opening { pending, .. } => {
+                pending.push_back(pkt);
+                Ok(())
+            }
+            HybridShard::Ready(writer) => Pin::new(writer).start_send(pkt),
+            HybridShard::Closed => Err(TunnelError::Shutdown),
         }
     }
 }
@@ -199,16 +323,59 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
     type Error = TunnelError;
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Pin::new(&mut self.framed_writer).poll_ready(cx)
+        let this = self.get_mut();
+        let mut any_pending = false;
+        if let Some(shards) = this.hybrid_shards.as_mut() {
+            for shard in shards.iter_mut() {
+                if matches!(shard, HybridShard::Opening { .. }) {
+                    let _ = poll_opening_shard(shard, &this._guard, cx)?;
+                }
+                match shard {
+                    HybridShard::Opening { pending, .. } => {
+                        if pending.len() >= HYBRID_SHARD_MAX_OPENING_QUEUE {
+                            any_pending = true;
+                        }
+                    }
+                    HybridShard::Ready(writer) => {
+                        if Pin::new(writer).poll_ready(cx)?.is_pending() {
+                            any_pending = true;
+                        }
+                    }
+                    HybridShard::Unopened | HybridShard::Closed => {}
+                }
+            }
+        }
+        if Pin::new(&mut this.framed_writer)
+            .poll_ready(cx)?
+            .is_pending()
+        {
+            any_pending = true;
+        }
+        if any_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
     }
 
     fn start_send(mut self: Pin<&mut Self>, pkt: ZCPacket) -> Result<(), Self::Error> {
+        let this = self.get_mut();
+        if this.hybrid_shards.is_some()
+            && let Some(hdr) = pkt.peer_manager_header()
+            && hdr.packet_type == PacketType::Data as u8
+            && let Some(flow_key) = pkt.flow_key()
+            && flow_key.protocol == 6
+        {
+            let idx = hybrid_shard_index(&flow_key);
+            return this.send_on_hybrid_shard(idx, pkt);
+        }
+
         if pkt.is_lossy() {
-            let max_dgram = self.conn.max_datagram_size().unwrap_or(0);
+            let max_dgram = this.conn.max_datagram_size().unwrap_or(0);
             let dummy_len = PEER_MANAGER_HEADER_SIZE + pkt.payload_len();
             if dummy_len <= max_dgram {
                 let dgram_bytes = pkt.convert_type(ZCPacketType::DummyTunnel).into_bytes();
-                match self.conn.send_datagram(dgram_bytes.clone()) {
+                match this.conn.send_datagram(dgram_bytes.clone()) {
                     Ok(()) => return Ok(()),
                     Err(
                         quinn::SendDatagramError::TooLarge
@@ -216,11 +383,12 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
                         | quinn::SendDatagramError::Disabled,
                     ) => {
                         // Concurrent PMTU shrink: seamlessly fall back to reliable Stream 0.
-                        let fallback_pkt = ZCPacket::new_from_buf(
-                            BytesMut::from(dgram_bytes.as_ref()),
-                            ZCPacketType::DummyTunnel,
-                        );
-                        return Pin::new(&mut self.framed_writer).start_send(fallback_pkt);
+                        let fallback_buf = dgram_bytes
+                            .try_into_mut()
+                            .unwrap_or_else(|b| BytesMut::from(b.as_ref()));
+                        let fallback_pkt =
+                            ZCPacket::new_from_buf(fallback_buf, ZCPacketType::DummyTunnel);
+                        return Pin::new(&mut this.framed_writer).start_send(fallback_pkt);
                     }
                     Err(quinn::SendDatagramError::ConnectionLost(err)) => {
                         return Err(anyhow::Error::new(err)
@@ -231,87 +399,251 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
             }
         }
 
-        Pin::new(&mut self.framed_writer).start_send(pkt)
+        Pin::new(&mut this.framed_writer).start_send(pkt)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Pin::new(&mut self.framed_writer).poll_flush(cx)
+        let this = self.get_mut();
+        let mut any_pending = Pin::new(&mut this.framed_writer)
+            .poll_flush(cx)?
+            .is_pending();
+        if let Some(shards) = this.hybrid_shards.as_mut() {
+            for shard in shards.iter_mut() {
+                if matches!(shard, HybridShard::Opening { .. })
+                    && poll_opening_shard(shard, &this._guard, cx)?.is_pending()
+                {
+                    any_pending = true;
+                }
+                if let HybridShard::Ready(writer) = shard
+                    && Pin::new(writer).poll_flush(cx)?.is_pending()
+                {
+                    any_pending = true;
+                }
+            }
+        }
+        if any_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let res = Pin::new(&mut self.framed_writer).poll_close(cx);
-        if res.is_ready() {
-            self.conn.close(0u32.into(), b"done");
+        let this = self.get_mut();
+        let mut any_pending = false;
+        if !this.stream0_closed {
+            if Pin::new(&mut this.framed_writer)
+                .poll_close(cx)?
+                .is_pending()
+            {
+                any_pending = true;
+            } else {
+                this.stream0_closed = true;
+            }
         }
-        res
+        if let Some(shards) = this.hybrid_shards.as_mut() {
+            for shard in shards.iter_mut() {
+                if let HybridShard::Opening { pending, .. } = shard {
+                    if pending.is_empty() {
+                        *shard = HybridShard::Closed;
+                    } else if poll_opening_shard(shard, &this._guard, cx)?.is_pending() {
+                        any_pending = true;
+                    }
+                }
+                if let HybridShard::Ready(writer) = shard {
+                    if Pin::new(writer).poll_close(cx)?.is_pending() {
+                        any_pending = true;
+                    } else {
+                        *shard = HybridShard::Closed;
+                    }
+                }
+            }
+        }
+        if any_pending {
+            return Poll::Pending;
+        }
+        this.conn.close(0u32.into(), b"done");
+        Poll::Ready(Ok(()))
     }
+}
+
+struct HybridShardStream(FramedReader<RecvStream>);
+
+impl Stream for HybridShardStream {
+    type Item = ZCPacket;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.0).poll_next(cx) {
+            Poll::Ready(Some(Ok(pkt))) => Poll::Ready(Some(pkt)),
+            Poll::Ready(Some(Err(err))) => {
+                tracing::debug!(
+                    ?err,
+                    "quic-hy2 hybrid-stream shard read error; dropping shard"
+                );
+                Poll::Ready(None)
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+enum AcceptedUniHeader {
+    Control(RecvStream),
+    Data(FramedReader<RecvStream>),
+    Ignore,
+}
+
+async fn read_hybrid_uni_header(mut recv: RecvStream) -> AcceptedUniHeader {
+    let mut tag = [0u8; 1];
+    match recv.read_exact(&mut tag).await {
+        Ok(()) if tag[0] == tls::H3_STREAM_TYPE_CONTROL => AcceptedUniHeader::Control(recv),
+        Ok(()) if tag[0] == ET_DATA_STREAM_MAGIC => {
+            AcceptedUniHeader::Data(FramedReader::new(recv, QUIC_HY2_MAX_FRAME_SIZE))
+        }
+        Ok(_) => {
+            let _ = recv.stop(0u32.into());
+            AcceptedUniHeader::Ignore
+        }
+        Err(_) => AcceptedUniHeader::Ignore,
+    }
+}
+
+async fn drain_h3_control_stream(mut recv: RecvStream) -> RecvStream {
+    let mut buf = [0u8; 256];
+    loop {
+        match recv.read(&mut buf).await {
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => return recv,
+        }
+    }
+}
+
+struct HybridStreamState {
+    framed_reader: FramedReader<RecvStream>,
+    conn: Connection,
+    _guard: Arc<QuicHy2ConnGuard>,
+    enable_hybrid_uni: bool,
+    uni_header_futs: FuturesUnordered<Pin<Box<dyn Future<Output = AcceptedUniHeader> + Send>>>,
+    control_drains: FuturesUnordered<Pin<Box<dyn Future<Output = RecvStream> + Send>>>,
+    retained_ctrl_streams: Vec<RecvStream>,
+    shard_readers: SelectAll<HybridShardStream>,
+    terminated: bool,
 }
 
 fn build_hybrid_packet_stream(
     recv: RecvStream,
     conn: Connection,
     guard: Arc<QuicHy2ConnGuard>,
+    profile: QuicHy2Profile,
 ) -> Pin<Box<dyn ZCPacketStream>> {
     let framed_reader = FramedReader::new_with_associate_data(
         recv,
         QUIC_HY2_MAX_FRAME_SIZE,
         Some(Box::new(guard.clone())),
     );
+    let initial_state = HybridStreamState {
+        framed_reader,
+        conn,
+        _guard: guard,
+        enable_hybrid_uni: profile.is_hybrid_stream(),
+        uni_header_futs: FuturesUnordered::new(),
+        control_drains: FuturesUnordered::new(),
+        retained_ctrl_streams: Vec::new(),
+        shard_readers: SelectAll::new(),
+        terminated: false,
+    };
 
-    let stream = stream::unfold(
-        (framed_reader, conn, guard, false),
-        |(mut framed_reader, conn, guard, mut terminated)| async move {
-            if terminated {
-                return None;
-            }
-            loop {
-                tokio::select! {
-                    stream_item = framed_reader.next() => {
-                        match stream_item {
-                            Some(Ok(pkt)) => {
-                                return Some((Ok(pkt), (framed_reader, conn, guard, false)));
-                            }
-                            Some(Err(err)) => {
-                                terminated = true;
-                                return Some((Err(err), (framed_reader, conn, guard, terminated)));
-                            }
-                            None => {
-                                return None;
-                            }
+    let stream = stream::unfold(initial_state, |mut state| async move {
+        if state.terminated {
+            return None;
+        }
+        loop {
+            tokio::select! {
+                stream_item = state.framed_reader.next() => {
+                    match stream_item {
+                        Some(Ok(pkt)) => {
+                            return Some((Ok(pkt), state));
                         }
-                    }
-                    dgram_res = conn.read_datagram() => {
-                        match dgram_res {
-                            Ok(dgram) => {
-                                if dgram.len() < PEER_MANAGER_HEADER_SIZE {
-                                    tracing::debug!(len = dgram.len(), "drop undersized quic-hy2 datagram");
-                                    continue;
-                                }
-                                let buf = dgram
-                                    .try_into_mut()
-                                    .unwrap_or_else(|b| BytesMut::from(b.as_ref()));
-                                let pkt = ZCPacket::new_from_buf(buf, ZCPacketType::DummyTunnel);
-                                return Some((Ok(pkt), (framed_reader, conn, guard, false)));
-                            }
-                            Err(
-                                ConnectionError::ApplicationClosed(_)
-                                | ConnectionError::LocallyClosed,
-                            ) => {
-                                return None;
-                            }
-                            Err(err) => {
-                                terminated = true;
-                                let tunnel_err: TunnelError = anyhow::Error::new(err)
-                                    .context("quic-hy2 connection lost")
-                                    .into();
-                                return Some((Err(tunnel_err), (framed_reader, conn, guard, terminated)));
-                            }
+                        Some(Err(err)) => {
+                            state.terminated = true;
+                            return Some((Err(err), state));
+                        }
+                        None => {
+                            return None;
                         }
                     }
                 }
+                dgram_res = state.conn.read_datagram() => {
+                    match dgram_res {
+                        Ok(dgram) => {
+                            if dgram.len() < PEER_MANAGER_HEADER_SIZE {
+                                tracing::debug!(len = dgram.len(), "drop undersized quic-hy2 datagram");
+                                continue;
+                            }
+                            let buf = dgram
+                                .try_into_mut()
+                                .unwrap_or_else(|b| BytesMut::from(b.as_ref()));
+                            let pkt = ZCPacket::new_from_buf(buf, ZCPacketType::DummyTunnel);
+                            return Some((Ok(pkt), state));
+                        }
+                        Err(
+                            ConnectionError::ApplicationClosed(_)
+                            | ConnectionError::LocallyClosed,
+                        ) => {
+                            return None;
+                        }
+                        Err(err) => {
+                            state.terminated = true;
+                            let tunnel_err: TunnelError = anyhow::Error::new(err)
+                                .context("quic-hy2 connection lost")
+                                .into();
+                            return Some((Err(tunnel_err), state));
+                        }
+                    }
+                }
+                uni_res = state.conn.accept_uni(), if state.enable_hybrid_uni => {
+                    match uni_res {
+                        Ok(uni_recv) => {
+                            state.uni_header_futs.push(Box::pin(read_hybrid_uni_header(uni_recv)));
+                        }
+                        Err(
+                            ConnectionError::ApplicationClosed(_)
+                            | ConnectionError::LocallyClosed,
+                        ) => {
+                            return None;
+                        }
+                        Err(err) => {
+                            state.terminated = true;
+                            let tunnel_err: TunnelError = anyhow::Error::new(err)
+                                .context("quic-hy2 accept_uni connection lost")
+                                .into();
+                            return Some((Err(tunnel_err), state));
+                        }
+                    }
+                }
+                Some(accepted) = state.uni_header_futs.next(), if !state.uni_header_futs.is_empty() => {
+                    match accepted {
+                        AcceptedUniHeader::Control(ctrl_recv) => {
+                            state.control_drains.push(Box::pin(drain_h3_control_stream(ctrl_recv)));
+                        }
+                        AcceptedUniHeader::Data(reader) => {
+                            state.shard_readers.push(HybridShardStream(reader));
+                        }
+                        AcceptedUniHeader::Ignore => {}
+                    }
+                }
+                Some(ctrl_recv) = state.control_drains.next(), if !state.control_drains.is_empty() => {
+                    if state.retained_ctrl_streams.len() < 4 {
+                        state.retained_ctrl_streams.push(ctrl_recv);
+                    }
+                }
+                Some(pkt) = state.shard_readers.next(), if !state.shard_readers.is_empty() => {
+                    return Some((Ok(pkt), state));
+                }
             }
-        },
-    );
+        }
+    });
 
     Box::pin(stream)
 }
@@ -323,12 +655,13 @@ fn build_quic_hy2_tunnel(
     recv: RecvStream,
     local_ctrl_stream: SendStream,
     active_conns: Arc<AtomicUsize>,
+    profile: QuicHy2Profile,
     info: TunnelInfo,
 ) -> Box<dyn Tunnel> {
     let guard = QuicHy2ConnGuard::new(conn.clone(), local_ctrl_stream, endpoint, active_conns);
-    let packet_stream = build_hybrid_packet_stream(recv, conn.clone(), guard.clone());
+    let packet_stream = build_hybrid_packet_stream(recv, conn.clone(), guard.clone(), profile);
     let packet_sink =
-        Box::pin(QuicHy2PacketSink::new(send, conn, guard)) as Pin<Box<dyn ZCPacketSink>>;
+        Box::pin(QuicHy2PacketSink::new(send, conn, guard, profile)) as Pin<Box<dyn ZCPacketSink>>;
     Box::new(TunnelWrapper::new(packet_stream, packet_sink, Some(info)))
 }
 
@@ -350,6 +683,7 @@ async fn run_accept_loop(
     server_tx_mbps: u32,
     is_ipv6: bool,
     stealth_mode: StealthMode,
+    profile: QuicHy2Profile,
     server_crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
     active_conns: Arc<AtomicUsize>,
     completed_tx: Sender<Box<dyn Tunnel>>,
@@ -382,7 +716,7 @@ async fn run_accept_loop(
                 let brutal_state = (server_tx_mbps > 0)
                     .then(|| BrutalSharedState::from_mbps(server_tx_mbps, active_conns.clone()));
                 let per_conn_transport =
-                    build_hy2_transport_config(is_ipv6, brutal_state.clone(), stealth_mode);
+                    build_hy2_transport_config(is_ipv6, brutal_state.clone(), stealth_mode, profile);
                 let per_conn_server_cfg = Arc::new(build_server_config(server_crypto.clone(), per_conn_transport));
 
                 match incoming.accept_with(per_conn_server_cfg) {
@@ -428,6 +762,7 @@ async fn run_accept_loop(
                                 recv,
                                 ctrl_send,
                                 active_conns_clone,
+                                profile,
                                 info,
                             ))
                         });
@@ -463,6 +798,10 @@ impl fmt::Debug for QuicHy2TunnelListener {
 
 impl QuicHy2TunnelListener {
     pub fn new(listen_url: url::Url, options: QuicHy2Options) -> Self {
+        let active_conns = options
+            .active_conns
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
         Self {
             listen_url,
             bound_url: None,
@@ -470,7 +809,7 @@ impl QuicHy2TunnelListener {
             endpoint: None,
             completed_rx: None,
             accept_task: None,
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            active_conns,
         }
     }
 
@@ -495,6 +834,8 @@ impl SocketListener for QuicHy2TunnelListener {
         if self.endpoint.is_some() {
             return Ok(());
         }
+
+        let profile = QuicHy2Profile::resolve(&self.listen_url, &self.options.quic_hy2_profile)?;
 
         if self.options.stealth_first && self.options.network_secret.trim().is_empty() {
             tracing::warn!(
@@ -549,7 +890,7 @@ impl SocketListener for QuicHy2TunnelListener {
         let tx_mbps = resolve_mbps_param(&self.listen_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.listen_url, "rx_mbps", self.options.quic_rx_mbps);
         let default_transport =
-            build_hy2_transport_config(actual_local.is_ipv6(), None, stealth_mode);
+            build_hy2_transport_config(actual_local.is_ipv6(), None, stealth_mode, profile);
         let server_config = build_server_config(server_crypto.clone(), default_transport);
 
         let runtime = default_runtime().ok_or_else(|| {
@@ -573,6 +914,7 @@ impl SocketListener for QuicHy2TunnelListener {
             tx_mbps,
             actual_local.is_ipv6(),
             stealth_mode,
+            profile,
             server_crypto,
             self.active_conns.clone(),
             completed_tx,
@@ -618,6 +960,22 @@ impl Drop for QuicHy2TunnelListener {
     }
 }
 
+struct EndpointCloseOnDrop {
+    endpoint: Option<Endpoint>,
+    conn: Option<Connection>,
+}
+
+impl Drop for EndpointCloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            conn.close(0u32.into(), b"connect aborted");
+        }
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.close(0u32.into(), b"connect aborted");
+        }
+    }
+}
+
 pub struct QuicHy2TunnelConnector {
     remote_url: url::Url,
     options: QuicHy2Options,
@@ -634,10 +992,14 @@ impl fmt::Debug for QuicHy2TunnelConnector {
 
 impl QuicHy2TunnelConnector {
     pub fn new(remote_url: url::Url, options: QuicHy2Options) -> Self {
+        let active_conns = options
+            .active_conns
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
         Self {
             remote_url,
             options,
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            active_conns,
         }
     }
 
@@ -673,6 +1035,8 @@ impl QuicHy2TunnelConnector {
                 self.remote_url.scheme().to_owned(),
             ));
         }
+
+        let profile = QuicHy2Profile::resolve(&self.remote_url, &self.options.quic_hy2_profile)?;
 
         let remote_addr = self.resolve_remote_addr().await?;
         let bind_addr = match remote_addr {
@@ -715,6 +1079,10 @@ impl QuicHy2TunnelConnector {
             udp_socket,
             runtime,
         )?;
+        let mut cleanup = EndpointCloseOnDrop {
+            endpoint: Some(endpoint.clone()),
+            conn: None,
+        };
 
         let tx_mbps = resolve_mbps_param(&self.remote_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.remote_url, "rx_mbps", self.options.quic_rx_mbps);
@@ -722,8 +1090,12 @@ impl QuicHy2TunnelConnector {
             (tx_mbps > 0).then(|| BrutalSharedState::from_mbps(tx_mbps, self.active_conns.clone()));
 
         let client_crypto = build_client_quic_crypto()?;
-        let transport =
-            build_hy2_transport_config(remote_addr.is_ipv6(), brutal_state.clone(), stealth_mode);
+        let transport = build_hy2_transport_config(
+            remote_addr.is_ipv6(),
+            brutal_state.clone(),
+            stealth_mode,
+            profile,
+        );
         let client_cfg = build_client_config(client_crypto, transport);
         endpoint.set_default_client_config(client_cfg.clone());
 
@@ -740,6 +1112,7 @@ impl QuicHy2TunnelConnector {
             .await
             .map_err(TunnelError::Timeout)?
             .with_context(|| format!("quic-hy2 TLS connect to {remote_addr} failed"))?;
+        cleanup.conn = Some(conn.clone());
 
         let (mut send, mut recv) = tokio::time::timeout(QUIC_HY2_CONNECT_TIMEOUT, conn.open_bi())
             .await
@@ -773,6 +1146,10 @@ impl QuicHy2TunnelConnector {
             ),
         };
 
+        // Hand connection and endpoint lifecycle cleanly to QuicHy2ConnGuard.
+        cleanup.conn = None;
+        cleanup.endpoint = None;
+
         Ok(build_quic_hy2_tunnel(
             conn,
             endpoint,
@@ -780,6 +1157,7 @@ impl QuicHy2TunnelConnector {
             recv,
             ctrl_send,
             self.active_conns.clone(),
+            profile,
             info,
         ))
     }
@@ -952,7 +1330,8 @@ mod tests {
 
             // 1. Raw HTTP/3 prober sending an RFC 9114 GET request without EasyTier secret.
             let client_crypto = build_client_quic_crypto().unwrap();
-            let transport = build_hy2_transport_config(false, None, StealthMode::H3);
+            let transport =
+                build_hy2_transport_config(false, None, StealthMode::H3, QuicHy2Profile::Baseline);
             let client_cfg = build_client_config(client_crypto, transport);
             let mut prober_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             prober_ep.set_default_client_config(client_cfg);
@@ -1282,6 +1661,10 @@ mod tests {
             "DER must embed configured stealth_sni"
         );
         assert!(
+            !der_a.windows(b"localhost".len()).any(|w| w == b"localhost"),
+            "DER must not unconditionally embed localhost SAN for non-localhost SNI"
+        );
+        assert!(
             !der_a
                 .windows(b"rcgen self signed cert".len())
                 .any(|w| w == b"rcgen self signed cert"),
@@ -1370,6 +1753,259 @@ mod tests {
             assert_eq!(echoed.payload(), b"ekm-cross-sni");
 
             tx.close().await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn apply_stealth_mode_query_replaces_empty_stealth_param_and_preserves_others() {
+        let mut url: url::Url = "quic-hy2://198.51.100.10:11014?stealth=&profile=jitter-bbr"
+            .parse()
+            .unwrap();
+        apply_stealth_mode_query(&mut url, StealthMode::Salamander);
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("profile".to_owned(), "jitter-bbr".to_owned()),
+                ("stealth".to_owned(), "salamander".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listener_and_connector_reject_unknown_profile_fast() {
+        let mut listener_opts = QuicHy2Options::new("prof-mesh", "prof-secret");
+        listener_opts.bind_device = false;
+        let mut bad_url_listener = QuicHy2TunnelListener::new(
+            "quic-hy2://127.0.0.1:0?profile=nonexistent"
+                .parse()
+                .unwrap(),
+            listener_opts,
+        );
+        assert!(bad_url_listener.listen().await.is_err());
+
+        let mut bad_flag_opts = QuicHy2Options::new("prof-mesh", "prof-secret");
+        bad_flag_opts.bind_device = false;
+        bad_flag_opts.quic_hy2_profile = "nonexistent".to_owned();
+        let mut bad_flag_listener =
+            QuicHy2TunnelListener::new("quic-hy2://127.0.0.1:0".parse().unwrap(), bad_flag_opts);
+        assert!(bad_flag_listener.listen().await.is_err());
+
+        let mut conn_opts = QuicHy2Options::new("prof-mesh", "prof-secret");
+        conn_opts.bind_device = false;
+        let bad_connector = QuicHy2TunnelConnector::new(
+            "quic-hy2://127.0.0.1:11014?profile=nonexistent"
+                .parse()
+                .unwrap(),
+            conn_opts,
+        );
+        assert!(matches!(
+            bad_connector.connect_tunnel().await,
+            Err(TunnelError::InvalidAddr(_))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_stream_roundtrips_tcp_shards_udp_datagrams_and_control_frames() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut server_opts = QuicHy2Options::new("hybrid-mesh", "hybrid-secret");
+            server_opts.bind_device = false;
+            server_opts.quic_hy2_profile = "hybrid-stream".to_owned();
+
+            let mut listener = QuicHy2TunnelListener::new(
+                "quic-hy2://127.0.0.1:0?profile=hybrid-stream"
+                    .parse()
+                    .unwrap(),
+                server_opts,
+            );
+            listener.listen().await.unwrap();
+            let dial_url = listener.local_url();
+
+            let server_task = tokio::spawn(async move {
+                let server_tunnel = listener.accept().await.unwrap();
+                let (mut rx, mut tx) = server_tunnel.split();
+                let echo_tcp_flow = FlowKey {
+                    src: "10.0.0.2:443".parse().unwrap(),
+                    dst: "10.0.0.1:41000".parse().unwrap(),
+                    protocol: 6,
+                };
+                for _ in 0..4 {
+                    let mut pkt = rx.next().await.unwrap().unwrap();
+                    if pkt.payload() == b"tcp-flow-a-small" || pkt.payload().len() == 4096 {
+                        pkt.set_flow_key(Some(echo_tcp_flow));
+                    }
+                    tx.send(pkt).await.unwrap();
+                }
+                tx.flush().await.unwrap();
+                let _ = rx.next().await;
+            });
+
+            let mut client_opts = QuicHy2Options::new("hybrid-mesh", "hybrid-secret");
+            client_opts.bind_device = false;
+            client_opts.quic_hy2_profile = "hybrid-stream".to_owned();
+            let connector = QuicHy2TunnelConnector::new(dial_url, client_opts);
+            let client_tunnel = connector.connect_tunnel().await.unwrap();
+            let (mut rx, mut tx) = client_tunnel.split();
+
+            let tcp_flow_a = FlowKey {
+                src: "10.0.0.1:41000".parse().unwrap(),
+                dst: "10.0.0.2:443".parse().unwrap(),
+                protocol: 6,
+            };
+            let tcp_flow_b = FlowKey {
+                src: "10.0.0.1:41001".parse().unwrap(),
+                dst: "10.0.0.2:80".parse().unwrap(),
+                protocol: 6,
+            };
+            let udp_flow = FlowKey {
+                src: "10.0.0.1:50000".parse().unwrap(),
+                dst: "10.0.0.2:53".parse().unwrap(),
+                protocol: 17,
+            };
+
+            let mut tcp_pkt_a = make_test_packet(b"tcp-flow-a-small", PacketType::Data);
+            tcp_pkt_a.set_flow_key(Some(tcp_flow_a));
+
+            let large_tcp_payload = vec![0x5Au8; 4096];
+            let mut tcp_pkt_b = make_test_packet(&large_tcp_payload, PacketType::Data);
+            tcp_pkt_b.set_flow_key(Some(tcp_flow_b));
+
+            let mut udp_pkt = make_test_packet(b"udp-datagram-fast-path", PacketType::Data);
+            udp_pkt.set_flow_key(Some(udp_flow));
+
+            let ctrl_pkt = make_test_packet(b"control-stream0-frame", PacketType::HandShake);
+
+            tx.send(tcp_pkt_a).await.unwrap();
+            tx.send(tcp_pkt_b).await.unwrap();
+            tx.send(udp_pkt).await.unwrap();
+            tx.send(ctrl_pkt).await.unwrap();
+            tx.flush().await.unwrap();
+
+            let mut received_payloads = Vec::new();
+            for _ in 0..4 {
+                let pkt = rx.next().await.unwrap().unwrap();
+                received_payloads.push(pkt.payload().to_vec());
+            }
+
+            assert!(received_payloads.contains(&b"tcp-flow-a-small".to_vec()));
+            assert!(received_payloads.contains(&large_tcp_payload));
+            assert!(received_payloads.contains(&b"udp-datagram-fast-path".to_vec()));
+            assert!(received_payloads.contains(&b"control-stream0-frame".to_vec()));
+
+            tx.close().await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_stream_accept_uni_isolates_shard_eof_and_ignores_unknown_streams() {
+        use easytier_core::tunnel::framed::ZCPacketToBytes as _;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut server_opts = QuicHy2Options::new("uni-iso-mesh", "uni-iso-secret");
+            server_opts.bind_device = false;
+            server_opts.quic_hy2_profile = "hybrid-stream".to_owned();
+            let mut listener = QuicHy2TunnelListener::new(
+                "quic-hy2://127.0.0.1:0?profile=hybrid-stream"
+                    .parse()
+                    .unwrap(),
+                server_opts,
+            );
+            listener.listen().await.unwrap();
+            let dial_url = listener.local_url();
+            let server_addr: SocketAddr = format!("127.0.0.1:{}", dial_url.port().unwrap())
+                .parse()
+                .unwrap();
+
+            let server_task = tokio::spawn(async move {
+                let server_tunnel = listener.accept().await.unwrap();
+                let (mut rx, mut tx) = server_tunnel.split();
+                for _ in 0..2 {
+                    let pkt = rx.next().await.unwrap().unwrap();
+                    tx.send(pkt).await.unwrap();
+                }
+                tx.flush().await.unwrap();
+                let _ = rx.next().await;
+            });
+
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let transport = build_hy2_transport_config(
+                false,
+                None,
+                StealthMode::H3,
+                QuicHy2Profile::HybridStream,
+            );
+            let client_cfg = build_client_config(client_crypto, transport);
+            let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client_ep.set_default_client_config(client_cfg);
+            let conn = client_ep
+                .connect(server_addr, &derive_auto_sni("uni-iso-mesh", None))
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut send0, mut recv0) = conn.open_bi().await.unwrap();
+            let auth_secret = derive_auth_secret_key("uni-iso-mesh", "uni-iso-secret");
+            let (_ctrl_send, _) =
+                client_authenticate_stream0(&conn, &mut send0, &mut recv0, &auth_secret, 0)
+                    .await
+                    .unwrap();
+
+            // 1. Send an unknown uni-stream tag (0x99); server must stop/drop it without closing tunnel.
+            let mut unknown_uni = conn.open_uni().await.unwrap();
+            unknown_uni.write_all(&[0x99, 0x01, 0x02]).await.unwrap();
+            unknown_uni.finish().unwrap();
+
+            // 2. Send one TCP packet on a 0x54 shard and immediately EOF that shard.
+            let mut shard_uni = conn.open_uni().await.unwrap();
+            shard_uni.write_all(&[ET_DATA_STREAM_MAGIC]).await.unwrap();
+            let frame1 = TcpZCPacketToBytes
+                .zcpacket_into_bytes(make_test_packet(b"shard-before-eof", PacketType::Data))
+                .unwrap();
+            shard_uni.write_all(&frame1).await.unwrap();
+            shard_uni.finish().unwrap();
+
+            // 3. Send another packet on Stream 0 after shard EOF & unknown uni-stream; tunnel must stay healthy.
+            let mut framed0 = FramedWriter::new(send0);
+            framed0
+                .send(make_test_packet(b"stream0-still-alive", PacketType::Data))
+                .await
+                .unwrap();
+            framed0.flush().await.unwrap();
+
+            let mut reader0 = FramedReader::new(recv0, QUIC_HY2_MAX_FRAME_SIZE);
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                tokio::select! {
+                    item = reader0.next() => {
+                        let pkt = item.unwrap().unwrap();
+                        got.push(pkt.payload().to_vec());
+                    }
+                    dgram = conn.read_datagram() => {
+                        let dgram = dgram.unwrap();
+                        let pkt = ZCPacket::new_from_buf(
+                            dgram
+                                .try_into_mut()
+                                .unwrap_or_else(|b| BytesMut::from(b.as_ref())),
+                            ZCPacketType::DummyTunnel,
+                        );
+                        got.push(pkt.payload().to_vec());
+                    }
+                }
+            }
+            assert!(got.contains(&b"shard-before-eof".to_vec()));
+            assert!(got.contains(&b"stream0-still-alive".to_vec()));
+
+            framed0.close().await.unwrap();
+            conn.close(0u32.into(), b"done");
+            client_ep.close(0u32.into(), b"done");
             server_task.await.unwrap();
         })
         .await

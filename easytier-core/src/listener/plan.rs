@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     str::FromStr,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use percent_encoding::percent_decode_str;
@@ -146,6 +147,27 @@ pub(crate) fn prepare_listener_plan_with_posture<Accepted, TcpSocket: 'static>(
 where
     Accepted: Send + 'static,
 {
+    prepare_listener_plan_with_posture_and_gates(
+        config,
+        self_id,
+        server_protocol,
+        external_factory,
+        priority,
+        None,
+    )
+}
+
+pub(crate) fn prepare_listener_plan_with_posture_and_gates<Accepted, TcpSocket: 'static>(
+    config: Option<&ListenerRuntimeConfig>,
+    self_id: uuid::Uuid,
+    server_protocol: Option<&dyn ServerProtocolUpgrader<TcpSocket>>,
+    external_factory: Option<&dyn ExternalListenerFactory<Accepted>>,
+    priority: Option<&TransportPriority>,
+    udp_gates: Option<(&Arc<AtomicBool>, &Arc<AtomicBool>)>,
+) -> anyhow::Result<PreparedListenerPlan>
+where
+    Accepted: Send + 'static,
+{
     let Some(config) = config else {
         return Ok(PreparedListenerPlan {
             transports: Vec::new(),
@@ -216,12 +238,16 @@ where
                         listener.url.scheme()
                     ),
                 };
-                let request = unresolved_udp_session_listen_request(
+                let mut request = unresolved_udp_session_listen_request(
                     &listener.url,
                     config.socket_context.clone(),
                 )
                 .with_enable_stun_responder(enable_stun_responder)
                 .with_enable_v4_hole_punch(enable_v4_hole_punch);
+                if let Some((stun_gate, v4_hole_punch_gate)) = udp_gates {
+                    request =
+                        request.with_live_gates(stun_gate.clone(), v4_hole_punch_gate.clone());
+                }
                 transports.push(TransportListenerConfig::Udp {
                     url: listener.url,
                     request,

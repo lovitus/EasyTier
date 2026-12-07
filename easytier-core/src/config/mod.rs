@@ -144,6 +144,34 @@ pub fn normalize_secure_mode_config(
 pub fn validate_flags(flags: &common_pb::Flags) -> anyhow::Result<()> {
     crate::connectivity::transport_priority::TransportPriority::parse(&flags.transport_priority)?;
 
+    let stealth_mode = flags.stealth_mode.trim();
+    if !stealth_mode.is_empty()
+        && !stealth_mode.eq_ignore_ascii_case("auto")
+        && !stealth_mode.eq_ignore_ascii_case("h3")
+        && !stealth_mode.eq_ignore_ascii_case("salamander")
+    {
+        anyhow::bail!(
+            "invalid stealth_mode '{}'; expected auto, h3, or salamander",
+            stealth_mode
+        );
+    }
+
+    let quic_hy2_profile = flags.quic_hy2_profile.trim();
+    if !quic_hy2_profile.is_empty()
+        && !quic_hy2_profile.eq_ignore_ascii_case("auto")
+        && !quic_hy2_profile.eq_ignore_ascii_case("baseline")
+        && !quic_hy2_profile.eq_ignore_ascii_case("jitter-bbr")
+        && !quic_hy2_profile.eq_ignore_ascii_case("jitter-bbr-fixed-mtu")
+        && !quic_hy2_profile.eq_ignore_ascii_case("jitter-cubic")
+        && !quic_hy2_profile.eq_ignore_ascii_case("jitter-brutal")
+        && !quic_hy2_profile.eq_ignore_ascii_case("hybrid-stream")
+    {
+        anyhow::bail!(
+            "invalid quic_hy2_profile '{}'; expected auto, baseline, jitter-bbr, jitter-bbr-fixed-mtu, jitter-cubic, jitter-brutal, or hybrid-stream",
+            quic_hy2_profile
+        );
+    }
+
     let has_cert = !flags.stealth_cert_path.trim().is_empty();
     let has_key = !flags.stealth_key_path.trim().is_empty();
     if has_cert != has_key {
@@ -176,8 +204,10 @@ pub fn warn_stealth_posture_hazards(
             .eq_ignore_ascii_case("quic-hy2")
     });
     let has_unmasked = listeners.iter().any(|u| {
-        !crate::connectivity::transport_priority::normalize_tunnel_scheme(u.scheme())
-            .eq_ignore_ascii_case("quic-hy2")
+        let scheme = crate::connectivity::transport_priority::normalize_tunnel_scheme(u.scheme());
+        !scheme.eq_ignore_ascii_case("quic-hy2")
+            && !scheme.eq_ignore_ascii_case("ring")
+            && !scheme.eq_ignore_ascii_case("unix")
     });
 
     if has_unmasked {
@@ -899,5 +929,121 @@ mod tests {
 
         flags.stealth_cert_path = "/tmp/cert.pem".to_owned();
         assert!(validate_flags(&flags).is_ok());
+
+        for valid_mode in ["", "  ", "auto", "H3", "salamander", " Salamander "] {
+            let f = common_pb::Flags {
+                stealth_mode: valid_mode.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                validate_flags(&f).is_ok(),
+                "expected valid stealth_mode '{valid_mode}'"
+            );
+        }
+        for invalid_mode in ["salmander", "obfs", "quic"] {
+            let f = common_pb::Flags {
+                stealth_mode: invalid_mode.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                validate_flags(&f).is_err(),
+                "expected invalid stealth_mode '{invalid_mode}'"
+            );
+        }
+
+        for valid_profile in [
+            "",
+            "  ",
+            "auto",
+            "AUTO",
+            "baseline",
+            "jitter-bbr",
+            "jitter-bbr-fixed-mtu",
+            "jitter-cubic",
+            "jitter-brutal",
+            "HYBRID-STREAM",
+        ] {
+            let f = common_pb::Flags {
+                quic_hy2_profile: valid_profile.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                validate_flags(&f).is_ok(),
+                "expected valid quic_hy2_profile '{valid_profile}'"
+            );
+        }
+        for invalid_profile in ["unknown", "bbr", "jitter_bbr"] {
+            let f = common_pb::Flags {
+                quic_hy2_profile: invalid_profile.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                validate_flags(&f).is_err(),
+                "expected invalid quic_hy2_profile '{invalid_profile}'"
+            );
+        }
+    }
+
+    #[test]
+    fn warn_stealth_posture_hazards_ignores_ring_and_unix_listeners() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountWarnSubscriber(Arc<AtomicUsize>);
+
+        impl tracing::Subscriber for CountWarnSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == "easytier::config" && *metadata.level() <= tracing::Level::WARN
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() == "easytier::config"
+                    && *event.metadata().level() == tracing::Level::WARN
+                {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let flags = common_pb::Flags::default();
+        let ring_and_unix = vec![
+            "ring://00000000-0000-0000-0000-000000000001"
+                .parse()
+                .unwrap(),
+            "unix:///tmp/easytier-test.sock".parse().unwrap(),
+            "quic-hy2://0.0.0.0:11014".parse().unwrap(),
+        ];
+        let warns = Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(CountWarnSubscriber(warns.clone()));
+        tracing::dispatcher::with_default(&dispatch, || {
+            warn_stealth_posture_hazards(&flags, &ring_and_unix, Some("secret"));
+        });
+        assert_eq!(warns.load(Ordering::Relaxed), 0);
+
+        let with_tcp = vec![
+            "ring://00000000-0000-0000-0000-000000000001"
+                .parse()
+                .unwrap(),
+            "tcp://0.0.0.0:11010".parse().unwrap(),
+        ];
+        tracing::dispatcher::with_default(&dispatch, || {
+            warn_stealth_posture_hazards(&flags, &with_tcp, Some("secret"));
+        });
+        assert_eq!(warns.load(Ordering::Relaxed), 1);
     }
 }

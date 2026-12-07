@@ -633,6 +633,38 @@ function assertStealthDefaultsAndProtocols() {
   })
   assert.equal(backend.quic_tx_mbps, undefined)
   assert.equal(backend.quic_rx_mbps, 0)
+
+  const sanitizedFromInvalid = normalizeNetworkConfig({
+    ...DEFAULT_NETWORK_CONFIG(),
+    quic_tx_mbps: 4294967296,
+    quic_rx_mbps: 'not-a-number',
+  })
+  assert.equal(sanitizedFromInvalid.quic_tx_mbps, undefined)
+  assert.equal(sanitizedFromInvalid.quic_rx_mbps, undefined)
+
+  const sanitizedNegativeAndFloat = normalizeNetworkConfig({
+    ...DEFAULT_NETWORK_CONFIG(),
+    quic_tx_mbps: -5,
+    quic_rx_mbps: 120.9,
+  })
+  assert.equal(sanitizedNegativeAndFloat.quic_tx_mbps, undefined)
+  assert.equal(sanitizedNegativeAndFloat.quic_rx_mbps, 120)
+
+  const sanitizedEmptyAndMax = toBackendNetworkConfig({
+    ...DEFAULT_NETWORK_CONFIG(),
+    quic_tx_mbps: '',
+    quic_rx_mbps: 4294967295,
+  })
+  assert.equal(sanitizedEmptyAndMax.quic_tx_mbps, undefined)
+  assert.equal(sanitizedEmptyAndMax.quic_rx_mbps, 4294967295)
+
+  const backendOutOfRange = toBackendNetworkConfig({
+    ...DEFAULT_NETWORK_CONFIG(),
+    quic_tx_mbps: 4294967296,
+    quic_rx_mbps: 'invalid',
+  })
+  assert.equal(backendOutOfRange.quic_tx_mbps, undefined)
+  assert.equal(backendOutOfRange.quic_rx_mbps, undefined)
 }
 
 const tests = [

@@ -43,7 +43,7 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
-use crate::tunnel::{IpScheme, expand_default_listeners};
+use crate::tunnel::{IpScheme, try_expand_default_listeners};
 #[cfg(feature = "jemalloc-prof")]
 use jemalloc_ctl::{Access as _, AsName as _, epoch, stats};
 use serde::Serialize;
@@ -542,8 +542,11 @@ impl Cli {
         count
     }
 
-    fn gen_listeners(addr: SocketAddr, priority: &TransportPriority) -> Vec<String> {
-        expand_default_listeners(addr, priority)
+    fn gen_listeners(
+        addr: SocketAddr,
+        priority: &TransportPriority,
+    ) -> anyhow::Result<Vec<String>> {
+        try_expand_default_listeners(addr, priority)
     }
 
     #[cfg(test)]
@@ -567,17 +570,17 @@ impl Cli {
                 parsed.extend(Self::gen_listeners(
                     SocketAddr::new("0.0.0.0".parse()?, port),
                     priority,
-                ));
+                )?);
                 continue;
             }
 
             if let Ok(ip) = l.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010), priority));
+                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010), priority)?);
                 continue;
             }
 
             if let Ok(addr) = l.parse::<SocketAddr>() {
-                parsed.extend(Self::gen_listeners(addr, priority));
+                parsed.extend(Self::gen_listeners(addr, priority)?);
                 continue;
             }
 
@@ -1656,9 +1659,15 @@ fn validate_stealth_cert_key_files(flags: &Flags) -> anyhow::Result<()> {
     }
     #[cfg(feature = "quic")]
     {
-        crate::tunnel::quic_hy2::tls::load_pem_cert_and_key(
-            std::path::Path::new(cert),
-            std::path::Path::new(key),
+        let sni = if flags.stealth_sni.trim().is_empty() {
+            "auto.example.com"
+        } else {
+            flags.stealth_sni.trim()
+        };
+        crate::tunnel::quic_hy2::tls::build_server_quic_crypto(
+            sni,
+            Some(std::path::Path::new(cert)),
+            Some(std::path::Path::new(key)),
         )?;
     }
     #[cfg(not(feature = "quic"))]
@@ -1678,12 +1687,7 @@ async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("--config-file is required when using --check-config"))?;
 
-    let cli_only = TomlConfigLoader::default();
-    cli_only.patch_flags(cli.network_options.flags.clone());
-    let cli_flags = cli_only.get_flags();
-    validate_flags(&cli_flags)?;
-    validate_stealth_cert_key_files(&cli_flags)?;
-
+    let mut merged_any = false;
     for config_file in config_files {
         let cfg = if config_file == &PathBuf::from("-") {
             let mut stdin = String::new();
@@ -1704,6 +1708,7 @@ async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
             cli.network_options
                 .merge_into(&cfg)
                 .with_context(|| format!("failed to merge cli options into {:?}", config_file))?;
+            merged_any = true;
         }
         let flags = cfg.get_flags();
         validate_flags(&flags)?;
@@ -1713,6 +1718,14 @@ async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
             &cfg.get_listener_uris(),
             cfg.get_network_identity().network_secret.as_deref(),
         );
+    }
+
+    if !merged_any {
+        let cli_only = TomlConfigLoader::default();
+        cli_only.patch_flags(cli.network_options.flags.clone());
+        let cli_flags = cli_only.get_flags();
+        validate_flags(&cli_flags)?;
+        validate_stealth_cert_key_files(&cli_flags)?;
     }
 
     Ok(())
@@ -2611,5 +2624,69 @@ virtual_ip = "10.144.144.9/24"
             ])
             .unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn parse_listeners_errors_on_stealth_first_port_overflow() {
+        #[cfg(feature = "quic")]
+        for port in ["65532", "65533", "65534", "65535"] {
+            assert!(
+                Cli::parse_listeners(false, vec![port.to_owned()]).is_err(),
+                "bare port {port} + 4 must fail instead of falling back to unmasked schemes"
+            );
+        }
+    }
+
+    #[cfg(feature = "quic")]
+    #[tokio::test]
+    async fn check_config_merges_split_cli_toml_cert_key_and_rejects_mismatched_key() {
+        use std::io::Write as _;
+
+        let cert_a =
+            rcgen::generate_simple_self_signed(vec!["cert-a.example.net".to_owned()]).unwrap();
+        let cert_b =
+            rcgen::generate_simple_self_signed(vec!["cert-b.example.net".to_owned()]).unwrap();
+
+        let mut cert_a_file = tempfile::NamedTempFile::new().unwrap();
+        cert_a_file.write_all(cert_a.cert.pem().as_bytes()).unwrap();
+        let mut key_a_file = tempfile::NamedTempFile::new().unwrap();
+        key_a_file
+            .write_all(cert_a.signing_key.serialize_pem().as_bytes())
+            .unwrap();
+        let mut key_b_file = tempfile::NamedTempFile::new().unwrap();
+        key_b_file
+            .write_all(cert_b.signing_key.serialize_pem().as_bytes())
+            .unwrap();
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_file,
+            "network_name = \"split-cert-mesh\"\n[flags]\nstealth_key_path = {:?}\n",
+            key_a_file.path().display().to_string()
+        )
+        .unwrap();
+
+        // Split CLI (--stealth-cert-path) + TOML (stealth_key_path) must validate cleanly.
+        let matches = cli_command()
+            .try_get_matches_from([
+                "easytier-core",
+                "--check-config",
+                "--config-file",
+                &toml_file.path().display().to_string(),
+                "--stealth-cert-path",
+                &cert_a_file.path().display().to_string(),
+            ])
+            .unwrap();
+        let mut cli = Cli::from_arg_matches(&matches).unwrap();
+        cli.network_options.flags = flags_from(&matches).unwrap();
+        validate_config(&cli).await.unwrap();
+
+        // Mismatched cert_a + key_b must fail cryptographic check.
+        let bad_flags = Flags {
+            stealth_cert_path: cert_a_file.path().display().to_string(),
+            stealth_key_path: key_b_file.path().display().to_string(),
+            ..Flags::default()
+        };
+        assert!(validate_stealth_cert_key_files(&bad_flags).is_err());
     }
 }

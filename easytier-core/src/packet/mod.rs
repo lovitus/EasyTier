@@ -588,6 +588,14 @@ impl std::fmt::Debug for ZCPacket {
 }
 
 impl ZCPacket {
+    pub fn flow_key(&self) -> Option<FlowKey> {
+        self.flow_key
+    }
+
+    pub fn set_flow_key(&mut self, flow_key: Option<FlowKey>) {
+        self.flow_key = flow_key;
+    }
+
     /// Keep a locally generated RPC in one queue entry without changing its wire format.
     pub(crate) fn batch(mut packets: Vec<Self>) -> Self {
         let mut first = packets.remove(0);

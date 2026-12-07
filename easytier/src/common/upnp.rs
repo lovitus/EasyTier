@@ -185,13 +185,17 @@ impl ActiveUdpPortMapping {
                     gateway.addr
                 )
             })?;
+        let gateway_external_ip = match gateway.get_external_ip().await {
+            Ok(std::net::IpAddr::V4(ip)) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+            _ => None,
+        };
 
         Ok(Self {
             backend: PortMappingBackend::Igd { gateway },
             local_listener: local_listener.clone(),
             local_addr,
             gateway_external_port,
-            gateway_external_ip: None,
+            gateway_external_ip,
         })
     }
 

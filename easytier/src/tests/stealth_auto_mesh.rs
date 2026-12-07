@@ -37,10 +37,9 @@ use crate::{
     },
     tunnel::{
         common::tests::wait_for_condition_named,
-        expand_default_listeners,
         quic_hy2::{
             QuicHy2Options, QuicHy2TunnelConnector,
-            brutal::build_hy2_transport_config,
+            brutal::{QuicHy2Profile, build_hy2_transport_config},
             stealth_udp::StealthMode,
             tls::{
                 H3_DECOY_404_BODY, H3_DECOY_404_RESPONSE, H3_SETTINGS_FRAME,
@@ -48,6 +47,7 @@ use crate::{
                 derive_auto_sni,
             },
         },
+        try_expand_default_listeners,
     },
 };
 
@@ -272,35 +272,51 @@ async fn bare_11010_expands_only_quic_hy2_and_stealth_resists_active_probes() {
 
     // 1. Bare 11010 expansion checks across all presets and ordered CSV.
     let auto_expanded =
-        expand_default_listeners("0.0.0.0:11010".parse().unwrap(), &TransportPriority::auto());
+        try_expand_default_listeners("0.0.0.0:11010".parse().unwrap(), &TransportPriority::auto())
+            .unwrap();
     assert_eq!(auto_expanded, vec!["quic-hy2://0.0.0.0:11014"]);
 
-    let stealth_expanded = expand_default_listeners(
+    for overflow_port in 65532..=65535 {
+        assert!(
+            try_expand_default_listeners(
+                SocketAddr::new("0.0.0.0".parse().unwrap(), overflow_port),
+                &TransportPriority::auto(),
+            )
+            .is_err(),
+            "stealth-first port {overflow_port} + 4 overflow must error instead of falling back to tcp/udp"
+        );
+    }
+
+    let stealth_expanded = try_expand_default_listeners(
         "0.0.0.0:11010".parse().unwrap(),
         &TransportPriority::stealth_first(),
-    );
+    )
+    .unwrap();
     assert_eq!(stealth_expanded, vec!["quic-hy2://0.0.0.0:11014"]);
 
-    let speed_expanded = expand_default_listeners(
+    let speed_expanded = try_expand_default_listeners(
         "0.0.0.0:11010".parse().unwrap(),
         &TransportPriority::speed_first(),
-    );
+    )
+    .unwrap();
     assert_eq!(speed_expanded, vec!["quic-hy2://0.0.0.0:11014"]);
 
-    let compat_expanded = expand_default_listeners(
+    let compat_expanded = try_expand_default_listeners(
         "0.0.0.0:11010".parse().unwrap(),
         &TransportPriority::compatibility_first(),
-    );
+    )
+    .unwrap();
     assert!(
         compat_expanded.contains(&"tcp://0.0.0.0:11010".to_owned())
             && compat_expanded.contains(&"udp://0.0.0.0:11010".to_owned()),
         "compatibility-first must restore vanilla listeners: {compat_expanded:?}"
     );
 
-    let csv_expanded = expand_default_listeners(
+    let csv_expanded = try_expand_default_listeners(
         "0.0.0.0:11010".parse().unwrap(),
         &TransportPriority::parse("quic-hy2,tcp").unwrap(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         csv_expanded,
         vec![
@@ -312,7 +328,8 @@ async fn bare_11010_expands_only_quic_hy2_and_stealth_resists_active_probes() {
     // 2. Start stealth-first instance with expanded quic-hy2 listener (zero manual SNI/certs).
     let process_runtime = CoreProcessRuntime::new();
     let listeners: Vec<url::Url> =
-        expand_default_listeners("127.0.0.1:0".parse().unwrap(), &TransportPriority::auto())
+        try_expand_default_listeners("127.0.0.1:0".parse().unwrap(), &TransportPriority::auto())
+            .unwrap()
             .into_iter()
             .map(|s| s.parse().unwrap())
             .collect();
@@ -335,7 +352,8 @@ async fn bare_11010_expands_only_quic_hy2_and_stealth_resists_active_probes() {
 
     // 3. Unauthorized HTTP/3 GET probe receives compliant HTTP/3 404 decoy and zero EasyTier/ETQ1 bytes.
     let client_crypto = build_client_quic_crypto().unwrap();
-    let transport = build_hy2_transport_config(false, None, StealthMode::H3);
+    let transport =
+        build_hy2_transport_config(false, None, StealthMode::H3, QuicHy2Profile::Baseline);
     let client_cfg = build_client_config(client_crypto, transport);
     let mut prober_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     prober_ep.set_default_client_config(client_cfg);
@@ -474,7 +492,8 @@ async fn three_node_auto_quic_hy2_mesh_forms_direct_p2p_without_manual_sni_or_ce
     let process_runtime = CoreProcessRuntime::new();
 
     let make_listeners = || -> Vec<url::Url> {
-        expand_default_listeners("127.0.0.1:0".parse().unwrap(), &TransportPriority::auto())
+        try_expand_default_listeners("127.0.0.1:0".parse().unwrap(), &TransportPriority::auto())
+            .unwrap()
             .into_iter()
             .map(|s| s.parse().unwrap())
             .collect()
@@ -900,7 +919,8 @@ async fn linux_three_node_auto_quic_hy2_mesh_with_overlay_ping() {
 
     let process_runtime = CoreProcessRuntime::new();
     let default_listeners: Vec<url::Url> =
-        expand_default_listeners("0.0.0.0:11010".parse().unwrap(), &TransportPriority::auto())
+        try_expand_default_listeners("0.0.0.0:11010".parse().unwrap(), &TransportPriority::auto())
+            .unwrap()
             .into_iter()
             .map(|s| s.parse().unwrap())
             .collect();

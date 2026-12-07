@@ -937,10 +937,15 @@ where
             )
             .await?;
             let mut resolved_url = normalized;
-            if let Some(domain) = url.domain().filter(|host| host.parse::<IpAddr>().is_err())
-                && !resolved_url.query_pairs().any(|(k, _)| k == "sni")
+            if let Some(domain) = resolved_url
+                .domain()
+                .filter(|host| host.parse::<IpAddr>().is_err())
+                .map(str::to_owned)
+                && !resolved_url
+                    .query_pairs()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("sni"))
             {
-                resolved_url.query_pairs_mut().append_pair("sni", domain);
+                resolved_url.query_pairs_mut().append_pair("sni", &domain);
             }
             resolved_url
                 .set_ip_host(remote_addr.ip())
@@ -1771,5 +1776,154 @@ mod tests {
         let set = ExpiringSet::default();
         set.insert(7u32, Duration::ZERO);
         assert!(!set.contains(&7));
+    }
+
+    #[tokio::test]
+    async fn connect_ordinary_preserves_case_insensitive_sni_and_uses_punycode_domain() {
+        use std::sync::Mutex as StdMutex;
+
+        use crate::connectivity::manual::{ManualConnectorHost, ManualInterfaceAddrs};
+        use crate::host::dns::{DnsQuery, DnsResolver};
+        use crate::socket::tcp::VirtualTcpSocketFactory;
+
+        struct FixedDns;
+
+        #[async_trait]
+        impl DnsResolver for FixedDns {
+            async fn resolve(&self, _query: DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
+                Ok(vec!["198.51.100.5".parse().unwrap()])
+            }
+        }
+
+        struct CaptureExternalHost {
+            urls: StdMutex<Vec<Url>>,
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for CaptureExternalHost {
+            type Socket = TestUdpSocket;
+
+            async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                TestHost::default().bind_udp(options).await
+            }
+        }
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for CaptureExternalHost {
+            type Socket = TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                TestHost::default().connect_tcp(options).await
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for CaptureExternalHost {
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                Ok("127.0.0.1:0".parse().unwrap())
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                Ok(ManualInterfaceAddrs {
+                    interface_ipv4s: Vec::new(),
+                    interface_ipv6s: Vec::new(),
+                    public_ipv6: None,
+                })
+            }
+
+            fn supports_external_tunnel(&self, scheme: &str) -> bool {
+                scheme == "quic-hy2"
+            }
+
+            async fn connect_external_tunnel(
+                &self,
+                url: &Url,
+            ) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
+                self.urls.lock().unwrap().push(url.clone());
+                anyhow::bail!("captured external url")
+            }
+        }
+
+        #[async_trait]
+        impl DirectConnectorHost for CaptureExternalHost {
+            async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
+                GetIpListResponse::default()
+            }
+
+            fn mapped_listeners(&self) -> Vec<Url> {
+                Vec::new()
+            }
+
+            fn is_local_ip(&self, _ip: &IpAddr) -> bool {
+                false
+            }
+
+            async fn preferred_ipv6_source(
+                &self,
+                _ip: Ipv6Addr,
+                _context: SocketContext,
+            ) -> Option<PreferredIpv6Source> {
+                None
+            }
+        }
+
+        let (packet_tx, _packet_rx) = host_packet_channel();
+        let peer_manager = Arc::new(
+            PeerManagerCore::new_portable_for_test(
+                PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime),
+                packet_tx,
+            )
+            .unwrap(),
+        );
+        let host = Arc::new(CaptureExternalHost {
+            urls: StdMutex::new(Vec::new()),
+        });
+        let unused = Arc::new(UnusedStunAndProtocol);
+        let data = DirectConnectorData {
+            peer_manager,
+            host: host.clone(),
+            protected_tcp_ports: Arc::default(),
+            stun: unused.clone(),
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(FixedDns),
+            protocol: unused,
+            options: DirectConnectorOptions::default(),
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+            upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
+        };
+
+        // Explicit uppercase ?SNI= must not be duplicated with another ?sni=.
+        let _ = data
+            .connect_ordinary(
+                2,
+                "quic-hy2://edge.example.com:11014?SNI=custom.example"
+                    .parse()
+                    .unwrap(),
+            )
+            .await;
+
+        // IDN host without ?sni= should populate punycode ASCII domain as ?sni=.
+        let _ = data
+            .connect_ordinary(2, "quic-hy2://bücher.example:11014".parse().unwrap())
+            .await;
+
+        let captured = host.urls.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0].as_str(),
+            "quic-hy2://198.51.100.5:11014?SNI=custom.example"
+        );
+        assert_eq!(
+            captured[1].as_str(),
+            "quic-hy2://198.51.100.5:11014?sni=xn--bcher-kva.example"
+        );
     }
 }

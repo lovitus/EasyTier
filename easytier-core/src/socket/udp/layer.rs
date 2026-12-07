@@ -1,7 +1,10 @@
 use std::{
     io,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, Mutex as StdMutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -54,6 +57,7 @@ pub struct UdpSessionLayer<S, R = NoopUdpSessionStunResponder> {
     mux_accepted_rx: TokioMutex<mpsc::Receiver<UdpSession>>,
     _control_rx: TokioMutex<mpsc::Receiver<UdpSessionLayerControl>>,
     session_shutdown_tx: watch::Sender<bool>,
+    gates: UdpSessionLayerGates,
     recv_task: JoinHandle<()>,
 }
 
@@ -97,6 +101,21 @@ impl Default for UdpSessionLayerOptions {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct UdpSessionLayerGates {
+    pub(crate) enable_stun_responder: Arc<AtomicBool>,
+    pub(crate) enable_v4_hole_punch: Arc<AtomicBool>,
+}
+
+impl UdpSessionLayerGates {
+    pub(crate) fn from_options(options: UdpSessionLayerOptions) -> Self {
+        Self {
+            enable_stun_responder: Arc::new(AtomicBool::new(options.enable_stun_responder)),
+            enable_v4_hole_punch: Arc::new(AtomicBool::new(options.enable_v4_hole_punch)),
+        }
+    }
+}
+
 impl<S, R> UdpSessionLayer<S, R>
 where
     S: VirtualUdpSocket,
@@ -110,6 +129,18 @@ where
         socket: Arc<S>,
         stun_responder: Arc<R>,
         options: UdpSessionLayerOptions,
+    ) -> Self {
+        Self::new_with_gates(
+            socket,
+            stun_responder,
+            UdpSessionLayerGates::from_options(options),
+        )
+    }
+
+    pub(crate) fn new_with_gates(
+        socket: Arc<S>,
+        stun_responder: Arc<R>,
+        gates: UdpSessionLayerGates,
     ) -> Self {
         let sessions = Arc::new(DashMap::new());
         let classified_sessions = Arc::new(DashMap::new());
@@ -130,7 +161,7 @@ where
             control_tx,
             stun_responder.clone(),
             session_shutdown_tx.clone(),
-            options,
+            gates.clone(),
         ));
 
         Self {
@@ -147,8 +178,21 @@ where
             mux_accepted_rx: TokioMutex::new(mux_accepted_rx),
             _control_rx: TokioMutex::new(control_rx),
             session_shutdown_tx,
+            gates,
             recv_task,
         }
+    }
+
+    pub fn set_stun_responder_enabled(&self, enabled: bool) {
+        self.gates
+            .enable_stun_responder
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn set_v4_hole_punch_enabled(&self, enabled: bool) {
+        self.gates
+            .enable_v4_hole_punch
+            .store(enabled, Ordering::Release);
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -487,7 +531,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
     control: mpsc::Sender<UdpSessionLayerControl>,
     stun_responder: Arc<R>,
     session_shutdown_tx: watch::Sender<bool>,
-    options: UdpSessionLayerOptions,
+    gates: UdpSessionLayerGates,
 ) where
     S: VirtualUdpSocket,
     R: UdpSessionStunResponder<S>,
@@ -529,7 +573,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
         }
         match classify_udp_datagram(payload) {
             UdpDatagramClassification::Stun(datagram_payload) => {
-                if options.enable_stun_responder {
+                if gates.enable_stun_responder.load(Ordering::Acquire) {
                     spawn_stun_control_handler(
                         socket.clone(),
                         stun_responder.clone(),
@@ -579,7 +623,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
                     packet,
                     recv_meta,
                     &session_shutdown_tx,
-                    options.enable_v4_hole_punch,
+                    gates.enable_v4_hole_punch.load(Ordering::Acquire),
                 );
                 if let Some(packet) = unconsumed {
                     let datagram = BytesMut::from(packet.into_bytes());
@@ -1246,5 +1290,145 @@ mod tests {
                 .await
                 .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "udp listener closed"))
         }
+    }
+
+    #[tokio::test]
+    async fn live_gates_toggle_stun_and_v4_hole_punch_on_running_layer() {
+        use std::{
+            collections::VecDeque, net::Ipv4Addr, sync::atomic::AtomicUsize, time::Duration,
+        };
+        use stun_codec::{Message, MessageClass, MessageEncoder, rfc5389::methods::BINDING};
+        use tokio::sync::Notify;
+
+        use crate::packet::stun::u32_to_tid;
+
+        struct QueueSocket {
+            local_addr: SocketAddr,
+            incoming: StdMutex<VecDeque<(Vec<u8>, SocketAddr)>>,
+            notify: Notify,
+        }
+
+        impl QueueSocket {
+            fn push(&self, data: Vec<u8>, addr: SocketAddr) {
+                self.incoming.lock().unwrap().push_back((data, addr));
+                self.notify.notify_one();
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocket for QueueSocket {
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.local_addr)
+            }
+
+            async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+                Ok(data.len())
+            }
+
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                loop {
+                    if let Some((data, addr)) = self.incoming.lock().unwrap().pop_front() {
+                        let len = data.len().min(buf.len());
+                        buf[..len].copy_from_slice(&data[..len]);
+                        return Ok((len, addr));
+                    }
+                    self.notify.notified().await;
+                }
+            }
+        }
+
+        struct CountingResponder(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl UdpSessionStunResponder<QueueSocket> for CountingResponder {
+            async fn respond_stun(
+                &self,
+                _socket: Arc<QueueSocket>,
+                _datagram: &[u8],
+                _remote_addr: SocketAddr,
+            ) -> io::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let local_addr = SocketAddr::from(([127, 0, 0, 1], 13010));
+        let remote_addr = SocketAddr::from(([127, 0, 0, 1], 13011));
+        let dst_v4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 1234);
+        let stun_req = MessageEncoder::new()
+            .encode_into_bytes(Message::<crate::packet::stun::Attribute>::new(
+                MessageClass::Request,
+                BINDING,
+                u32_to_tid(7),
+            ))
+            .unwrap();
+        let v4_hp = crate::socket::udp::new_v4_hole_punch_packet(&dst_v4)
+            .into_bytes()
+            .to_vec();
+
+        let socket = Arc::new(QueueSocket {
+            local_addr,
+            incoming: StdMutex::new(VecDeque::new()),
+            notify: Notify::new(),
+        });
+        let stun_calls = Arc::new(AtomicUsize::new(0));
+        let gates = UdpSessionLayerGates::from_options(UdpSessionLayerOptions {
+            enable_stun_responder: false,
+            enable_v4_hole_punch: false,
+        });
+        let layer = UdpSessionLayer::new_with_gates(
+            socket.clone(),
+            Arc::new(CountingResponder(stun_calls.clone())),
+            gates.clone(),
+        );
+
+        // Disabled initially: STUN and v4 hole-punch packets are dropped.
+        socket.push(stun_req.clone(), remote_addr);
+        socket.push(v4_hp.clone(), remote_addr);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), layer.recv_control())
+                .await
+                .is_err()
+        );
+        assert_eq!(stun_calls.load(Ordering::SeqCst), 0);
+
+        // Enable dynamically via shared gates -> both STUN and v4 hole-punch work.
+        gates.enable_stun_responder.store(true, Ordering::Release);
+        gates.enable_v4_hole_punch.store(true, Ordering::Release);
+        socket.push(stun_req.clone(), remote_addr);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), layer.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            UdpSessionLayerControl::Stun { .. }
+        ));
+        socket.push(v4_hp.clone(), remote_addr);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), layer.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            UdpSessionLayerControl::V4HolePunch { .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while stun_calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Disable dynamically -> suppressed again.
+        layer.set_stun_responder_enabled(false);
+        layer.set_v4_hole_punch_enabled(false);
+        socket.push(stun_req, remote_addr);
+        socket.push(v4_hp, remote_addr);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), layer.recv_control())
+                .await
+                .is_err()
+        );
+        assert_eq!(stun_calls.load(Ordering::SeqCst), 1);
     }
 }

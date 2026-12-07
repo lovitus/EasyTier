@@ -1,7 +1,10 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{
+        Arc, Mutex as StdMutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -158,6 +161,31 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct UdpSessionLiveGate(Arc<AtomicBool>);
+
+impl UdpSessionLiveGate {
+    pub(crate) fn from_arc(gate: Arc<AtomicBool>) -> Self {
+        Self(gate)
+    }
+
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn as_arc(&self) -> &Arc<AtomicBool> {
+        &self.0
+    }
+}
+
+impl PartialEq for UdpSessionLiveGate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.get() == other.get()
+    }
+}
+
+impl Eq for UdpSessionLiveGate {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UdpSessionListenRequest {
     pub bind: UdpBindOptions,
@@ -165,6 +193,10 @@ pub struct UdpSessionListenRequest {
     pub enable_stun_responder: bool,
     #[serde(default = "default_true")]
     pub enable_v4_hole_punch: bool,
+    #[serde(skip)]
+    pub(crate) stun_responder_gate: Option<UdpSessionLiveGate>,
+    #[serde(skip)]
+    pub(crate) v4_hole_punch_gate: Option<UdpSessionLiveGate>,
 }
 
 impl UdpSessionListenRequest {
@@ -173,6 +205,8 @@ impl UdpSessionListenRequest {
             bind,
             enable_stun_responder: true,
             enable_v4_hole_punch: true,
+            stun_responder_gate: None,
+            v4_hole_punch_gate: None,
         }
     }
 
@@ -183,6 +217,18 @@ impl UdpSessionListenRequest {
 
     pub fn with_enable_v4_hole_punch(mut self, enable_v4_hole_punch: bool) -> Self {
         self.enable_v4_hole_punch = enable_v4_hole_punch;
+        self
+    }
+
+    pub(crate) fn with_live_gates(
+        mut self,
+        stun_responder: Arc<AtomicBool>,
+        v4_hole_punch: Arc<AtomicBool>,
+    ) -> Self {
+        self.enable_stun_responder = stun_responder.load(Ordering::Acquire);
+        self.enable_v4_hole_punch = v4_hole_punch.load(Ordering::Acquire);
+        self.stun_responder_gate = Some(UdpSessionLiveGate::from_arc(stun_responder));
+        self.v4_hole_punch_gate = Some(UdpSessionLiveGate::from_arc(v4_hole_punch));
         self
     }
 }

@@ -33,6 +33,7 @@ pub const SALAMANDER_SALT_LEN: usize = 8;
 pub const MAX_UDP_BATCH_BYTES: usize = 65_535;
 /// Keeps `42 * (1472 + 8) = 62,160 <= 65,535` inside a single stack/preallocated GSO transmit.
 pub const MAX_SALAMANDER_GSO_SEGMENTS: usize = 42;
+const STACK_SALAMANDER_BUF_LEN: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StealthMode {
@@ -317,12 +318,8 @@ impl SalamanderUdpSocket {
         self.gso_disabled.load(Ordering::Relaxed)
     }
 
-    fn send_unsegmented_chunks(
-        &self,
-        scratch: &mut [u8; 65_536],
-        transmit: &Transmit<'_>,
-        seg_size: usize,
-    ) -> io::Result<()> {
+    fn send_unsegmented_chunks(&self, transmit: &Transmit<'_>, seg_size: usize) -> io::Result<()> {
+        let mut stack_buf = [0u8; STACK_SALAMANDER_BUF_LEN];
         for seg in transmit.contents.chunks(seg_size) {
             let wire_len = seg.len() + SALAMANDER_SALT_LEN;
             if wire_len > MAX_UDP_BATCH_BYTES {
@@ -331,15 +328,28 @@ impl SalamanderUdpSocket {
                     "salamander datagram exceeds 65535 bytes",
                 ));
             }
-            let written = self.mask_one_segment(&mut scratch[..wire_len], seg);
-            let single = Transmit {
-                destination: transmit.destination,
-                ecn: transmit.ecn,
-                contents: &scratch[..written],
-                segment_size: None,
-                src_ip: transmit.src_ip,
-            };
-            self.inner.try_send(&single)?;
+            if wire_len <= stack_buf.len() {
+                let written = self.mask_one_segment(&mut stack_buf[..wire_len], seg);
+                let single = Transmit {
+                    destination: transmit.destination,
+                    ecn: transmit.ecn,
+                    contents: &stack_buf[..written],
+                    segment_size: None,
+                    src_ip: transmit.src_ip,
+                };
+                self.inner.try_send(&single)?;
+            } else {
+                let mut heap_buf = vec![0u8; wire_len];
+                let written = self.mask_one_segment(&mut heap_buf, seg);
+                let single = Transmit {
+                    destination: transmit.destination,
+                    ecn: transmit.ecn,
+                    contents: &heap_buf[..written],
+                    segment_size: None,
+                    src_ip: transmit.src_ip,
+                };
+                self.inner.try_send(&single)?;
+            }
         }
         Ok(())
     }
@@ -429,7 +439,6 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
             return Ok(());
         }
 
-        let mut scratch = self.tx_scratch.lock();
         match transmit.segment_size {
             None => {
                 let wire_len = contents.len() + SALAMANDER_SALT_LEN;
@@ -439,15 +448,29 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                         "salamander datagram exceeds 65535 bytes",
                     ));
                 }
-                let written = self.mask_one_segment(&mut scratch[..wire_len], contents);
-                let out = Transmit {
-                    destination: transmit.destination,
-                    ecn: transmit.ecn,
-                    contents: &scratch[..written],
-                    segment_size: None,
-                    src_ip: transmit.src_ip,
-                };
-                self.inner.try_send(&out)
+                if wire_len <= STACK_SALAMANDER_BUF_LEN {
+                    let mut stack_buf = [0u8; STACK_SALAMANDER_BUF_LEN];
+                    let written = self.mask_one_segment(&mut stack_buf[..wire_len], contents);
+                    let out = Transmit {
+                        destination: transmit.destination,
+                        ecn: transmit.ecn,
+                        contents: &stack_buf[..written],
+                        segment_size: None,
+                        src_ip: transmit.src_ip,
+                    };
+                    self.inner.try_send(&out)
+                } else {
+                    let mut scratch = self.tx_scratch.lock();
+                    let written = self.mask_one_segment(&mut scratch[..wire_len], contents);
+                    let out = Transmit {
+                        destination: transmit.destination,
+                        ecn: transmit.ecn,
+                        contents: &scratch[..written],
+                        segment_size: None,
+                        src_ip: transmit.src_ip,
+                    };
+                    self.inner.try_send(&out)
+                }
             }
             Some(0) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -455,7 +478,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
             )),
             Some(seg_size) => {
                 if self.gso_disabled.load(Ordering::Relaxed) {
-                    return self.send_unsegmented_chunks(&mut scratch, transmit, seg_size);
+                    return self.send_unsegmented_chunks(transmit, seg_size);
                 }
 
                 let wire_seg_size = seg_size + SALAMANDER_SALT_LEN;
@@ -468,6 +491,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 let max_segs_per_call = (MAX_UDP_BATCH_BYTES / wire_seg_size).max(1);
                 let max_plain_chunk = max_segs_per_call * seg_size;
 
+                let mut scratch = self.tx_scratch.lock();
                 for (batch_idx, batch_plain) in contents.chunks(max_plain_chunk).enumerate() {
                     let mut write_pos = 0usize;
                     let mut seg_count = 0usize;
@@ -488,6 +512,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                     };
                     if let Err(err) = self.inner.try_send(&out) {
                         if out_segment_size.is_some() && is_gso_fallback_error(&err) {
+                            drop(scratch);
                             if !self.gso_disabled.swap(true, Ordering::Relaxed) {
                                 tracing::warn!(
                                     ?err,
@@ -502,11 +527,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                                 segment_size: None,
                                 src_ip: transmit.src_ip,
                             };
-                            return self.send_unsegmented_chunks(
-                                &mut scratch,
-                                &remaining,
-                                seg_size,
-                            );
+                            return self.send_unsegmented_chunks(&remaining, seg_size);
                         }
                         return Err(err);
                     }

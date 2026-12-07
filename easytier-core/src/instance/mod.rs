@@ -21,7 +21,7 @@ mod vpn_portal_extension;
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use arc_swap::ArcSwap;
@@ -68,7 +68,10 @@ use crate::{
     listener::{
         AcceptedSocketHandler, ExternalListenerFactory, ExternalListenerRequest,
         HostListenerRegistration, ListenerFactory, RunningListenerRegistry,
-        plan::{ListenerRuntimeConfig, PreparedListenerPlan, prepare_listener_plan_with_posture},
+        plan::{
+            ListenerRuntimeConfig, PreparedListenerPlan,
+            prepare_listener_plan_with_posture_and_gates,
+        },
         transport::{
             AcceptedTransport, CoreListenerRuntime, HostAcceptedTcpSocket,
             ProtocolAcceptedTransportHandler,
@@ -422,6 +425,8 @@ where
     tcp_hole_punch: Option<TcpHolePunchConnector<H, PeerManagerCore>>,
     pub(super) listener: Option<Arc<CoreListenerRuntime<H>>>,
     running_listeners: Arc<RunningListenerRegistry>,
+    udp_stun_responder_gate: Arc<AtomicBool>,
+    udp_v4_hole_punch_gate: Arc<AtomicBool>,
     foreign_transport_priority: Arc<ArcSwap<TransportPriority>>,
     foreign_stealth_mode: Arc<ArcSwap<String>>,
     pub(super) udp_hole_punch: Option<CoreUdpHolePunchService<H, PeerManagerCore>>,
@@ -591,12 +596,17 @@ where
             .then_some(config.listeners.as_ref())
             .flatten();
         let peer_priority = peer_manager.transport_priority();
-        let listener_plan = prepare_listener_plan_with_posture(
+        let udp_stun_responder_gate =
+            Arc::new(AtomicBool::new(peer_priority.allows_stun_responder()));
+        let udp_v4_hole_punch_gate =
+            Arc::new(AtomicBool::new(peer_priority.allows_v4_hole_punch_probe()));
+        let listener_plan = prepare_listener_plan_with_posture_and_gates(
             configured_listeners,
             peer_manager.instance_id(),
             adapters.server_protocol.as_deref(),
             adapters.external_listener_factory.as_deref(),
             Some(&peer_priority),
+            Some((&udp_stun_responder_gate, &udp_v4_hole_punch_gate)),
         )?;
         let CoreHostAdapters {
             host,
@@ -921,6 +931,8 @@ where
             tcp_hole_punch,
             listener,
             running_listeners,
+            udp_stun_responder_gate,
+            udp_v4_hole_punch_gate,
             foreign_transport_priority,
             foreign_stealth_mode,
             udp_hole_punch,
@@ -1041,23 +1053,39 @@ where
         if let Some(stun) = &self.stun {
             stun.set_stealth_tid(updated_priority.uses_stealth_stun_tid());
         }
+        self.udp_stun_responder_gate
+            .store(updated_priority.allows_stun_responder(), Ordering::Release);
+        self.udp_v4_hole_punch_gate.store(
+            updated_priority.allows_v4_hole_punch_probe(),
+            Ordering::Release,
+        );
         if let Some(udp_hole_punch) = &self.udp_hole_punch {
-            udp_hole_punch.set_server_enabled(
-                !updated_flags.disable_udp_hole_punching
-                    && updated_priority.allows_passive_udp_hole_punch(),
-            );
+            let allow_udp_punch = !updated_flags.disable_udp_hole_punching
+                && updated_priority.allows_udp_hole_punch();
+            let allow_passive_udp_punch = !updated_flags.disable_udp_hole_punching
+                && updated_priority.allows_passive_udp_hole_punch();
+            udp_hole_punch
+                .reconcile_server(allow_passive_udp_punch)
+                .await;
             if self.state() == CoreInstanceState::Running {
-                udp_hole_punch.start().await?;
+                if allow_udp_punch {
+                    udp_hole_punch.start().await?;
+                } else {
+                    udp_hole_punch.stop().await;
+                }
             }
         }
         #[cfg(feature = "tcp-hole-punch")]
         if let Some(tcp_hole_punch) = &self.tcp_hole_punch {
-            tcp_hole_punch.set_enabled(
-                !updated_flags.disable_tcp_hole_punching
-                    && updated_priority.allows_tcp_hole_punch(),
-            );
+            let allow_tcp_punch = !updated_flags.disable_tcp_hole_punching
+                && updated_priority.allows_tcp_hole_punch();
+            tcp_hole_punch.set_enabled(allow_tcp_punch);
             if self.state() == CoreInstanceState::Running {
-                tcp_hole_punch.run();
+                if allow_tcp_punch {
+                    tcp_hole_punch.run();
+                } else {
+                    tcp_hole_punch.stop().await;
+                }
             }
         }
         self.foreign_transport_priority.store(updated_priority);
@@ -1114,3 +1142,117 @@ mod test_utils;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod posture_hot_reload_tests {
+    use super::*;
+    use crate::{
+        config::{
+            CoreConfig, NetworkIdentity,
+            peers::{HostRoutingPolicy, PeerRuntimeConfig},
+            runtime::CoreInstanceRuntimeConfig,
+        },
+        host::testkit::{TestDns, TestHost},
+        proto::common::StunInfo,
+        socket::SocketContext,
+    };
+
+    #[tokio::test]
+    async fn posture_hot_reload_updates_udp_gates_and_hole_punch_lifecycle() {
+        let mut core = CoreConfig::default();
+        core.node.network_name = "hot-reload-posture".to_owned();
+        core.peer_policy.encryption_required = false;
+        let peer = PortablePeerManagerConfig::new(PeerRuntimeConfig {
+            core,
+            network_identity: NetworkIdentity {
+                network_name: "hot-reload-posture".to_owned(),
+                network_secret: Some(String::new()),
+                network_secret_digest: None,
+            },
+            stun_info: StunInfo::default(),
+            feature_flags: Default::default(),
+            secure_mode: None,
+            host_routing: HostRoutingPolicy::default(),
+        });
+        let connectivity = CoreConnectivityConfig {
+            listeners: Some(ListenerRuntimeConfig::new(
+                vec!["udp://127.0.0.1:0".parse().unwrap()],
+                false,
+                SocketContext::default(),
+            )),
+            ..Default::default()
+        };
+        let config = CoreInstanceConfig {
+            instance_name: "hot-reload-posture".to_owned(),
+            peer,
+            connectivity,
+            vpn_portal: None,
+            managed_credentials: Vec::new(),
+        };
+        let (packet_sink, _packet_rx) = tokio::sync::mpsc::channel(16);
+        let adapters = CoreHostAdapters::new(
+            Arc::new(TestHost::default()),
+            Arc::new(TestDns),
+            Arc::new(packet_sink),
+            CoreProcessRuntime::new(),
+        );
+        let instance = CoreInstance::new(config.clone(), adapters).unwrap();
+        instance.start().await.unwrap();
+
+        assert!(!instance.udp_stun_responder_gate.load(Ordering::Acquire));
+        assert!(!instance.udp_v4_hole_punch_gate.load(Ordering::Acquire));
+        assert!(!instance.udp_hole_punch.as_ref().unwrap().is_started());
+        #[cfg(feature = "tcp-hole-punch")]
+        assert!(!instance.tcp_hole_punch.as_ref().unwrap().is_started());
+
+        let mut compat_runtime = CoreInstanceRuntimeConfig {
+            services: config.connectivity.runtime.clone(),
+            peer: Arc::new(config.peer.snapshot.clone()),
+        };
+        Arc::make_mut(&mut compat_runtime.peer)
+            .flags
+            .transport_priority = "compatibility-first".to_owned();
+        instance
+            .update_runtime_config(compat_runtime)
+            .await
+            .unwrap();
+
+        assert!(instance.udp_stun_responder_gate.load(Ordering::Acquire));
+        assert!(instance.udp_v4_hole_punch_gate.load(Ordering::Acquire));
+        assert!(instance.udp_hole_punch.as_ref().unwrap().is_started());
+        #[cfg(feature = "tcp-hole-punch")]
+        assert!(instance.tcp_hole_punch.as_ref().unwrap().is_started());
+
+        let mut speed_runtime = CoreInstanceRuntimeConfig {
+            services: config.connectivity.runtime.clone(),
+            peer: Arc::new(config.peer.snapshot.clone()),
+        };
+        Arc::make_mut(&mut speed_runtime.peer)
+            .flags
+            .transport_priority = "speed-first".to_owned();
+        instance.update_runtime_config(speed_runtime).await.unwrap();
+
+        assert!(!instance.udp_stun_responder_gate.load(Ordering::Acquire));
+        assert!(!instance.udp_v4_hole_punch_gate.load(Ordering::Acquire));
+        assert!(instance.udp_hole_punch.as_ref().unwrap().is_started());
+        #[cfg(feature = "tcp-hole-punch")]
+        assert!(!instance.tcp_hole_punch.as_ref().unwrap().is_started());
+
+        let stealth_runtime = CoreInstanceRuntimeConfig {
+            services: config.connectivity.runtime.clone(),
+            peer: Arc::new(config.peer.snapshot.clone()),
+        };
+        instance
+            .update_runtime_config(stealth_runtime)
+            .await
+            .unwrap();
+
+        assert!(!instance.udp_stun_responder_gate.load(Ordering::Acquire));
+        assert!(!instance.udp_v4_hole_punch_gate.load(Ordering::Acquire));
+        assert!(!instance.udp_hole_punch.as_ref().unwrap().is_started());
+        #[cfg(feature = "tcp-hole-punch")]
+        assert!(!instance.tcp_hole_punch.as_ref().unwrap().is_started());
+
+        instance.stop().await;
+    }
+}

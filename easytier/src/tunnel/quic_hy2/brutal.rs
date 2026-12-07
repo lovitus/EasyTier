@@ -8,9 +8,10 @@ use std::{
 };
 
 use atomic_shim::AtomicU64;
+use easytier_core::tunnel::TunnelError;
 use quinn::{
-    EndpointConfig, MtuDiscoveryConfig, TransportConfig, VarInt,
-    congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics},
+    AckFrequencyConfig, EndpointConfig, MtuDiscoveryConfig, TransportConfig, VarInt,
+    congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics, CubicConfig},
 };
 use quinn_proto::RttEstimator;
 
@@ -31,11 +32,73 @@ pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const BRUTAL_MAX_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
-const BRUTAL_MIN_WINDOW_MTU_MULT: u64 = 10;
+const BRUTAL_MIN_WINDOW_MTU_MULT: u64 = 2;
 const ACK_LOSS_SLOTS: usize = 5;
-const MIN_SAMPLE_PACKETS_FOR_LOSS_RATE: u64 = 16;
-const SEVERE_LOSS_ACK_RATE_FLOOR: f64 = 0.5;
+const MIN_SAMPLE_PACKETS_FOR_LOSS_RATE: u64 = 32;
+const SEVERE_LOSS_RECOVERY_ACK_RATE: f64 = 0.65;
+const SEVERE_LOSS_TAPER_LOW_ACK_RATE: f64 = 0.45;
+const SEVERE_STEPDOWN_HOLD_DURATION: Duration = Duration::from_secs(2);
 const MIN_EFFECTIVE_SRTT: Duration = Duration::from_millis(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuicHy2Profile {
+    Baseline,
+    #[default]
+    JitterBbr,
+    JitterBbrFixedMtu,
+    JitterCubic,
+    JitterBrutal,
+    HybridStream,
+}
+
+impl QuicHy2Profile {
+    pub fn parse(raw: &str) -> Result<Self, TunnelError> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" | "auto" | "jitter-bbr" => Ok(Self::JitterBbr),
+            "baseline" => Ok(Self::Baseline),
+            "jitter-bbr-fixed-mtu" => Ok(Self::JitterBbrFixedMtu),
+            "jitter-cubic" => Ok(Self::JitterCubic),
+            "jitter-brutal" => Ok(Self::JitterBrutal),
+            "hybrid-stream" => Ok(Self::HybridStream),
+            _ => Err(TunnelError::InvalidAddr(format!(
+                "unknown quic-hy2 profile: '{raw}'"
+            ))),
+        }
+    }
+
+    pub fn resolve(url: &url::Url, flags_profile: &str) -> Result<Self, TunnelError> {
+        let mut url_override: Option<String> = None;
+        for (k, v) in url.query_pairs() {
+            if k.eq_ignore_ascii_case("profile") {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    let _ = Self::parse(trimmed)?;
+                    url_override = Some(trimmed.to_owned());
+                }
+            }
+        }
+        match url_override {
+            Some(raw) => Self::parse(&raw),
+            None => Self::parse(flags_profile),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::JitterBbr => "jitter-bbr",
+            Self::JitterBbrFixedMtu => "jitter-bbr-fixed-mtu",
+            Self::JitterCubic => "jitter-cubic",
+            Self::JitterBrutal => "jitter-brutal",
+            Self::HybridStream => "hybrid-stream",
+        }
+    }
+
+    pub const fn is_hybrid_stream(self) -> bool {
+        matches!(self, Self::HybridStream)
+    }
+}
 
 #[inline]
 pub const fn mbps_to_bytes_per_sec(mbps: u32) -> u64 {
@@ -75,6 +138,16 @@ pub const fn effective_pmtu_upper_bound(is_ipv6: bool, stealth_mode: StealthMode
 pub fn build_endpoint_config(stealth_mode: StealthMode) -> EndpointConfig {
     let mut cfg = EndpointConfig::default();
     let max_udp_payload = effective_endpoint_max_udp_payload(stealth_mode);
+    debug_assert!(
+        usize::from(effective_pmtu_upper_bound(false, stealth_mode))
+            + usize::from(stealth_overhead_bytes(stealth_mode))
+            <= usize::from(max_udp_payload)
+    );
+    debug_assert!(
+        usize::from(effective_pmtu_upper_bound(true, stealth_mode))
+            + usize::from(stealth_overhead_bytes(stealth_mode))
+            <= usize::from(max_udp_payload)
+    );
     cfg.max_udp_payload_size(max_udp_payload)
         .expect("effective QUIC max_udp_payload_size is valid");
     cfg
@@ -153,15 +226,19 @@ struct AckLossSlot {
 /// - Uses `rtt.get()` (`smoothed_rtt`) capped at `2 * rtt.min()` to eliminate bufferbloat runaways.
 /// - Multiplies target BDP by `4 / 5` to cancel Quinn's `1.25x` (`5 / 4`) pacer multiplier.
 /// - Clamps dynamically to `min(local_tx_bps, negotiated_peer_rx_bps) / active_endpoint_conns.max(1)`.
-/// - Steps down `0.5x` on `is_persistent_congestion` or severe collapse (`ack_rate < 0.5`).
+/// - Smoothly tapers loss compensation across `0.65..0.45` and holds `0.5x` step-down on
+///   `is_persistent_congestion` or severe collapse (`ack_rate < 0.45`) until sustained recovery.
 #[derive(Debug, Clone)]
 pub struct BrutalController {
     shared: Arc<BrutalSharedState>,
     epoch: Instant,
+    last_now: Instant,
     mtu: u16,
     capped_srtt: Duration,
+    has_rtt_sample: bool,
     slots: [AckLossSlot; ACK_LOSS_SLOTS],
     severe_congestion_stepdown: bool,
+    stepdown_since: Option<Instant>,
     current_window: u64,
 }
 
@@ -171,13 +248,16 @@ impl BrutalController {
         let mut ctrl = Self {
             shared,
             epoch: now,
+            last_now: now,
             mtu,
             capped_srtt: Duration::from_millis(50),
+            has_rtt_sample: false,
             slots: [AckLossSlot::default(); ACK_LOSS_SLOTS],
             severe_congestion_stepdown: false,
+            stepdown_since: None,
             current_window: u64::from(mtu) * BRUTAL_MIN_WINDOW_MTU_MULT,
         };
-        ctrl.recompute_window(now);
+        ctrl.recompute_window(now, false);
         ctrl
     }
 
@@ -200,7 +280,7 @@ impl BrutalController {
         slot
     }
 
-    pub fn observed_ack_rate(&self, now: Instant) -> f64 {
+    fn observed_ack_rate_with_sample(&self, now: Instant) -> (f64, bool) {
         let cur_sec = self.sec_since_epoch(now);
         let mut acked = 0u64;
         let mut lost = 0u64;
@@ -213,9 +293,13 @@ impl BrutalController {
         let total = acked.saturating_add(lost);
         let min_sample = u64::from(self.mtu) * MIN_SAMPLE_PACKETS_FOR_LOSS_RATE;
         if total < min_sample || total == 0 {
-            return 1.0;
+            return (1.0, false);
         }
-        (acked as f64) / (total as f64)
+        ((acked as f64) / (total as f64), true)
+    }
+
+    pub fn observed_ack_rate(&self, now: Instant) -> f64 {
+        self.observed_ack_rate_with_sample(now).0
     }
 
     #[inline]
@@ -240,29 +324,49 @@ impl BrutalController {
             .saturating_mul(4))
             / (5 * 1_000_000_000u128);
 
-        let raw_window = if severe_stepdown || ack_rate < SEVERE_LOSS_ACK_RATE_FLOOR {
+        let raw_window = if severe_stepdown || ack_rate < SEVERE_LOSS_TAPER_LOW_ACK_RATE {
             (base_bdp / 2) as u64
+        } else if ack_rate < SEVERE_LOSS_RECOVERY_ACK_RATE {
+            let t = ((ack_rate - SEVERE_LOSS_TAPER_LOW_ACK_RATE)
+                / (SEVERE_LOSS_RECOVERY_ACK_RATE - SEVERE_LOSS_TAPER_LOW_ACK_RATE))
+                .clamp(0.0, 1.0);
+            let max_comp = 1.0 / SEVERE_LOSS_RECOVERY_ACK_RATE;
+            let mult = 0.5 + t * (max_comp - 0.5);
+            ((base_bdp as f64) * mult) as u64
         } else {
-            let clamped_ack = ack_rate.clamp(SEVERE_LOSS_ACK_RATE_FLOOR, 1.0);
+            let clamped_ack = ack_rate.clamp(SEVERE_LOSS_RECOVERY_ACK_RATE, 1.0);
             ((base_bdp as f64) / clamped_ack) as u64
         };
 
         raw_window.clamp(min_window, BRUTAL_MAX_WINDOW_BYTES)
     }
 
-    fn recompute_window(&mut self, now: Instant) {
-        let ack_rate = self.observed_ack_rate(now);
-        if ack_rate < SEVERE_LOSS_ACK_RATE_FLOOR {
+    fn recompute_window(&mut self, now: Instant, allow_stepdown_latch: bool) {
+        let (ack_rate, has_sample) = self.observed_ack_rate_with_sample(now);
+        if allow_stepdown_latch && has_sample && ack_rate < SEVERE_LOSS_TAPER_LOW_ACK_RATE {
             self.severe_congestion_stepdown = true;
+            self.stepdown_since = Some(now);
         }
-        self.current_window = Self::compute_window_bytes(
-            self.shared.effective_bps(),
-            self.capped_srtt,
-            self.capped_srtt,
-            ack_rate,
-            self.severe_congestion_stepdown,
-            self.mtu,
-        );
+        let effective_bps = self.shared.effective_bps();
+        if self.has_rtt_sample {
+            self.current_window = Self::compute_window_bytes(
+                effective_bps,
+                self.capped_srtt,
+                self.capped_srtt,
+                ack_rate,
+                self.severe_congestion_stepdown,
+                self.mtu,
+            );
+        } else {
+            let clamped_mtu = u64::from(self.mtu.max(INITIAL_QUIC_MTU));
+            let min_window = clamped_mtu * BRUTAL_MIN_WINDOW_MTU_MULT;
+            let ten_ms_bytes = ((effective_bps as u128).saturating_mul(10) / 1_000) as u64;
+            let mut pre_rtt_window = ten_ms_bytes.min(clamped_mtu * 32);
+            if self.severe_congestion_stepdown || ack_rate < SEVERE_LOSS_TAPER_LOW_ACK_RATE {
+                pre_rtt_window /= 2;
+            }
+            self.current_window = pre_rtt_window.clamp(min_window, BRUTAL_MAX_WINDOW_BYTES);
+        }
     }
 }
 
@@ -275,6 +379,8 @@ impl Controller for BrutalController {
         _app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        self.last_now = now;
+        self.has_rtt_sample = true;
         let srtt = rtt.get();
         let min_rtt = rtt.min();
         self.capped_srtt = if min_rtt.is_zero() {
@@ -287,11 +393,17 @@ impl Controller for BrutalController {
             let slot = self.slot_mut(now);
             slot.acked_bytes = slot.acked_bytes.saturating_add(bytes);
         }
-        let ack_rate = self.observed_ack_rate(now);
-        if self.severe_congestion_stepdown && ack_rate >= SEVERE_LOSS_ACK_RATE_FLOOR {
-            self.severe_congestion_stepdown = false;
+        let (ack_rate, has_sample) = self.observed_ack_rate_with_sample(now);
+        if self.severe_congestion_stepdown {
+            let held_long_enough = self.stepdown_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= SEVERE_STEPDOWN_HOLD_DURATION
+            });
+            if held_long_enough && has_sample && ack_rate >= SEVERE_LOSS_RECOVERY_ACK_RATE {
+                self.severe_congestion_stepdown = false;
+                self.stepdown_since = None;
+            }
         }
-        self.recompute_window(now);
+        self.recompute_window(now, true);
     }
 
     fn on_congestion_event(
@@ -301,19 +413,21 @@ impl Controller for BrutalController {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        self.last_now = now;
         {
             let slot = self.slot_mut(now);
             slot.lost_bytes = slot.lost_bytes.saturating_add(lost_bytes);
         }
         if is_persistent_congestion {
             self.severe_congestion_stepdown = true;
+            self.stepdown_since = Some(now);
         }
-        self.recompute_window(now);
+        self.recompute_window(now, true);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.mtu = new_mtu.max(INITIAL_QUIC_MTU);
-        self.recompute_window(self.epoch);
+        self.recompute_window(self.last_now, false);
     }
 
     fn window(&self) -> u64 {
@@ -346,21 +460,26 @@ impl Controller for BrutalController {
     }
 }
 
-/// Builds a tuned `quinn::TransportConfig` for `quic-hy2`:
-/// - `tx_mbps == 0`: Quinn's built-in **BBR** (`BbrConfig::default()`).
-/// - `tx_mbps > 0`: Storm-safe **`BrutalConfig`** sharing `BrutalSharedState`.
+/// Builds a tuned `quinn::TransportConfig` for `quic-hy2` according to [`QuicHy2Profile`].
 pub fn build_hy2_transport_config(
     is_ipv6: bool,
     brutal_state: Option<Arc<BrutalSharedState>>,
     stealth_mode: StealthMode,
+    profile: QuicHy2Profile,
 ) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
 
+    let upper_bound = effective_pmtu_upper_bound(is_ipv6, stealth_mode);
+    debug_assert!(
+        usize::from(upper_bound) + usize::from(stealth_overhead_bytes(stealth_mode))
+            <= usize::from(effective_endpoint_max_udp_payload(stealth_mode))
+    );
+
     let mut mtud = MtuDiscoveryConfig::default();
-    mtud.upper_bound(effective_pmtu_upper_bound(is_ipv6, stealth_mode));
+    mtud.upper_bound(upper_bound);
 
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(32))
-        .max_concurrent_uni_streams(VarInt::from_u32(8))
+        .max_concurrent_uni_streams(VarInt::from_u32(32))
         .send_window(SEND_WINDOW_BYTES)
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(CONN_RECEIVE_WINDOW_BYTES))
@@ -372,15 +491,60 @@ pub fn build_hy2_transport_config(
                 .try_into()
                 .expect("30s fits in QUIC IdleTimeout"),
         ))
-        .initial_mtu(INITIAL_QUIC_MTU)
-        .min_mtu(INITIAL_QUIC_MTU)
-        .mtu_discovery_config(Some(mtud))
         .enable_segmentation_offload(true);
 
-    if let Some(shared) = brutal_state {
-        cfg.congestion_controller_factory(Arc::new(BrutalConfig::new(shared)));
-    } else {
-        cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
+    match profile {
+        QuicHy2Profile::Baseline => {
+            cfg.initial_mtu(INITIAL_QUIC_MTU)
+                .min_mtu(INITIAL_QUIC_MTU)
+                .mtu_discovery_config(Some(mtud));
+        }
+        QuicHy2Profile::JitterBbrFixedMtu => {
+            let mut ack_freq = AckFrequencyConfig::default();
+            ack_freq
+                .ack_eliciting_threshold(VarInt::from_u32(2))
+                .max_ack_delay(Some(Duration::from_millis(10)))
+                .reordering_threshold(VarInt::from_u32(63));
+            mtud.black_hole_cooldown(Duration::from_secs(3));
+            cfg.packet_threshold(64)
+                .time_threshold(2.0)
+                .ack_frequency_config(Some(ack_freq))
+                .initial_mtu(upper_bound)
+                .min_mtu(upper_bound)
+                .mtu_discovery_config(Some(mtud));
+        }
+        QuicHy2Profile::JitterBbr
+        | QuicHy2Profile::JitterCubic
+        | QuicHy2Profile::JitterBrutal
+        | QuicHy2Profile::HybridStream => {
+            let mut ack_freq = AckFrequencyConfig::default();
+            ack_freq
+                .ack_eliciting_threshold(VarInt::from_u32(2))
+                .max_ack_delay(Some(Duration::from_millis(10)))
+                .reordering_threshold(VarInt::from_u32(63));
+            mtud.black_hole_cooldown(Duration::from_secs(3));
+            cfg.packet_threshold(64)
+                .time_threshold(2.0)
+                .ack_frequency_config(Some(ack_freq))
+                .initial_mtu(upper_bound)
+                .min_mtu(INITIAL_QUIC_MTU)
+                .mtu_discovery_config(Some(mtud));
+        }
+    }
+
+    match profile {
+        QuicHy2Profile::JitterCubic => {
+            let mut cubic = CubicConfig::default();
+            cubic.initial_window(32 * u64::from(IPV4_PMTU_UPPER_BOUND));
+            cfg.congestion_controller_factory(Arc::new(cubic));
+        }
+        _ => {
+            if let Some(shared) = brutal_state {
+                cfg.congestion_controller_factory(Arc::new(BrutalConfig::new(shared)));
+            } else {
+                cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
+            }
+        }
     }
 
     Arc::new(cfg)
@@ -389,6 +553,71 @@ pub fn build_hy2_transport_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quic_hy2_profile_parses_and_resolves_url_override_strictly() {
+        assert_eq!(
+            QuicHy2Profile::parse("").unwrap(),
+            QuicHy2Profile::JitterBbr
+        );
+        assert_eq!(
+            QuicHy2Profile::parse("auto").unwrap(),
+            QuicHy2Profile::JitterBbr
+        );
+        assert_eq!(
+            QuicHy2Profile::parse("BASELINE").unwrap(),
+            QuicHy2Profile::Baseline
+        );
+        assert_eq!(
+            QuicHy2Profile::parse("jitter-bbr").unwrap(),
+            QuicHy2Profile::JitterBbr
+        );
+        assert_eq!(
+            QuicHy2Profile::parse("jitter-bbr-fixed-mtu").unwrap(),
+            QuicHy2Profile::JitterBbrFixedMtu
+        );
+        assert_eq!(
+            QuicHy2Profile::parse("jitter-cubic").unwrap(),
+            QuicHy2Profile::JitterCubic
+        );
+        assert_eq!(
+            QuicHy2Profile::parse("jitter-brutal").unwrap(),
+            QuicHy2Profile::JitterBrutal
+        );
+        assert_eq!(
+            QuicHy2Profile::parse("hybrid-stream").unwrap(),
+            QuicHy2Profile::HybridStream
+        );
+        assert!(QuicHy2Profile::parse("bogus-profile").is_err());
+
+        let base_url: url::Url = "quic-hy2://198.51.100.1:11014".parse().unwrap();
+        assert_eq!(
+            QuicHy2Profile::resolve(&base_url, "jitter-cubic").unwrap(),
+            QuicHy2Profile::JitterCubic
+        );
+
+        let override_url: url::Url = "quic-hy2://198.51.100.1:11014?profile=hybrid-stream"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            QuicHy2Profile::resolve(&override_url, "baseline").unwrap(),
+            QuicHy2Profile::HybridStream
+        );
+
+        let auto_override_url: url::Url = "quic-hy2://198.51.100.1:11014?profile=auto"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            QuicHy2Profile::resolve(&auto_override_url, "baseline").unwrap(),
+            QuicHy2Profile::JitterBbr
+        );
+
+        let bad_override_url: url::Url = "quic-hy2://198.51.100.1:11014?profile=unknown"
+            .parse()
+            .unwrap();
+        assert!(QuicHy2Profile::resolve(&bad_override_url, "baseline").is_err());
+        assert!(QuicHy2Profile::resolve(&base_url, "invalid-flag").is_err());
+    }
 
     #[test]
     fn salamander_clamps_endpoint_payload_and_pmtu_bounds_by_8_bytes() {
@@ -410,12 +639,140 @@ mod tests {
             1416
         );
 
+        // Verify RX buffer headroom invariant: PMTU upper bound + 8B salt <= endpoint max payload.
+        assert!(
+            usize::from(effective_pmtu_upper_bound(false, StealthMode::Salamander))
+                + SALAMANDER_SALT_LEN
+                <= usize::from(effective_endpoint_max_udp_payload(StealthMode::Salamander))
+        );
+        assert!(
+            usize::from(effective_pmtu_upper_bound(true, StealthMode::Salamander))
+                + SALAMANDER_SALT_LEN
+                <= usize::from(effective_endpoint_max_udp_payload(StealthMode::Salamander))
+        );
+
         let ep_h3 = build_endpoint_config(StealthMode::H3);
         let ep_sal = build_endpoint_config(StealthMode::Salamander);
         assert_eq!(ep_h3.get_max_udp_payload_size(), 1472);
         assert_eq!(ep_sal.get_max_udp_payload_size(), 1464);
 
-        let _ = build_hy2_transport_config(false, None, StealthMode::Salamander);
-        let _ = build_hy2_transport_config(true, None, StealthMode::Salamander);
+        for profile in [
+            QuicHy2Profile::Baseline,
+            QuicHy2Profile::JitterBbr,
+            QuicHy2Profile::JitterBbrFixedMtu,
+            QuicHy2Profile::JitterCubic,
+            QuicHy2Profile::JitterBrutal,
+            QuicHy2Profile::HybridStream,
+        ] {
+            let _ = build_hy2_transport_config(false, None, StealthMode::Salamander, profile);
+            let _ = build_hy2_transport_config(true, None, StealthMode::Salamander, profile);
+        }
+    }
+
+    #[test]
+    fn brutal_on_mtu_update_uses_last_now_and_ignores_stale_loss_slots() {
+        let active_conns = Arc::new(AtomicUsize::new(1));
+        let shared = BrutalSharedState::from_mbps(100, active_conns);
+        let t0 = Instant::now();
+        let mut ctrl = BrutalController::new(shared, t0, 1200);
+        let rtt = RttEstimator::new(Duration::from_millis(40));
+
+        // Record heavy loss at t0 (e.g. startup burst), then advance 10s (> ACK_LOSS_SLOTS).
+        ctrl.on_congestion_event(t0, t0, false, 64 * 1200);
+        let t1 = t0 + Duration::from_secs(10);
+        // Simulate sustained clean ACKs at t1 (32 * 1444 bytes).
+        ctrl.on_ack(t1, t1, 40 * 1444, false, &rtt);
+        assert!(
+            !ctrl.severe_congestion_stepdown,
+            "clean ACKs at t1 must have cleared stepdown"
+        );
+
+        // MTU probe completes at t1: must use last_now (t1), NOT self.epoch (t0),
+        // and must NOT resurrect stale loss from t0!
+        ctrl.on_mtu_update(1444);
+        assert!(!ctrl.severe_congestion_stepdown);
+    }
+
+    #[test]
+    fn brutal_stepdown_requires_hold_duration_and_32_mtu_sample_and_smooth_taper() {
+        let active_conns = Arc::new(AtomicUsize::new(1));
+        let shared = BrutalSharedState::from_mbps(100, active_conns);
+        let t0 = Instant::now();
+        let mut ctrl = BrutalController::new(shared, t0, 1400);
+
+        // Pre-RTT-sample initial window is conservatively bounded to min(bps * 10ms, 32 * mtu).
+        assert_eq!(ctrl.initial_window(), 32 * 1400);
+        assert_eq!(ctrl.window(), 32 * 1400);
+
+        // Persistent congestion sets stepdown; a small ACK < 2s / < 32*mtu must NOT clear it.
+        let rtt = RttEstimator::new(Duration::from_millis(50));
+        ctrl.on_congestion_event(t0, t0, true, 1400);
+        assert!(ctrl.severe_congestion_stepdown);
+        ctrl.on_ack(t0 + Duration::from_millis(500), t0, 1400, false, &rtt);
+        assert!(
+            ctrl.severe_congestion_stepdown,
+            "single small ACK before 2s hold and 32*mtu sample must not clear stepdown"
+        );
+
+        // Even after 3s, < 32*mtu sample bytes must NOT clear stepdown.
+        let t3 = t0 + Duration::from_secs(3);
+        ctrl.on_ack(t3, t3, 1400, false, &rtt);
+        assert!(
+            ctrl.severe_congestion_stepdown,
+            "insufficient sample bytes (< 32*mtu) must not clear stepdown"
+        );
+
+        // With >= 2s elapsed and >= 32*mtu ACKed cleanly, stepdown clears.
+        ctrl.on_ack(t3, t3, 32 * 1400, false, &rtt);
+        assert!(!ctrl.severe_congestion_stepdown);
+
+        // Smooth piecewise loss curve across 0.45..0.65 (no 4x cliff at 0.50).
+        let w_44 = BrutalController::compute_window_bytes(
+            12_500_000,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            0.44,
+            false,
+            1400,
+        );
+        let w_45 = BrutalController::compute_window_bytes(
+            12_500_000,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            0.45,
+            false,
+            1400,
+        );
+        let w_55 = BrutalController::compute_window_bytes(
+            12_500_000,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            0.55,
+            false,
+            1400,
+        );
+        let w_65 = BrutalController::compute_window_bytes(
+            12_500_000,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            0.65,
+            false,
+            1400,
+        );
+        assert_eq!(w_44, 500_000);
+        assert_eq!(w_45, 500_000);
+        assert!(w_45 < w_55 && w_55 < w_65, "{w_45} < {w_55} < {w_65}");
+        assert!((w_65 as i64 - (1_000_000.0 / 0.65) as i64).abs() <= 1);
+
+        // Low-RTT LAN (0.54ms at 100 Mbps): BDP*4/5 = 5,400 B is NOT inflated to 10 * mtu.
+        let w_lan = BrutalController::compute_window_bytes(
+            12_500_000,
+            Duration::from_micros(540),
+            Duration::from_micros(540),
+            1.0,
+            false,
+            1444,
+        );
+        assert_eq!(w_lan, 5_400);
     }
 }

@@ -1641,7 +1641,16 @@ impl PeerManagerCore {
     }
 
     pub fn transport_priority_spec(&self) -> String {
-        self.context.flags().transport_priority
+        let flags = self.context.flags();
+        if self.transport_priority.load().is_compatibility_preset() {
+            format!(
+                "{}|default_protocol={}",
+                flags.transport_priority.trim(),
+                flags.default_protocol.trim()
+            )
+        } else {
+            flags.transport_priority
+        }
     }
 
     pub fn peer_best_direct_priority_rank(
@@ -5346,5 +5355,37 @@ mod tests {
 
         assert!(tracker.has(peer_id, Instant::now(), |_| false));
         tracker.mark(peer_id, false, true, |_| false);
+    }
+
+    #[tokio::test]
+    async fn transport_priority_spec_includes_default_protocol_for_compatibility_preset() {
+        let (packet_tx, _packet_rx) = crate::host::packet::host_packet_channel();
+        let mut runtime = crate::config::peers::PeerRuntimeSnapshot::default().runtime;
+        runtime.core.node.network_name = "spec-net".to_owned();
+        let mut config = PortablePeerManagerConfig::new(runtime.clone());
+        config.snapshot.flags.transport_priority = "compatibility-first".to_owned();
+        config.snapshot.flags.default_protocol = "tcp".to_owned();
+
+        let pm = PeerManagerCore::new_portable_for_test(config, packet_tx).unwrap();
+        assert_eq!(
+            pm.transport_priority_spec(),
+            "compatibility-first|default_protocol=tcp"
+        );
+
+        let mut next = pm.runtime_config_snapshot().as_ref().clone();
+        let peer_snapshot = Arc::make_mut(&mut next.peer);
+        peer_snapshot.flags.default_protocol = "quic".to_owned();
+        pm.update_runtime_config(next).await.unwrap();
+        assert_eq!(
+            pm.transport_priority_spec(),
+            "compatibility-first|default_protocol=quic"
+        );
+
+        let mut stealth_next = pm.runtime_config_snapshot().as_ref().clone();
+        let peer_snapshot = Arc::make_mut(&mut stealth_next.peer);
+        peer_snapshot.flags.transport_priority = "auto".to_owned();
+        peer_snapshot.flags.default_protocol = "udp".to_owned();
+        pm.update_runtime_config(stealth_next).await.unwrap();
+        assert_eq!(pm.transport_priority_spec(), "auto");
     }
 }

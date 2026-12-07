@@ -222,6 +222,22 @@ pub(crate) async fn start_external_udp_port_mapping(
     }))
 }
 
+pub(crate) fn is_globally_routable_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !is_cgnat_ipv4(ip)
+}
+
+fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    // RFC 6598 Shared Address Space (100.64.0.0/10)
+    let octets = ip.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
 pub(crate) fn resolve_external_mapped_socket_addr(
     stun_info: Option<&crate::proto::common::StunInfo>,
     gateway_external_ip: Option<Ipv4Addr>,
@@ -235,10 +251,10 @@ pub(crate) fn resolve_external_mapped_socket_addr(
             info.public_ip.iter().find_map(|raw| {
                 raw.parse::<Ipv4Addr>()
                     .ok()
-                    .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+                    .filter(|ip| is_globally_routable_ipv4(*ip))
             })
         })
-        .or_else(|| gateway_external_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback()))?;
+        .or_else(|| gateway_external_ip.filter(|ip| is_globally_routable_ipv4(*ip)))?;
     Some(SocketAddr::from((public_ip, gateway_external_port)))
 }
 
@@ -384,7 +400,7 @@ mod tests {
         }
 
         fn local_addr(&self) -> SocketAddr {
-            "192.168.1.5:11010".parse().unwrap()
+            "127.0.0.1:11010".parse().unwrap()
         }
 
         fn gateway_external_port(&self) -> u16 {
@@ -551,5 +567,59 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(removals.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn resolve_external_mapped_socket_addr_rejects_non_globally_routable_ips() {
+        let non_routable = [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 127, 255, 254),
+            Ipv4Addr::new(169, 254, 1, 1),
+            Ipv4Addr::new(224, 0, 0, 1),
+        ];
+
+        for ip in non_routable {
+            let stun = crate::proto::common::StunInfo {
+                public_ip: vec![ip.to_string()],
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_external_mapped_socket_addr(Some(&stun), Some(ip), 41014),
+                None,
+                "expected non-routable IP {ip} to be rejected"
+            );
+        }
+
+        // Public IPv4 adjacent to CGNAT 100.64.0.0/10 must be accepted, and STUN overrides IGD.
+        let stun_only_cgnat = crate::proto::common::StunInfo {
+            public_ip: vec!["100.64.1.2".to_owned(), "203.0.113.9".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_external_mapped_socket_addr(
+                Some(&stun_only_cgnat),
+                Some(Ipv4Addr::new(192, 168, 1, 1)),
+                41014
+            ),
+            Some("203.0.113.9:41014".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_external_mapped_socket_addr(
+                None,
+                Some(Ipv4Addr::new(100, 63, 255, 254)),
+                41014
+            ),
+            Some("100.63.255.254:41014".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_external_mapped_socket_addr(None, Some(Ipv4Addr::new(100, 128, 0, 1)), 41014),
+            Some("100.128.0.1:41014".parse().unwrap())
+        );
     }
 }

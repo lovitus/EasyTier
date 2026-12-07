@@ -543,7 +543,7 @@ function selectStealthMode(mode: (typeof STEALTH_MODE_OPTIONS)[number]): void {
                     <label for="quic_tx_mbps">{{ t('quic_tx_mbps') }}</label>
                     <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('quic_tx_mbps_help')"></span>
                   </div>
-                  <InputNumber id="quic_tx_mbps" v-model="curNetwork.quic_tx_mbps" :format="false" :min="0"
+                  <InputNumber id="quic_tx_mbps" v-model="curNetwork.quic_tx_mbps" :format="false" :min="0" :max="4294967295"
                     :placeholder="t('quic_mbps_placeholder')" fluid />
                 </div>
                 <div class="flex flex-col gap-2 basis-5/12 grow">
@@ -551,7 +551,7 @@ function selectStealthMode(mode: (typeof STEALTH_MODE_OPTIONS)[number]): void {
                     <label for="quic_rx_mbps">{{ t('quic_rx_mbps') }}</label>
                     <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('quic_rx_mbps_help')"></span>
                   </div>
-                  <InputNumber id="quic_rx_mbps" v-model="curNetwork.quic_rx_mbps" :format="false" :min="0"
+                  <InputNumber id="quic_rx_mbps" v-model="curNetwork.quic_rx_mbps" :format="false" :min="0" :max="4294967295"
                     :placeholder="t('quic_mbps_placeholder')" fluid />
                 </div>
               </div>

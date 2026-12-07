@@ -5,6 +5,7 @@ import {
 } from '../generated/proto/acl'
 import type { NetworkConfig } from './network'
 
+const UINT32_MAX = 0xffffffff
 const UINT64_MAX = (1n << 64n) - 1n
 
 type JsonRecord = Record<string, unknown>
@@ -13,6 +14,8 @@ export function prepareNetworkConfigForProtoJson(config: NetworkConfig): Network
   const prepared = dropUnsupportedJsonValues(applyLegacyAclDefaults(config)) as NetworkConfig
   const record = prepared as JsonRecord
   normalizeLegacyOptionalUint64(record, 'instance_recv_bps_limit')
+  normalizeLegacyOptionalUint32(record, 'quic_tx_mbps')
+  normalizeLegacyOptionalUint32(record, 'quic_rx_mbps')
   return prepared
 }
 
@@ -67,6 +70,27 @@ function dropUnsupportedJsonValues(value: unknown): unknown {
 
 function isJsonRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null
+}
+
+function normalizeLegacyOptionalUint32(obj: JsonRecord, key: string): void {
+  const value = obj[key]
+  if (value === undefined) return
+  if (value === null || (typeof value === 'string' && value.trim() === '')) {
+    delete obj[key]
+    return
+  }
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    delete obj[key]
+    return
+  }
+
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0 || n > UINT32_MAX) {
+    delete obj[key]
+    return
+  }
+
+  obj[key] = Math.trunc(n)
 }
 
 function normalizeLegacyOptionalUint64(obj: JsonRecord, key: string): void {

@@ -3,7 +3,7 @@ use std::{
     io::Write as _,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicUsize},
 };
 
 use anyhow::Context as _;
@@ -235,6 +235,8 @@ pub struct NativeInstanceEnvironment {
     global_ctx: ArcGlobalCtx,
     runtime: Arc<NativeHostRuntime>,
     socket_context: SocketContext,
+    #[cfg_attr(not(feature = "quic"), allow(dead_code))]
+    outbound_quic_hy2_conns: Arc<AtomicUsize>,
 }
 
 impl NativeInstanceEnvironment {
@@ -246,6 +248,7 @@ impl NativeInstanceEnvironment {
             global_ctx,
             runtime,
             socket_context,
+            outbound_quic_hy2_conns: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -291,7 +294,8 @@ impl ConnectorEnvironment for NativeInstanceEnvironment {
                 let opts = crate::tunnel::quic_hy2::QuicHy2Options::from_global_ctx(
                     &self.global_ctx,
                     self.socket_context.clone(),
-                );
+                )
+                .with_active_conns(self.outbound_quic_hy2_conns.clone());
                 let connector =
                     crate::tunnel::quic_hy2::QuicHy2TunnelConnector::new(url.clone(), opts);
                 let tunnel = connector.connect_tunnel().await?;
@@ -359,5 +363,59 @@ mod tests {
             cfg!(feature = "quic")
         );
         assert!(!env.supports_external_tunnel("tcp"));
+    }
+
+    #[cfg(feature = "quic")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_environment_shares_outbound_active_conns_across_quic_hy2_dials() {
+        use std::sync::atomic::Ordering;
+
+        use crate::tunnel::quic_hy2::{QuicHy2Options, QuicHy2TunnelListener};
+        use easytier_core::socket::SocketListener as _;
+        use futures::StreamExt as _;
+
+        crate::utils::init_crypto_provider();
+        let ctx = get_mock_global_ctx();
+        let mut flags = ctx.get_flags();
+        flags.bind_device = false;
+        ctx.set_flags(flags);
+        let env = NativeInstanceEnvironment::new(ctx.clone(), native_host_runtime());
+
+        let mut server_opts = QuicHy2Options::from_global_ctx(&ctx, env.socket_context());
+        server_opts.bind_device = false;
+        let mut listener =
+            QuicHy2TunnelListener::new("quic-hy2://127.0.0.1:0".parse().unwrap(), server_opts);
+        listener.listen().await.unwrap();
+        let dial_url = listener.local_url();
+
+        let accept_task = tokio::spawn(async move {
+            let t1 = listener.accept().await.unwrap();
+            let t2 = listener.accept().await.unwrap();
+            (t1, t2)
+        });
+
+        let t1 = env
+            .connect_external_tunnel(&dial_url)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(env.outbound_quic_hy2_conns.load(Ordering::Relaxed), 1);
+
+        let t2 = env
+            .connect_external_tunnel(&dial_url)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(env.outbound_quic_hy2_conns.load(Ordering::Relaxed), 2);
+
+        drop(t1);
+        drop(t2);
+        assert_eq!(env.outbound_quic_hy2_conns.load(Ordering::Relaxed), 0);
+
+        let (s1, s2) = accept_task.await.unwrap();
+        let (mut r1, _) = s1.split();
+        let (mut r2, _) = s2.split();
+        let _ = r1.next().await;
+        let _ = r2.next().await;
     }
 }

@@ -865,6 +865,7 @@ where
     server: Arc<TcpHolePunchServer<H>>,
     client: PeerTaskManager<TcpHolePunchPeerTaskLauncher<H, P>>,
     peer_source: Arc<P>,
+    started: AtomicBool,
 }
 
 impl<H, P> TcpHolePunchConnector<H, P>
@@ -908,6 +909,7 @@ where
                 Some(peer_source.p2p_demand_notify()),
             ),
             peer_source,
+            started: AtomicBool::new(false),
         }
     }
 
@@ -920,6 +922,9 @@ where
             tracing::debug!("tcp hole punch disabled by runtime configuration");
             return;
         }
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.server.start();
         self.peer_source
             .register_rpc_service(TcpHolePunchRpcServer::new_arc(self.server.clone()));
@@ -927,11 +932,19 @@ where
     }
 
     pub async fn stop(&self) {
+        if !self.started.swap(false, Ordering::AcqRel) {
+            return;
+        }
         self.client.stop().await;
         self.server.begin_stop();
         self.peer_source
             .unregister_rpc_service(TcpHolePunchRpcServer::new_arc(self.server.clone()));
         self.server.stop().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
     }
 }
 
@@ -1356,5 +1369,182 @@ mod tests {
         assert_eq!(data.collect_peers_need_task().await, vec![2]);
 
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn tcp_hole_punch_connector_guards_duplicate_run_and_unregisters_on_stop() {
+        use crate::host::testkit::{TestHost, TestTcpSocket};
+        use crate::proto::rpc_types::handler::Handler;
+
+        struct MockSink;
+        #[async_trait]
+        impl TcpHolePunchTransportSink for MockSink {
+            type ConnectedSocket = TestTcpSocket;
+            type AcceptedSocket = TestTcpSocket;
+
+            async fn add_connected_transport(
+                &self,
+                _socket: TestTcpSocket,
+                _requested_url: url::Url,
+                _admission: TcpHolePunchAdmission,
+            ) -> Result<(), TcpHolePunchTransportError> {
+                unreachable!()
+            }
+
+            async fn add_accepted_transport(
+                &self,
+                _socket: TestTcpSocket,
+                _local_url: url::Url,
+            ) -> Result<(), TcpHolePunchTransportError> {
+                unreachable!()
+            }
+        }
+
+        struct MockStun;
+        #[async_trait]
+        impl StunInfoProvider for MockStun {
+            fn get_stun_info(&self) -> crate::proto::common::StunInfo {
+                crate::proto::common::StunInfo::default()
+            }
+            async fn get_udp_port_mapping(
+                &self,
+                _port: u16,
+            ) -> anyhow::Result<std::net::SocketAddr> {
+                unreachable!()
+            }
+            async fn get_tcp_port_mapping(
+                &self,
+                _port: u16,
+            ) -> anyhow::Result<std::net::SocketAddr> {
+                unreachable!()
+            }
+            fn update_stun_info(&self) {}
+        }
+
+        struct MockPeerSource {
+            disabled: AtomicBool,
+            registers: AtomicUsize,
+            unregisters: AtomicUsize,
+            signal: Arc<ExternalTaskSignal>,
+        }
+
+        #[async_trait]
+        impl TcpHolePunchPeerSource for MockPeerSource {
+            fn local_peer_id(&self) -> PeerId {
+                1
+            }
+
+            fn p2p_policy_flags(&self) -> P2pPolicyFlags {
+                P2pPolicyFlags::default()
+            }
+
+            fn tcp_hole_punching_disabled(&self) -> bool {
+                self.disabled.load(Ordering::Acquire)
+            }
+
+            fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+                self.signal.clone()
+            }
+
+            async fn candidates(&self) -> Vec<TcpPunchCandidate> {
+                Vec::new()
+            }
+
+            fn rpc_stub(
+                &self,
+                _dst_peer_id: PeerId,
+            ) -> Box<dyn TcpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static>
+            {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl HolePunchTunnelSink for MockPeerSource {
+            async fn add_client_tunnel(
+                &self,
+                _tunnel: Box<dyn Tunnel>,
+                _origin: PeerConnectionOrigin,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn add_server_tunnel(
+                &self,
+                _tunnel: Box<dyn Tunnel>,
+                _origin: PeerConnectionOrigin,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[async_trait]
+        impl HolePunchRpcRegistry for MockPeerSource {
+            fn register_rpc_service<H>(&self, _service: H)
+            where
+                H: Handler<Controller = BaseController>,
+            {
+                self.registers.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn unregister_rpc_service<H>(&self, _service: H)
+            where
+                H: Handler<Controller = BaseController>,
+            {
+                self.unregisters.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let peer_source = Arc::new(MockPeerSource {
+            disabled: AtomicBool::new(true),
+            registers: AtomicUsize::new(0),
+            unregisters: AtomicUsize::new(0),
+            signal: Arc::new(ExternalTaskSignal::new()),
+        });
+        let host = Arc::new(TestHost::default());
+        let connector = TcpHolePunchConnector {
+            server: TcpHolePunchServer::new(
+                host.clone(),
+                Arc::new(MockStun),
+                SocketContext::default(),
+                Arc::new(MockSink),
+            ),
+            client: PeerTaskManager::new_with_external_signal(
+                TcpHolePunchPeerTaskLauncher(Arc::new(TcpHolePunchConnectorData {
+                    host,
+                    stun: Arc::new(MockStun),
+                    socket_context: SocketContext::default(),
+                    peer_source: peer_source.clone(),
+                    transport_sink: Arc::new(MockSink),
+                    blacklist: TcpHolePunchBlacklist::new(),
+                    enabled: Arc::new(AtomicBool::new(false)),
+                })),
+                None,
+            ),
+            peer_source: peer_source.clone(),
+            started: AtomicBool::new(false),
+        };
+
+        // Disabled -> run/stop are no-ops.
+        connector.run();
+        assert_eq!(peer_source.registers.load(Ordering::SeqCst), 0);
+        connector.stop().await;
+        assert_eq!(peer_source.unregisters.load(Ordering::SeqCst), 0);
+
+        // Enabled -> duplicate run registers once; duplicate stop unregisters once.
+        peer_source.disabled.store(false, Ordering::Release);
+        connector.run();
+        connector.run();
+        assert_eq!(peer_source.registers.load(Ordering::SeqCst), 1);
+
+        connector.stop().await;
+        connector.stop().await;
+        assert_eq!(peer_source.unregisters.load(Ordering::SeqCst), 1);
+
+        // Re-enable -> registers cleanly again.
+        connector.run();
+        assert_eq!(peer_source.registers.load(Ordering::SeqCst), 2);
+        connector.stop().await;
+        assert_eq!(peer_source.unregisters.load(Ordering::SeqCst), 2);
     }
 }

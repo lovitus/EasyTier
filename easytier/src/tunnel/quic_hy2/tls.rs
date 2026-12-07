@@ -215,10 +215,7 @@ pub fn generate_ephemeral_p256_cert(
 
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
         .context("failed to generate ECDSA P-256 keypair")?;
-    let mut sans = vec![effective_sni.to_owned()];
-    if !effective_sni.eq_ignore_ascii_case("localhost") {
-        sans.push("localhost".to_owned());
-    }
+    let sans = vec![effective_sni.to_owned()];
     let mut params =
         CertificateParams::new(sans).context("failed to construct certificate params")?;
 

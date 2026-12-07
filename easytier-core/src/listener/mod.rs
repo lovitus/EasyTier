@@ -495,6 +495,52 @@ async fn run_accepted_task_runner(
     }
 }
 
+const PORT_MAPPING_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+async fn run_quic_hy2_port_mapping_task(
+    url: Url,
+    events: Arc<dyn CoreEventSink>,
+    registry: Arc<RunningListenerRegistry>,
+    pm_cfg: ListenerPortMappingConfig,
+) {
+    let mapping = match start_external_udp_port_mapping(pm_cfg.platform.clone(), events, &url).await
+    {
+        Ok(Some(mapping)) => mapping,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::debug!(?error, %url, "quic-hy2 udp port mapping skipped/failed");
+            return;
+        }
+    };
+
+    let mut current_mapped_addr = None;
+    let mut mapped_registration = None;
+    let mut initial_delays = [0u64, 1, 2, 5, 10, 15].into_iter();
+    loop {
+        let delay = match initial_delays.next() {
+            Some(secs) => Duration::from_secs(secs),
+            None => PORT_MAPPING_REFRESH_INTERVAL,
+        };
+        if !delay.is_zero() {
+            crate::foundation::time::sleep(delay).await;
+        }
+        let stun_info = pm_cfg.stun.as_deref().map(StunInfoProvider::get_stun_info);
+        let next_mapped_addr = resolve_external_mapped_socket_addr(
+            stun_info.as_ref(),
+            mapping.gateway_external_ip,
+            mapping.gateway_external_port,
+        );
+        if next_mapped_addr != current_mapped_addr {
+            current_mapped_addr = next_mapped_addr;
+            drop(mapped_registration.take());
+            mapped_registration = next_mapped_addr.map(|mapped_addr| {
+                mapping.lease.public_addr_resolved(mapped_addr);
+                registry.register(mapped_listener_url(&url, mapped_addr))
+            });
+        }
+    }
+}
+
 struct RegisteredListener<Accepted>
 where
     Accepted: Send + 'static,
@@ -519,53 +565,19 @@ where
             url: url.clone(),
             connection_counter: listener.connection_counter(),
         });
-        let port_mapping_task = if url.scheme().eq_ignore_ascii_case("quic-hy2")
-            && should_map_udp_listener(&url)
-        {
-            port_mapping.map(|pm_cfg| {
-                let url = url.clone();
-                let events = events.clone();
-                let registry = registry.clone();
-                AbortOnDropHandle::new(tokio::spawn(async move {
-                    let mapping = match start_external_udp_port_mapping(
-                        pm_cfg.platform.clone(),
-                        events,
-                        &url,
-                    )
-                    .await
-                    {
-                        Ok(Some(mapping)) => mapping,
-                        Ok(None) => return,
-                        Err(error) => {
-                            tracing::debug!(?error, %url, "quic-hy2 udp port mapping skipped/failed");
-                            return;
-                        }
-                    };
-                    let mut mapped_registration = None;
-                    for delay_secs in [0u64, 1, 2, 5, 10, 15] {
-                        if delay_secs > 0 {
-                            crate::foundation::time::sleep(Duration::from_secs(delay_secs)).await;
-                        }
-                        let stun_info = pm_cfg.stun.as_deref().map(StunInfoProvider::get_stun_info);
-                        if let Some(mapped_addr) = resolve_external_mapped_socket_addr(
-                            stun_info.as_ref(),
-                            mapping.gateway_external_ip,
-                            mapping.gateway_external_port,
-                        ) {
-                            mapping.lease.public_addr_resolved(mapped_addr);
-                            mapped_registration =
-                                Some(registry.register(mapped_listener_url(&url, mapped_addr)));
-                            break;
-                        }
-                    }
-                    let _keep_lease = mapping.lease;
-                    let _keep_reg = mapped_registration;
-                    std::future::pending::<()>().await;
-                }))
-            })
-        } else {
-            None
-        };
+        let port_mapping_task =
+            if url.scheme().eq_ignore_ascii_case("quic-hy2") && should_map_udp_listener(&url) {
+                port_mapping.map(|pm_cfg| {
+                    let url = url.clone();
+                    let events = events.clone();
+                    let registry = registry.clone();
+                    AbortOnDropHandle::new(tokio::spawn(run_quic_hy2_port_mapping_task(
+                        url, events, registry, pm_cfg,
+                    )))
+                })
+            } else {
+                None
+            };
         Self {
             listener,
             registration: ListenerRegistration {
@@ -1162,7 +1174,7 @@ mod tests {
                 UdpPortMappingBackend::Igd
             }
             fn local_addr(&self) -> SocketAddr {
-                "192.168.1.5:11014".parse().unwrap()
+                "127.0.0.1:11014".parse().unwrap()
             }
             fn gateway_external_port(&self) -> u16 {
                 41014
@@ -1254,5 +1266,140 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quic_hy2_port_mapping_skips_cgnat_gateway_and_refreshes_on_late_and_changed_stun_ip() {
+        use crate::connectivity::hole_punch::port_mapping::{
+            ActiveUdpPortMapping, UdpPortMappingAttemptError, UdpPortMappingBackend,
+        };
+        use crate::proto::common::StunInfo;
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        #[derive(Debug)]
+        struct CgnatGatewayMapping {
+            removals: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ActiveUdpPortMapping for CgnatGatewayMapping {
+            fn backend(&self) -> UdpPortMappingBackend {
+                UdpPortMappingBackend::Igd
+            }
+            fn local_addr(&self) -> SocketAddr {
+                "127.0.0.1:11014".parse().unwrap()
+            }
+            fn gateway_external_port(&self) -> u16 {
+                41014
+            }
+            fn gateway_external_ip(&self) -> Option<Ipv4Addr> {
+                Some(Ipv4Addr::new(100, 64, 1, 2))
+            }
+            async fn renew(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn remove(&self) -> anyhow::Result<()> {
+                self.removals.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct FakePlatform {
+            removals: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl UdpPortMappingPlatform for FakePlatform {
+            async fn establish_udp_port_mapping(
+                &self,
+                _backend: UdpPortMappingBackend,
+                _local_listener: &Url,
+            ) -> Result<Box<dyn ActiveUdpPortMapping>, UdpPortMappingAttemptError> {
+                Ok(Box::new(CgnatGatewayMapping {
+                    removals: self.removals.clone(),
+                }))
+            }
+        }
+
+        struct DynamicStun(Mutex<Option<String>>);
+
+        #[async_trait]
+        impl StunInfoProvider for DynamicStun {
+            fn get_stun_info(&self) -> StunInfo {
+                StunInfo {
+                    public_ip: self.0.lock().unwrap().iter().cloned().collect(),
+                    ..Default::default()
+                }
+            }
+            async fn get_udp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+            async fn get_tcp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+            fn update_stun_info(&self) {}
+        }
+
+        let removals = Arc::new(AtomicUsize::new(0));
+        let stun = Arc::new(DynamicStun(Mutex::new(None)));
+        let registry = Arc::new(RunningListenerRegistry::default());
+        let events = Arc::new(Events::default());
+        let local_url: Url = "quic-hy2://0.0.0.0:11014?stealth=salamander"
+            .parse()
+            .unwrap();
+
+        let task = tokio::spawn(run_quic_hy2_port_mapping_task(
+            local_url,
+            events.clone(),
+            registry.clone(),
+            ListenerPortMappingConfig {
+                platform: Arc::new(FakePlatform {
+                    removals: removals.clone(),
+                }),
+                stun: Some(stun.clone()),
+            },
+        ));
+
+        // Exhaust the initial 33s backoff while STUN still has no public IP and gateway reports CGNAT.
+        tokio::task::yield_now().await;
+        for secs in [1u64, 2, 5, 10, 15] {
+            tokio::time::advance(Duration::from_secs(secs)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(registry.running_listeners().is_empty());
+
+        // STUN recovers after >33s; the 60s periodic poll should pick up the public IP.
+        *stun.0.lock().unwrap() = Some("198.51.100.10".to_owned());
+        tokio::time::advance(PORT_MAPPING_REFRESH_INTERVAL).await;
+        tokio::task::yield_now().await;
+        let first_expected: Url = "quic-hy2://198.51.100.10:41014?stealth=salamander"
+            .parse()
+            .unwrap();
+        assert_eq!(registry.running_listeners(), vec![first_expected.clone()]);
+
+        // Public IP later changes; the periodic poll should replace the stale registration.
+        *stun.0.lock().unwrap() = Some("203.0.113.20".to_owned());
+        tokio::time::advance(PORT_MAPPING_REFRESH_INTERVAL).await;
+        tokio::task::yield_now().await;
+        let second_expected: Url = "quic-hy2://203.0.113.20:41014?stealth=salamander"
+            .parse()
+            .unwrap();
+        assert_eq!(registry.running_listeners(), vec![second_expected]);
+        assert!(!registry.running_listeners().contains(&first_expected));
+        assert_eq!(
+            events
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, CoreEvent::UdpPortMappingEstablished { .. }))
+                .count(),
+            2
+        );
+
+        task.abort();
+        let _ = task.await;
+        tokio::task::yield_now().await;
+        assert_eq!(removals.load(Ordering::SeqCst), 1);
     }
 }
