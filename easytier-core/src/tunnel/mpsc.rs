@@ -26,10 +26,14 @@ use crate::{
 
 const ORDINARY_QUEUE_CAPACITY: usize = 32;
 pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
+pub const L4MUX_DATA_MAX_SLOTS: usize = 64;
+pub const L4MUX_CTRL_SLOTS: usize = 32;
+const L4MUX_MSG_TYPE_DATA: u8 = 0x03;
 
 struct QueuedPacket {
     packet: ZCPacket,
     _slot: Option<OwnedSemaphorePermit>,
+    _l4_mux_data_slot: Option<OwnedSemaphorePermit>,
     enqueued_at: Option<Instant>,
 }
 
@@ -39,15 +43,40 @@ pub(crate) fn is_heartbeat(packet: &ZCPacket) -> bool {
     })
 }
 
+fn is_l4_mux_tcp_data(packet: &ZCPacket) -> bool {
+    let Some(header) = packet.peer_manager_header() else {
+        return false;
+    };
+    if header.packet_type != PacketType::L4MuxTcp as u8 {
+        return false;
+    }
+    if packet.l4_mux_is_data() {
+        return true;
+    }
+    !header.is_encrypted() && packet.payload().get(1).copied() == Some(L4MUX_MSG_TYPE_DATA)
+}
+
+fn is_l4_mux_tcp_control(packet: &ZCPacket) -> bool {
+    packet
+        .peer_manager_header()
+        .is_some_and(|header| header.packet_type == PacketType::L4MuxTcp as u8)
+        && !is_l4_mux_tcp_data(packet)
+}
+
 fn can_expire(packet: &ZCPacket) -> bool {
     let Some(header) = packet.peer_manager_header() else {
         return false;
     };
+    if header.packet_type == PacketType::L4MuxTcp as u8 {
+        return false;
+    }
     if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
         return !header.is_encrypted()
             && packet
                 .foreign_network_inner_packet_type()
-                .is_some_and(|kind| traffic_kind(kind) == TrafficKind::Data);
+                .is_some_and(|kind| {
+                    kind != PacketType::L4MuxTcp as u8 && traffic_kind(kind) == TrafficKind::Data
+                });
     }
     traffic_kind(header.packet_type) == TrafficKind::Data
 }
@@ -58,6 +87,8 @@ pub struct MpscTunnelSender {
     heartbeat: Option<Sender<QueuedPacket>>,
     base_slots: Option<Arc<Semaphore>>,
     network_slots: Option<Arc<Semaphore>>,
+    l4_mux_data_slots: Option<Arc<Semaphore>>,
+    l4_mux_ctrl_slots: Option<Arc<Semaphore>>,
     max_queue_delay_us: Option<Arc<AtomicU32>>,
 }
 
@@ -84,6 +115,7 @@ impl MpscTunnelSender {
                 QueuedPacket {
                     packet,
                     _slot: None,
+                    _l4_mux_data_slot: None,
                     enqueued_at: None,
                 },
             ));
@@ -91,6 +123,35 @@ impl MpscTunnelSender {
         if self.sender.is_closed() {
             return Err(TunnelError::Shutdown);
         }
+        if is_l4_mux_tcp_control(&packet)
+            && let Some(ctrl_slots) = &self.l4_mux_ctrl_slots
+        {
+            let ctrl_slot = ctrl_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| TunnelError::BufferFull)?;
+            return Ok((
+                &self.sender,
+                QueuedPacket {
+                    packet,
+                    _slot: Some(ctrl_slot),
+                    _l4_mux_data_slot: None,
+                    enqueued_at: None,
+                },
+            ));
+        }
+        let l4_mux_data_slot = if is_l4_mux_tcp_data(&packet)
+            && let Some(l4_mux_slots) = &self.l4_mux_data_slots
+        {
+            Some(
+                l4_mux_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| TunnelError::BufferFull)?,
+            )
+        } else {
+            None
+        };
         let slot = if let Some(base_slots) = &self.base_slots {
             Some(
                 base_slots
@@ -115,9 +176,124 @@ impl MpscTunnelSender {
             QueuedPacket {
                 packet,
                 _slot: slot,
+                _l4_mux_data_slot: l4_mux_data_slot,
                 enqueued_at,
             },
         ))
+    }
+
+    async fn acquire_slot(&self) -> Option<OwnedSemaphorePermit> {
+        let base_slots = self.base_slots.as_ref()?;
+        if let Ok(permit) = base_slots.clone().try_acquire_owned() {
+            return Some(permit);
+        }
+        if let Some(network_slots) = &self.network_slots {
+            if let Ok(permit) = network_slots.clone().try_acquire_owned() {
+                return Some(permit);
+            }
+            tokio::select! {
+                permit = base_slots.clone().acquire_owned() => permit.ok(),
+                permit = network_slots.clone().acquire_owned() => permit.ok(),
+            }
+        } else {
+            base_slots.clone().acquire_owned().await.ok()
+        }
+    }
+
+    pub async fn send_reliable(
+        &self,
+        item: ZCPacket,
+        wait_timeout: Duration,
+    ) -> Result<(), TunnelError> {
+        if let Some(heartbeat) = &self.heartbeat
+            && is_heartbeat(&item)
+        {
+            let queued = QueuedPacket {
+                packet: item,
+                _slot: None,
+                _l4_mux_data_slot: None,
+                enqueued_at: None,
+            };
+            return match heartbeat.try_send(queued) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(queued)) => heartbeat
+                    .send(queued)
+                    .await
+                    .map_err(|_| TunnelError::Shutdown),
+                Err(TrySendError::Closed(_)) => Err(TunnelError::Shutdown),
+            };
+        }
+
+        if self.sender.is_closed() {
+            return Err(TunnelError::Shutdown);
+        }
+
+        let send_fut = async {
+            let (slot, l4_mux_data_slot, enqueued_at) = if is_l4_mux_tcp_control(&item)
+                && let Some(ctrl_slots) = &self.l4_mux_ctrl_slots
+            {
+                let ctrl_slot = match ctrl_slots.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => ctrl_slots
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| TunnelError::Shutdown)?,
+                };
+                (Some(ctrl_slot), None, None)
+            } else {
+                let l4_mux_data_slot = if is_l4_mux_tcp_data(&item)
+                    && let Some(l4_mux_slots) = &self.l4_mux_data_slots
+                {
+                    let permit = match l4_mux_slots.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => l4_mux_slots
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| TunnelError::Shutdown)?,
+                    };
+                    Some(permit)
+                } else {
+                    None
+                };
+
+                let slot = if self.base_slots.is_some() {
+                    Some(self.acquire_slot().await.ok_or(TunnelError::Shutdown)?)
+                } else {
+                    None
+                };
+
+                let enqueued_at = (slot.is_some() && can_expire(&item)).then(Instant::now);
+                (slot, l4_mux_data_slot, enqueued_at)
+            };
+
+            let queued = QueuedPacket {
+                packet: item,
+                _slot: slot,
+                _l4_mux_data_slot: l4_mux_data_slot,
+                enqueued_at,
+            };
+
+            match self.sender.try_send(queued) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(queued)) => self
+                    .sender
+                    .send(queued)
+                    .await
+                    .map_err(|_| TunnelError::Shutdown),
+                Err(TrySendError::Closed(_)) => Err(TunnelError::Shutdown),
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = self.sender.closed() => Err(TunnelError::Shutdown),
+            res = timeout(wait_timeout, send_fut) => match res {
+                Ok(inner) => inner,
+                Err(elapsed) => Err(TunnelError::Timeout(elapsed)),
+            },
+        }
     }
 
     pub async fn send(&self, item: ZCPacket) -> Result<(), TunnelError> {
@@ -156,7 +332,7 @@ pub(crate) struct MpscTunnelReceiver {
 impl MpscTunnelReceiver {
     pub(crate) fn channel(connection: bool) -> (MpscTunnelSender, Self) {
         let (sender, receiver) = channel(if connection {
-            ORDINARY_QUEUE_CAPACITY + NETWORK_QUEUE_SLOTS
+            ORDINARY_QUEUE_CAPACITY + NETWORK_QUEUE_SLOTS + L4MUX_CTRL_SLOTS
         } else {
             ORDINARY_QUEUE_CAPACITY
         });
@@ -173,6 +349,9 @@ impl MpscTunnelReceiver {
                 heartbeat: heartbeat_tx,
                 base_slots: connection.then(|| Arc::new(Semaphore::new(ORDINARY_QUEUE_CAPACITY))),
                 network_slots: None,
+                l4_mux_data_slots: connection
+                    .then(|| Arc::new(Semaphore::new(L4MUX_DATA_MAX_SLOTS))),
+                l4_mux_ctrl_slots: connection.then(|| Arc::new(Semaphore::new(L4MUX_CTRL_SLOTS))),
                 max_queue_delay_us: max_queue_delay_us.clone(),
             },
             Self {
@@ -403,6 +582,8 @@ mod tests {
             heartbeat: None,
             base_slots: None,
             network_slots: None,
+            l4_mux_data_slots: None,
+            l4_mux_ctrl_slots: None,
             max_queue_delay_us: None,
         };
         sender
@@ -690,5 +871,128 @@ mod tests {
             sender.try_send(pong),
             Err(TunnelError::BufferFull)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_mpsc_send_reliable_no_buffer_full_drop() {
+        let network_slots = Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS));
+        let (mut sender, mut receiver) = MpscTunnelReceiver::channel(true);
+        sender.set_network_slots(network_slots.clone());
+        sender.set_max_queue_delay_us(50_000);
+
+        let make_l4_mux_tcp = |msg_type: u8, tag: u32| {
+            let mut payload = vec![0u8; 16];
+            payload[0] = 1; // version
+            payload[1] = msg_type;
+            payload[4..8].copy_from_slice(&tag.to_be_bytes());
+            let mut packet = ZCPacket::new_with_payload(&payload);
+            packet.fill_peer_manager_hdr(1, 2, PacketType::L4MuxTcp as u8);
+            packet
+        };
+
+        for idx in 0..L4MUX_DATA_MAX_SLOTS as u32 {
+            sender
+                .send_reliable(make_l4_mux_tcp(0x03, idx), Duration::from_secs(30))
+                .await
+                .unwrap();
+        }
+
+        // 65th L4MuxTcp Data frame must wait for drainage rather than failing with BufferFull.
+        let blocked_data = sender.send_reliable(
+            make_l4_mux_tcp(0x03, L4MUX_DATA_MAX_SLOTS as u32),
+            Duration::from_secs(30),
+        );
+        tokio::pin!(blocked_data);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut blocked_data)
+                .await
+                .is_err()
+        );
+
+        // Control frames (WindowUpdate=0x04, Rst=0x06) and Ping heartbeats must succeed immediately.
+        sender.try_send(make_l4_mux_tcp(0x04, 1000)).unwrap();
+        sender.try_send(make_l4_mux_tcp(0x06, 1001)).unwrap();
+        let mut ping = ZCPacket::new_with_payload(b"ping");
+        ping.fill_peer_manager_hdr(1, 2, PacketType::Ping as u8);
+        sender.try_send(ping).unwrap();
+
+        // Advance past max_queue_delay_us: L4MuxTcp frames must NOT expire.
+        tokio::time::advance(Duration::from_millis(60)).await;
+
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"ping");
+        for idx in 0..L4MUX_DATA_MAX_SLOTS as u32 {
+            let pkt = receiver.recv().await.unwrap();
+            assert_eq!(pkt.payload()[1], 0x03);
+            assert_eq!(&pkt.payload()[4..8], &idx.to_be_bytes());
+        }
+
+        // Once capacity frees, the blocked 65th send_reliable completes without error.
+        tokio::time::timeout(Duration::from_secs(1), &mut blocked_data)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ctrl_win = receiver.recv().await.unwrap();
+        assert_eq!(ctrl_win.payload()[1], 0x04);
+        let ctrl_rst = receiver.recv().await.unwrap();
+        assert_eq!(ctrl_rst.payload()[1], 0x06);
+        let pkt_65 = receiver.recv().await.unwrap();
+        assert_eq!(pkt_65.payload()[1], 0x03);
+        assert_eq!(
+            &pkt_65.payload()[4..8],
+            &(L4MUX_DATA_MAX_SLOTS as u32).to_be_bytes()
+        );
+
+        // L4MuxUdp expires normally under max_queue_delay_us.
+        let mut udp_pkt = ZCPacket::new_with_payload(&[1, 0x10, 0, 0]);
+        udp_pkt.fill_peer_manager_hdr(1, 2, PacketType::L4MuxUdp as u8);
+        sender.try_send(udp_pkt).unwrap();
+        tokio::time::advance(Duration::from_millis(60)).await;
+        assert!(receiver.try_recv().is_none());
+
+        // Tunnel close immediately wakes a waiting send_reliable with TunnelError::Shutdown.
+        for idx in 0..L4MUX_DATA_MAX_SLOTS as u32 {
+            sender
+                .send_reliable(make_l4_mux_tcp(0x03, idx), Duration::from_secs(30))
+                .await
+                .unwrap();
+        }
+        let blocked_until_close =
+            sender.send_reliable(make_l4_mux_tcp(0x03, 9999), Duration::from_secs(30));
+        tokio::pin!(blocked_until_close);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut blocked_until_close)
+                .await
+                .is_err()
+        );
+        drop(receiver);
+        let close_err = tokio::time::timeout(Duration::from_millis(50), &mut blocked_until_close)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(close_err, TunnelError::Shutdown));
+
+        // Even when all base_slots + shared network_slots (512 total) are exhausted by
+        // ordinary Data bursts, L4MuxTcp control frames (Rst via try_send and WindowUpdate
+        // via send_reliable) must still succeed immediately via dedicated l4_mux_ctrl_slots.
+        let saturated_network = Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS));
+        let (mut saturated_tx, mut saturated_rx) = MpscTunnelReceiver::channel(true);
+        saturated_tx.set_network_slots(saturated_network.clone());
+        for _ in 0..(ORDINARY_QUEUE_CAPACITY + NETWORK_QUEUE_SLOTS) {
+            let mut ordinary = ZCPacket::new_with_payload(b"burst");
+            ordinary.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            saturated_tx.try_send(ordinary).unwrap();
+        }
+        assert_eq!(saturated_network.available_permits(), 0);
+        saturated_tx.try_send(make_l4_mux_tcp(0x06, 2001)).unwrap();
+        saturated_tx
+            .send_reliable(make_l4_mux_tcp(0x04, 2002), Duration::from_millis(50))
+            .await
+            .unwrap();
+        for _ in 0..(ORDINARY_QUEUE_CAPACITY + NETWORK_QUEUE_SLOTS) {
+            assert_eq!(saturated_rx.recv().await.unwrap().payload(), b"burst");
+        }
+        assert_eq!(saturated_rx.recv().await.unwrap().payload()[1], 0x06);
+        assert_eq!(saturated_rx.recv().await.unwrap().payload()[1], 0x04);
     }
 }

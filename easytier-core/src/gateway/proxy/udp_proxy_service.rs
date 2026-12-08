@@ -63,23 +63,26 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
         if let Some(mut response_rx) = self.response_rx.lock().unwrap().take() {
             let service = Arc::downgrade(self);
             self.tasks.lock().unwrap().spawn(async move {
-                while let Some(mut packet) = response_rx.recv().await {
+                let mut batch = Vec::with_capacity(64);
+                while response_rx.recv_many(&mut batch, 64).await > 0 {
                     let Some(service) = service.upgrade() else {
                         break;
                     };
                     let latency_first = service.runtime.proxy_runtime_snapshot().latency_first;
-                    let Some(hdr) = packet.mut_peer_manager_header() else {
-                        continue;
-                    };
-                    hdr.set_latency_first(latency_first);
-                    let dst_peer_id = hdr.to_peer_id.into();
-                    tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response send");
-                    if let Err(err) = service
-                        .peer_manager
-                        .send_msg_for_proxy(packet, dst_peer_id)
-                        .await
-                    {
-                        tracing::error!(?err, "send udp proxy response to peer failed");
+                    for mut packet in batch.drain(..) {
+                        let Some(hdr) = packet.mut_peer_manager_header() else {
+                            continue;
+                        };
+                        hdr.set_latency_first(latency_first);
+                        let dst_peer_id = hdr.to_peer_id.into();
+                        tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response send");
+                        if let Err(err) = service
+                            .peer_manager
+                            .send_msg_for_proxy(packet, dst_peer_id)
+                            .await
+                        {
+                            tracing::error!(?err, "send udp proxy response to peer failed");
+                        }
                     }
                 }
             });

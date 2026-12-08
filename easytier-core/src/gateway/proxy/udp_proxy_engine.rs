@@ -7,13 +7,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use dashmap::{DashMap, mapref::entry::Entry};
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 
 use crate::{
     config::PeerId,
-    packet::{PacketType, ZCPacket},
+    packet::{
+        PAYLOAD_OFFSET_FOR_NIC_PACKET, PacketType, TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType,
+    },
 };
 
 use super::{
@@ -141,6 +143,7 @@ pub struct UdpProxyEngine {
     ip_reassembler: IpReassembler,
     entry_ttl: Duration,
     next_ip_id: AtomicU16,
+    scratch: parking_lot::Mutex<BytesMut>,
 }
 
 impl UdpProxyEngine {
@@ -152,6 +155,7 @@ impl UdpProxyEngine {
             ip_reassembler: IpReassembler::new(fragment_timeout),
             entry_ttl: Duration::from_secs(180),
             next_ip_id: AtomicU16::new(1),
+            scratch: parking_lot::Mutex::new(BytesMut::with_capacity(65_536)),
         }
     }
 
@@ -336,8 +340,41 @@ impl UdpProxyEngine {
             .max(8);
         let payload_mtu = payload_mtu - (payload_mtu % 8);
         let ip_id = self.next_ip_id.fetch_add(1, Ordering::Relaxed);
-        compose_udp_ipv4_response(&entry, &src_v4, &nat_src_v4, payload, payload_mtu, ip_id)
+        compose_udp_ipv4_response(
+            &entry,
+            &src_v4,
+            &nat_src_v4,
+            payload,
+            payload_mtu,
+            ip_id,
+            &self.scratch,
+        )
     }
+}
+
+fn new_right_sized_nic_packet(payload_len: usize) -> ZCPacket {
+    let total_len = PAYLOAD_OFFSET_FOR_NIC_PACKET + payload_len;
+    let mut buf = BytesMut::with_capacity(total_len + TAIL_RESERVED_SIZE);
+    buf.resize(total_len, 0);
+    ZCPacket::new_from_buf(buf, ZCPacketType::NIC)
+}
+
+fn fill_udp_packet_bytes(
+    buf: &mut [u8],
+    src_v4: &SocketAddrV4,
+    nat_src_v4: &SocketAddrV4,
+    payload: &[u8],
+    udp_len: usize,
+) {
+    let mut udp_packet = UdpPacket::new_unchecked(buf);
+    udp_packet.set_src_port(src_v4.port());
+    udp_packet.set_dst_port(nat_src_v4.port());
+    udp_packet.set_len(udp_len as u16);
+    udp_packet.payload_mut().copy_from_slice(payload);
+    udp_packet.fill_checksum(
+        &IpAddress::Ipv4(*src_v4.ip()),
+        &IpAddress::Ipv4(*nat_src_v4.ip()),
+    );
 }
 
 fn compose_udp_ipv4_response(
@@ -347,29 +384,64 @@ fn compose_udp_ipv4_response(
     payload: &[u8],
     payload_mtu: usize,
     ip_id: u16,
+    scratch: &parking_lot::Mutex<BytesMut>,
 ) -> anyhow::Result<Vec<ZCPacket>> {
     assert_eq!(0, payload_mtu % 8);
 
-    let mut buf =
-        vec![0; smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN + payload.len()];
     let udp_start = smoltcp::wire::IPV4_HEADER_LEN;
     let udp_len = smoltcp::wire::UDP_HEADER_LEN + payload.len();
-    {
-        let mut udp_packet = UdpPacket::new_unchecked(&mut buf[udp_start..udp_start + udp_len]);
-        udp_packet.set_src_port(src_v4.port());
-        udp_packet.set_dst_port(nat_src_v4.port());
-        udp_packet.set_len(udp_len as u16);
-        udp_packet.payload_mut().copy_from_slice(payload);
-        udp_packet.fill_checksum(
-            &IpAddress::Ipv4(*src_v4.ip()),
-            &IpAddress::Ipv4(*nat_src_v4.ip()),
-        );
+    let total_len = udp_start + udp_len;
+
+    if udp_len <= payload_mtu {
+        let mut packet = new_right_sized_nic_packet(total_len);
+        {
+            let pkt_payload = packet.mut_payload();
+            fill_udp_packet_bytes(
+                &mut pkt_payload[udp_start..total_len],
+                src_v4,
+                nat_src_v4,
+                payload,
+                udp_len,
+            );
+            let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut pkt_payload[..total_len]);
+            ipv4_packet.set_version(4);
+            ipv4_packet.set_header_len(smoltcp::wire::IPV4_HEADER_LEN as u8);
+            ipv4_packet.set_total_len(total_len as u16);
+            ipv4_packet.set_ident(ip_id);
+            ipv4_packet.clear_flags();
+            ipv4_packet.set_dont_frag(true);
+            ipv4_packet.set_frag_offset(0);
+            ipv4_packet.set_dscp(0);
+            ipv4_packet.set_ecn(0);
+            ipv4_packet.set_hop_limit(32);
+            ipv4_packet.set_src_addr(*src_v4.ip());
+            ipv4_packet.set_dst_addr(*nat_src_v4.ip());
+            ipv4_packet.set_next_header(IpProtocol::Udp);
+            ipv4_packet.fill_checksum();
+        }
+        packet.fill_peer_manager_hdr(entry.my_peer_id, entry.src_peer_id, PacketType::Data as u8);
+        packet
+            .mut_peer_manager_header()
+            .expect("peer manager header")
+            .set_no_proxy(true);
+        return Ok(vec![packet]);
     }
 
-    let mut packets = Vec::new();
+    let mut scratch_guard = scratch.lock();
+    scratch_guard.clear();
+    scratch_guard.resize(total_len, 0);
+    fill_udp_packet_bytes(
+        &mut scratch_guard[udp_start..total_len],
+        src_v4,
+        nat_src_v4,
+        payload,
+        udp_len,
+    );
+
+    let mut packets = Vec::with_capacity(udp_len.div_ceil(payload_mtu));
     compose_ipv4_packet(
         ComposeIpv4PacketArgs {
-            buf: &mut buf,
+            buf: &mut scratch_guard[..total_len],
             src_v4: src_v4.ip(),
             dst_v4: nat_src_v4.ip(),
             next_protocol: IpProtocol::Udp,
@@ -377,8 +449,9 @@ fn compose_udp_ipv4_response(
             payload_mtu,
             ip_id,
         },
-        |buf| {
-            let mut packet = ZCPacket::new_with_payload(buf);
+        |frag| {
+            let mut packet = new_right_sized_nic_packet(frag.len());
+            packet.mut_payload().copy_from_slice(frag);
             packet.fill_peer_manager_hdr(
                 entry.my_peer_id,
                 entry.src_peer_id,

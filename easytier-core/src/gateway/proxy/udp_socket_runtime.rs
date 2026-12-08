@@ -7,13 +7,14 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use dashmap::{DashMap, mapref::entry::Entry};
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
     foundation::time,
+    packet::PEER_MANAGER_HEADER_SIZE,
     socket::udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
 };
 
@@ -193,8 +194,8 @@ where
 
         let socket = self.socket.clone();
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buffer = vec![0u8; UDP_PROXY_RECEIVE_BUFFER_SIZE];
             loop {
-                let mut buffer = vec![0; UDP_PROXY_RECEIVE_BUFFER_SIZE];
                 let (length, source) =
                     match time::timeout(receive_timeout, socket.recv_from(&mut buffer)).await {
                         Ok(Ok(received)) => received,
@@ -211,12 +212,12 @@ where
                 let Some(response_sink) = response_sink.upgrade() else {
                     break;
                 };
+                let mut frame = BytesMut::with_capacity(PEER_MANAGER_HEADER_SIZE + length);
+                frame.resize(PEER_MANAGER_HEADER_SIZE, 0);
+                let mut payload = frame.split_off(PEER_MANAGER_HEADER_SIZE);
+                payload.extend_from_slice(&buffer[..length]);
                 response_sink
-                    .handle_socket_response(
-                        entry_id,
-                        source,
-                        Bytes::copy_from_slice(&buffer[..length]),
-                    )
+                    .handle_socket_response(entry_id, source, payload.freeze())
                     .await;
             }
         }));

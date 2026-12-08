@@ -5,6 +5,8 @@
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod dataplane;
 pub mod dhcp;
+#[cfg(feature = "proxy-smoltcp-stack")]
+mod l4_mux;
 pub mod magic_dns;
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod port_forward;
@@ -26,6 +28,10 @@ pub use dataplane::{
     DataPlaneOperationResult, DataPlaneResourceId, DataPlaneSession, DataPlaneSessionLimits,
     DataPlaneTcpListener, DataPlaneTcpStream, DataPlaneUdpSocket,
 };
+#[cfg(feature = "proxy-smoltcp-stack")]
+pub use l4_mux::L4MuxMetricsSnapshot;
+#[cfg(feature = "proxy-smoltcp-stack")]
+pub(crate) use l4_mux::L4MuxRuntimeOptions;
 #[cfg(feature = "proxy-smoltcp-stack")]
 pub(crate) use port_forward::{PortForwardAdapter, PreparedPortForwards};
 #[cfg(feature = "proxy-smoltcp-stack")]

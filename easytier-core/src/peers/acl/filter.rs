@@ -387,6 +387,117 @@ impl AclFilter {
             }
         }
     }
+
+    fn evaluate_l4_mux_packet_info(
+        &self,
+        is_in: bool,
+        chain_type: ChainType,
+        packet_info: PacketInfo,
+    ) -> bool {
+        if !self.acl_enabled.load(Ordering::Relaxed) {
+            return true;
+        }
+
+        let processor = self.get_processor();
+        let acl_result = processor.process_packet(&packet_info, chain_type);
+        self.handle_acl_result(&acl_result, &packet_info, chain_type, &processor);
+
+        match acl_result.action {
+            Action::Allow | Action::Noop => {
+                if matches!(chain_type, ChainType::Outbound) {
+                    self.outbound_allow_records.insert(
+                        OutboundAllowRecord::new_from_outbound_packet(&packet_info),
+                        Instant::now(),
+                    );
+                }
+                true
+            }
+            Action::Drop => {
+                if is_in {
+                    let record = OutboundAllowRecord::new_from_inbound_packet(&packet_info);
+                    let entry = self.outbound_allow_records.entry(record);
+                    if let dashmap::Entry::Occupied(mut entry) = entry {
+                        entry.insert(Instant::now());
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_l4_mux_check(
+        &self,
+        is_in: bool,
+        protocol: Protocol,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        src_port: u16,
+        dst_port: u16,
+        _route: &dyn crate::peers::route::Route,
+    ) -> bool {
+        if !self.acl_enabled.load(Ordering::Relaxed) {
+            return true;
+        }
+        let chain_type = if is_in {
+            ChainType::Inbound
+        } else {
+            ChainType::Outbound
+        };
+        self.evaluate_l4_mux_packet_info(
+            is_in,
+            chain_type,
+            PacketInfo {
+                src_ip,
+                dst_ip,
+                src_port: Some(src_port),
+                dst_port: Some(dst_port),
+                protocol,
+                packet_size: 0,
+                src_groups: Arc::new(Vec::new()),
+                dst_groups: Arc::new(Vec::new()),
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_l4_mux_check_with_context(
+        &self,
+        is_in: bool,
+        protocol: Protocol,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        src_port: u16,
+        dst_port: u16,
+        src_peer_id: Option<u32>,
+        dst_peer_id: Option<u32>,
+        my_ipv4: Option<Ipv4Addr>,
+        is_local_ipv6: impl Fn(Ipv6Addr) -> bool,
+        route: &(dyn crate::peers::route::Route + Send + Sync + 'static),
+    ) -> bool {
+        if !self.acl_enabled.load(Ordering::Relaxed) {
+            return true;
+        }
+        let src_groups = src_peer_id
+            .map(|peer_id| route.get_peer_groups(peer_id))
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let dst_groups = dst_peer_id
+            .map(|peer_id| route.get_peer_groups(peer_id))
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let packet_info = PacketInfo {
+            src_ip,
+            dst_ip,
+            src_port: Some(src_port),
+            dst_port: Some(dst_port),
+            protocol,
+            packet_size: 0,
+            src_groups,
+            dst_groups,
+        };
+        let chain_type = Self::classify_chain_type(is_in, &packet_info, my_ipv4, is_local_ipv6);
+        self.evaluate_l4_mux_packet_info(is_in, chain_type, packet_info)
+    }
 }
 
 #[cfg(test)]
@@ -860,5 +971,101 @@ mod tests {
         filter.reload_rules(None);
 
         assert_eq!(filter.outbound_allow_records.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn process_l4_mux_check_enforces_inbound_and_forward_rules() {
+        let filter = AclFilter::new();
+        let src = IpAddr::V4(Ipv4Addr::new(10, 144, 0, 1));
+        let local_dst = IpAddr::V4(Ipv4Addr::new(10, 144, 0, 2));
+        let proxy_dst = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+
+        // Disabled ACL allows all traffic.
+        assert!(filter.process_l4_mux_check(
+            true,
+            Protocol::Tcp,
+            src,
+            local_dst,
+            12345,
+            8080,
+            &TestRoute
+        ));
+
+        filter.reload_rules(Some(&Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![
+                    Chain {
+                        name: "inbound".into(),
+                        chain_type: ChainType::Inbound as i32,
+                        enabled: true,
+                        default_action: Action::Drop as i32,
+                        rules: vec![Rule {
+                            name: "allow_tcp_443".into(),
+                            enabled: true,
+                            action: Action::Allow as i32,
+                            protocol: Protocol::Tcp as i32,
+                            ports: vec!["443".into()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    Chain {
+                        name: "forward".into(),
+                        chain_type: ChainType::Forward as i32,
+                        enabled: true,
+                        default_action: Action::Drop as i32,
+                        rules: vec![Rule {
+                            name: "allow_udp_53".into(),
+                            enabled: true,
+                            action: Action::Allow as i32,
+                            protocol: Protocol::Udp as i32,
+                            ports: vec!["53".into()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        }));
+
+        for (protocol, port, expected) in [
+            (Protocol::Tcp, 443, true),
+            (Protocol::Tcp, 8080, false),
+            (Protocol::Udp, 443, false),
+        ] {
+            assert_eq!(
+                filter
+                    .process_l4_mux_check(true, protocol, src, local_dst, 20000, port, &TestRoute),
+                expected
+            );
+        }
+
+        assert!(filter.process_l4_mux_check_with_context(
+            true,
+            Protocol::Udp,
+            src,
+            proxy_dst,
+            30000,
+            53,
+            Some(1),
+            Some(2),
+            Some(Ipv4Addr::new(10, 144, 0, 2)),
+            |_| false,
+            &TestRoute,
+        ));
+        assert!(!filter.process_l4_mux_check_with_context(
+            true,
+            Protocol::Tcp,
+            src,
+            proxy_dst,
+            30000,
+            443,
+            Some(1),
+            Some(2),
+            Some(Ipv4Addr::new(10, 144, 0, 2)),
+            |_| false,
+            &TestRoute,
+        ));
     }
 }

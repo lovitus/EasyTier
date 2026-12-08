@@ -259,6 +259,7 @@ struct QuicHy2PacketSink {
     stream0_closed: bool,
     conn: Connection,
     _guard: Arc<QuicHy2ConnGuard>,
+    profile: QuicHy2Profile,
     hybrid_shards: Option<[HybridShard; HYBRID_TCP_SHARD_COUNT]>,
 }
 
@@ -269,8 +270,7 @@ impl QuicHy2PacketSink {
         guard: Arc<QuicHy2ConnGuard>,
         profile: QuicHy2Profile,
     ) -> Self {
-        let hybrid_shards = profile
-            .is_hybrid_stream()
+        let hybrid_shards = (!matches!(profile, QuicHy2Profile::Baseline))
             .then(|| std::array::from_fn(|_| HybridShard::Unopened));
         Self {
             framed_writer: FramedWriter::new_with_associate_data(
@@ -280,6 +280,7 @@ impl QuicHy2PacketSink {
             stream0_closed: false,
             conn,
             _guard: guard,
+            profile,
             hybrid_shards,
         }
     }
@@ -362,12 +363,21 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
         let this = self.get_mut();
         if this.hybrid_shards.is_some()
             && let Some(hdr) = pkt.peer_manager_header()
-            && hdr.packet_type == PacketType::Data as u8
-            && let Some(flow_key) = pkt.flow_key()
-            && flow_key.protocol == 6
         {
-            let idx = hybrid_shard_index(&flow_key);
-            return this.send_on_hybrid_shard(idx, pkt);
+            if hdr.packet_type == PacketType::L4MuxTcp as u8
+                && let Some(shard_key) = pkt.l4_mux_shard_key()
+            {
+                let idx = (shard_key as usize) % HYBRID_TCP_SHARD_COUNT;
+                return this.send_on_hybrid_shard(idx, pkt);
+            }
+            if this.profile.is_hybrid_stream()
+                && hdr.packet_type == PacketType::Data as u8
+                && let Some(flow_key) = pkt.flow_key()
+                && flow_key.protocol == 6
+            {
+                let idx = hybrid_shard_index(&flow_key);
+                return this.send_on_hybrid_shard(idx, pkt);
+            }
         }
 
         if pkt.is_lossy() {
@@ -535,7 +545,6 @@ fn build_hybrid_packet_stream(
     recv: RecvStream,
     conn: Connection,
     guard: Arc<QuicHy2ConnGuard>,
-    profile: QuicHy2Profile,
 ) -> Pin<Box<dyn ZCPacketStream>> {
     let framed_reader = FramedReader::new_with_associate_data(
         recv,
@@ -546,7 +555,7 @@ fn build_hybrid_packet_stream(
         framed_reader,
         conn,
         _guard: guard,
-        enable_hybrid_uni: profile.is_hybrid_stream(),
+        enable_hybrid_uni: true,
         uni_header_futs: FuturesUnordered::new(),
         control_drains: FuturesUnordered::new(),
         retained_ctrl_streams: Vec::new(),
@@ -660,7 +669,7 @@ fn build_quic_hy2_tunnel(
     info: TunnelInfo,
 ) -> Box<dyn Tunnel> {
     let guard = QuicHy2ConnGuard::new(conn.clone(), local_ctrl_stream, endpoint, active_conns);
-    let packet_stream = build_hybrid_packet_stream(recv, conn.clone(), guard.clone(), profile);
+    let packet_stream = build_hybrid_packet_stream(recv, conn.clone(), guard.clone());
     let packet_sink =
         Box::pin(QuicHy2PacketSink::new(send, conn, guard, profile)) as Pin<Box<dyn ZCPacketSink>>;
     Box::new(TunnelWrapper::new(packet_stream, packet_sink, Some(info)))
@@ -2096,6 +2105,127 @@ mod tests {
 
             c_tx.close().await.unwrap();
             s_tx.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jitter_bbr_default_shards_l4_mux_tcp_and_routes_l4_mux_udp_via_datagram() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut server_opts = QuicHy2Options::new("l4mux-shard-mesh", "l4mux-shard-secret");
+            server_opts.bind_device = false;
+            // Default profile is JitterBbr (not HybridStream).
+            let mut listener =
+                QuicHy2TunnelListener::new("quic-hy2://127.0.0.1:0".parse().unwrap(), server_opts);
+            listener.listen().await.unwrap();
+            let dial_url = listener.local_url();
+
+            let server_task = tokio::spawn(async move {
+                let server_tunnel = listener.accept().await.unwrap();
+                let (mut rx, mut tx) = server_tunnel.split();
+                for _ in 0..3 {
+                    let pkt = rx.next().await.unwrap().unwrap();
+                    tx.send(pkt).await.unwrap();
+                }
+                tx.flush().await.unwrap();
+                let _ = rx.next().await;
+            });
+
+            let mut client_opts = QuicHy2Options::new("l4mux-shard-mesh", "l4mux-shard-secret");
+            client_opts.bind_device = false;
+            let connector = QuicHy2TunnelConnector::new(dial_url, client_opts);
+            let client_tunnel = connector.connect_tunnel().await.unwrap();
+            let (mut rx, mut tx) = client_tunnel.split();
+
+            let mut l4_tcp_1 = make_test_packet(b"l4mux-tcp-shard-1", PacketType::L4MuxTcp);
+            l4_tcp_1.set_l4_mux_shard_key(Some(1));
+            assert!(!l4_tcp_1.is_lossy());
+
+            let mut l4_tcp_2 = make_test_packet(b"l4mux-tcp-shard-2", PacketType::L4MuxTcp);
+            l4_tcp_2.set_l4_mux_shard_key(Some(2));
+
+            let l4_udp = make_test_packet(b"l4mux-udp-dgram", PacketType::L4MuxUdp);
+            assert!(l4_udp.is_lossy());
+
+            tx.send(l4_tcp_1).await.unwrap();
+            tx.send(l4_tcp_2).await.unwrap();
+            tx.send(l4_udp).await.unwrap();
+            tx.flush().await.unwrap();
+
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                let pkt = rx.next().await.unwrap().unwrap();
+                received.push(pkt.payload().to_vec());
+            }
+            assert!(received.contains(&b"l4mux-tcp-shard-1".to_vec()));
+            assert!(received.contains(&b"l4mux-tcp-shard-2".to_vec()));
+            assert!(received.contains(&b"l4mux-udp-dgram".to_vec()));
+
+            tx.close().await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn baseline_receiver_accepts_jitter_bbr_l4_mux_shards_and_datagrams() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut server_opts = QuicHy2Options::new("baseline-rx-mesh", "baseline-rx-secret");
+            server_opts.bind_device = false;
+            server_opts.quic_hy2_profile = "baseline".to_owned();
+            let mut listener = QuicHy2TunnelListener::new(
+                "quic-hy2://127.0.0.1:0?profile=baseline".parse().unwrap(),
+                server_opts,
+            );
+            listener.listen().await.unwrap();
+            let listener_port = listener.local_url().port().unwrap();
+
+            let server_task = tokio::spawn(async move {
+                let server_tunnel = listener.accept().await.unwrap();
+                let (mut rx, mut tx) = server_tunnel.split();
+                for _ in 0..3 {
+                    let pkt = rx.next().await.unwrap().unwrap();
+                    tx.send(pkt).await.unwrap();
+                }
+                tx.flush().await.unwrap();
+                let _ = rx.next().await;
+            });
+
+            // Client uses JitterBbr (default) so L4MuxTcp opens 0x54 uni shards while
+            // server uses Baseline (Stream 0 / datagram replies).
+            let mut client_opts = QuicHy2Options::new("baseline-rx-mesh", "baseline-rx-secret");
+            client_opts.bind_device = false;
+            let client_url: url::Url = format!("quic-hy2://127.0.0.1:{listener_port}")
+                .parse()
+                .unwrap();
+            let connector = QuicHy2TunnelConnector::new(client_url, client_opts);
+            let client_tunnel = connector.connect_tunnel().await.unwrap();
+            let (mut rx, mut tx) = client_tunnel.split();
+
+            let mut l4_tcp_1 = make_test_packet(b"jb-to-base-tcp-1", PacketType::L4MuxTcp);
+            l4_tcp_1.set_l4_mux_shard_key(Some(1));
+            let mut l4_tcp_2 = make_test_packet(b"jb-to-base-tcp-2", PacketType::L4MuxTcp);
+            l4_tcp_2.set_l4_mux_shard_key(Some(2));
+            let l4_udp = make_test_packet(b"jb-to-base-udp", PacketType::L4MuxUdp);
+
+            tx.send(l4_tcp_1).await.unwrap();
+            tx.send(l4_tcp_2).await.unwrap();
+            tx.send(l4_udp).await.unwrap();
+            tx.flush().await.unwrap();
+
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                let pkt = rx.next().await.unwrap().unwrap();
+                received.push(pkt.payload().to_vec());
+            }
+            assert!(received.contains(&b"jb-to-base-tcp-1".to_vec()));
+            assert!(received.contains(&b"jb-to-base-tcp-2".to_vec()));
+            assert!(received.contains(&b"jb-to-base-udp".to_vec()));
+
+            tx.close().await.unwrap();
+            server_task.await.unwrap();
         })
         .await
         .unwrap();

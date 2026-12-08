@@ -11,9 +11,24 @@ use super::tokio_smoltcp::{
 };
 use crate::gateway::proxy::traits::TcpProxyStream;
 
+pub const DEFAULT_SMOLTCP_MTU: usize = 1380;
+pub const MIN_SMOLTCP_MTU: usize = 1280;
+pub const MAX_SMOLTCP_MTU: usize = 1500;
+
+pub const fn clamp_smoltcp_mtu(mtu: usize) -> usize {
+    if mtu < MIN_SMOLTCP_MTU {
+        MIN_SMOLTCP_MTU
+    } else if mtu > MAX_SMOLTCP_MTU {
+        MAX_SMOLTCP_MTU
+    } else {
+        mtu
+    }
+}
+
 pub struct SmolTcpStack {
     ingress_tx: mpsc::Sender<ZCPacket>,
     local_port: u16,
+    mtu: usize,
     output_rx: Mutex<Option<mpsc::Receiver<bytes::BytesMut>>>,
     listener: Mutex<TcpListener>,
     _net: Net,
@@ -22,26 +37,39 @@ pub struct SmolTcpStack {
 
 impl SmolTcpStack {
     pub async fn new(local_ip: Ipv4Addr, local_port: u16) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_mtu(local_ip, local_port, DEFAULT_SMOLTCP_MTU).await
+    }
+
+    pub async fn new_with_mtu(
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        mtu: usize,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mtu = clamp_smoltcp_mtu(mtu);
         let tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
         let mut cap = smoltcp::phy::DeviceCapabilities::default();
-        cap.max_transmission_unit = 1280;
+        cap.max_transmission_unit = mtu;
         cap.medium = smoltcp::phy::Medium::Ip;
         let (dev, stack_sink, stack_stream) = channel_device::ChannelDevice::new(cap);
 
-        let (ingress_tx, mut ingress_rx) = mpsc::channel::<ZCPacket>(1000);
+        let (ingress_tx, mut ingress_rx) =
+            mpsc::channel::<ZCPacket>(channel_device::DEFAULT_CHANNEL_CAPACITY);
         tasks.lock().unwrap().spawn(async move {
-            while let Some(packet) = ingress_rx.recv().await {
-                tracing::trace!(
-                    target: "easytier_core::gateway::stack",
-                    ?packet,
-                    "receive from peer send to smoltcp packet"
-                );
-                if let Err(err) = stack_sink.send(Ok(packet.payload_bytes())).await {
-                    tracing::error!(
+            let mut batch = Vec::with_capacity(64);
+            while ingress_rx.recv_many(&mut batch, 64).await > 0 {
+                for packet in batch.drain(..) {
+                    tracing::trace!(
                         target: "easytier_core::gateway::stack",
-                        ?err,
-                        "send to smoltcp stack failed"
+                        ?packet,
+                        "receive from peer send to smoltcp packet"
                     );
+                    if let Err(err) = stack_sink.send(Ok(packet.payload_bytes())).await {
+                        tracing::error!(
+                            target: "easytier_core::gateway::stack",
+                            ?err,
+                            "send to smoltcp stack failed"
+                        );
+                    }
                 }
             }
             tracing::error!(
@@ -74,11 +102,17 @@ impl SmolTcpStack {
         Ok(Arc::new(Self {
             ingress_tx,
             local_port,
+            mtu,
             output_rx: Mutex::new(Some(stack_stream)),
             listener: Mutex::new(listener),
             _net: net,
             tasks,
         }))
+    }
+
+    #[allow(dead_code)]
+    pub fn mtu(&self) -> usize {
+        self.mtu
     }
 
     #[cfg(test)]
@@ -205,5 +239,26 @@ mod tests {
         assert!(SmolTcpStack::stream_buffer_size() >= 512 * 1024);
         #[cfg(all(target_pointer_width = "64", not(target_family = "wasm")))]
         assert_eq!(SmolTcpStack::stream_buffer_size(), 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn mtu_defaults_to_1380_and_clamps_bounds() {
+        let default_stack = SmolTcpStack::new(LOCAL_ADDR, 0).await.unwrap();
+        assert_eq!(default_stack.mtu(), 1380);
+
+        let low = SmolTcpStack::new_with_mtu(LOCAL_ADDR, 0, 576)
+            .await
+            .unwrap();
+        assert_eq!(low.mtu(), 1280);
+
+        let high = SmolTcpStack::new_with_mtu(LOCAL_ADDR, 0, 9000)
+            .await
+            .unwrap();
+        assert_eq!(high.mtu(), 1500);
+
+        let mid = SmolTcpStack::new_with_mtu(LOCAL_ADDR, 0, 1420)
+            .await
+            .unwrap();
+        assert_eq!(mid.mtu(), 1420);
     }
 }

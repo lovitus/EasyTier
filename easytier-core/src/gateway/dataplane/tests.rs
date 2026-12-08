@@ -16,11 +16,26 @@ use crate::{
 };
 
 fn test_gateway() -> Arc<DataPlaneRuntime<TestHost>> {
+    let snapshot = PeerRuntimeSnapshot::default();
     let runtime_config = CoreRuntimeConfigStore::new(
         crate::config::runtime::CoreRuntimeConfig::default(),
-        Arc::new(PeerRuntimeSnapshot::default()),
+        Arc::new(snapshot.clone()),
     );
     let host = Arc::new(TestHost::default());
+    let (tx, _rx) = host_packet_channel();
+    let peer_manager = Arc::new(
+        PeerManagerCore::new_portable_for_test(
+            PortablePeerManagerConfig::new(snapshot.runtime),
+            tx,
+        )
+        .expect("build test peer manager"),
+    );
+    let l4_mux = L4MuxRuntime::new(
+        runtime_config.clone(),
+        peer_manager,
+        host.clone(),
+        SocketContext::default(),
+    );
     let (packet_sender, packet_recv) = mpsc::channel(16);
     Arc::new(DataPlaneRuntime {
         operation: Mutex::new(()),
@@ -34,9 +49,13 @@ fn test_gateway() -> Arc<DataPlaneRuntime<TestHost>> {
         runtime_tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
         packet_sender,
         packet_recv: Arc::new(Mutex::new(packet_recv)),
+        ingress_dropped_packets: AtomicU64::new(0),
+        ingress_backpressure_events: AtomicU64::new(0),
         net: Arc::new(Mutex::new(None)),
         entries: Arc::new(FlowTable::default()),
         udp_fragments: Arc::new(std::sync::Mutex::new(UdpFragments::default())),
+        l4_mux,
+        l4_mux_pipeline_guard: Mutex::new(None),
         data_plane_consumers: Arc::new(DataPlaneConsumers::new()),
         data_plane_net_ready: tokio::sync::watch::channel(false).0,
         pipeline_guard: Mutex::new(None),
@@ -1192,4 +1211,66 @@ async fn data_plane_udp_receives_fragments_after_unbound_datagrams() {
     drop(socket);
     endpoint.gateway.stop_runtime().await;
     endpoint.peer_manager.clear_resources().await;
+}
+
+#[tokio::test]
+async fn test_dataplane_burst_no_silent_drop() {
+    let endpoint = data_plane_endpoint(
+        Arc::new(TestHost::default()),
+        "198.18.100.1/24".parse().unwrap(),
+    );
+    let gateway = &endpoint.gateway;
+
+    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 100, 1)), 40000);
+    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 100, 2)), 8080);
+    gateway.entries.insert(
+        FlowKey {
+            src: local,
+            dst: remote,
+            kind: TCP_ENTRY,
+        },
+        FlowData::Tcp {
+            _reservation: Arc::new(()),
+        },
+    );
+
+    let cap = DATAPLANE_PACKET_CHANNEL_CAP;
+    let burst = 3000usize.min(cap);
+    let template = build_tcp_packet(remote, local);
+
+    for _ in 0..burst {
+        let mut packet = ZCPacket::new_with_payload(&template);
+        packet.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+        let result = gateway.try_process_packet_from_peer(packet).await;
+        assert!(
+            matches!(result, PeerPacketFilterResult::Consumed),
+            "burst packet within headroom must be consumed"
+        );
+    }
+    assert_eq!(gateway.ingress_dropped_packets(), 0);
+    assert_eq!(gateway.ingress_backpressure_events(), 0);
+
+    let overflow_count = 50usize;
+    let remaining_headroom = cap - burst;
+    for _ in 0..(remaining_headroom + overflow_count) {
+        let mut packet = ZCPacket::new_with_payload(&template);
+        packet.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+        let result = gateway.try_process_packet_from_peer(packet).await;
+        assert!(
+            matches!(result, PeerPacketFilterResult::Consumed),
+            "overflow packet must still return Consumed, never Pass"
+        );
+    }
+
+    assert_eq!(gateway.ingress_dropped_packets(), overflow_count as u64);
+    assert_eq!(gateway.ingress_backpressure_events(), overflow_count as u64);
+
+    let mut delivered = 0usize;
+    {
+        let mut receiver = gateway.packet_recv.lock().await;
+        while receiver.try_recv().is_ok() {
+            delivered += 1;
+        }
+    }
+    assert_eq!(delivered, cap);
 }

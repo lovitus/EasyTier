@@ -112,6 +112,7 @@ pub(crate) enum SocksError {
     #[error("Unsupported SOCKS version `{0}`.")]
     UnsupportedSocksVersion(u8),
     #[error("Domain exceeded max sequence length")]
+    #[allow(dead_code)]
     ExceededMaxDomainLen(usize),
     #[error("Authentication failed `{0}`")]
     AuthenticationFailed(String),
@@ -190,6 +191,7 @@ impl ReplyError {
 ///     o  DST.PORT       desired destination port
 ///     o  DATA     user data
 /// ```
+#[allow(dead_code)]
 pub(super) fn new_udp_header<T: ToTargetAddr>(target_addr: T) -> Result<Vec<u8>> {
     let mut header = vec![
         0, 0, // RSV

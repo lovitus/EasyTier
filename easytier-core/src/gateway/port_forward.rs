@@ -822,7 +822,9 @@ async fn copy_tcp<S>(mut incoming: S, mut outgoing: DataPlaneTcpStream, dst_addr
 where
     S: VirtualTcpSocket,
 {
-    match tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut incoming, &mut outgoing, 65_536, 65_536)
+        .await
+    {
         Ok((from_client, from_server)) => tracing::info!(
             ?dst_addr,
             from_client,

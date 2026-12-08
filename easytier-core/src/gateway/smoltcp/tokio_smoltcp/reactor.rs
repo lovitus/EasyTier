@@ -1,15 +1,18 @@
 use super::{
-    device::{BufferDevice, Packet},
+    device::{BufferDevice, DEFAULT_MAX_BURST_SIZE, Packet},
     socket::TCP_LISTENER_MAX_PENDING,
     socket_allocator::{
         BufferSize, SocketAlloctor, SocketHandle as OwnedSocketHandle, TCP_LISTENER_TIMEOUT,
         TCP_TIMEOUT,
     },
 };
-use futures::{FutureExt, SinkExt, StreamExt, stream::iter};
+use atomic_shim::AtomicU64;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use smoltcp::{
-    iface::{Context, Interface, SocketHandle as SmolSocketHandle, SocketSet},
+    iface::{
+        Context, Interface, PollIngressSingleResult, PollResult, SocketHandle as SmolSocketHandle,
+        SocketSet,
+    },
     socket::{AnySocket, Socket, tcp},
     time::{Duration, Instant},
     wire::{
@@ -21,7 +24,10 @@ use std::{
     collections::VecDeque,
     future::Future,
     io,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context as TaskContext, Poll, Waker},
 };
 use tokio::{
@@ -32,7 +38,56 @@ use tokio::{
 use crate::foundation::time::sleep;
 
 pub(crate) type BufferInterface = Arc<Mutex<Interface>>;
-const MAX_BURST_SIZE: usize = 100;
+
+pub(crate) struct CoalescedNotifier {
+    pending: AtomicBool,
+    notify: Notify,
+}
+
+impl CoalescedNotifier {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        // Dekker SeqCst fence before reading/updating `pending` (after caller
+        // releases `SocketSet`) prevents Store-Load reordering with `clear()`
+        // on ARM64 / WASI.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self
+            .pending
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.notify.notify_one();
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.pending.store(false, Ordering::SeqCst);
+        // Dekker SeqCst fence before locking `iface`/`sockets` ensures the
+        // cleared flag is globally visible before polling socket state.
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    pub(crate) async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct ReactorMetrics {
+    pub rx_packets: AtomicU64,
+    pub tx_packets: AtomicU64,
+    pub rx_drops: AtomicU64,
+    pub tx_drops: AtomicU64,
+    pub poll_cycles: AtomicU64,
+    pub closed_aborts: AtomicU64,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct TcpListenerId(u64);
@@ -60,21 +115,39 @@ struct ClosingTcpSocket {
 }
 
 pub(crate) struct Reactor {
-    notify: Arc<Notify>,
+    notify: Arc<CoalescedNotifier>,
     iface: BufferInterface,
     socket_allocator: SocketAlloctor,
     tcp_listeners: SharedTcpListenerRegistry,
     closing_tcp: mpsc::UnboundedSender<ClosingTcpSocket>,
+    metrics: Arc<ReactorMetrics>,
 }
 
 async fn receive(
     async_iface: &mut impl super::device::AsyncDevice,
     recv_buf: &mut VecDeque<Packet>,
-) -> io::Result<()> {
-    if let Some(packet) = async_iface.next().await {
-        recv_buf.push_back(packet?);
+    scratch: &mut Vec<io::Result<Packet>>,
+    max_burst_size: usize,
+    metrics: &ReactorMetrics,
+) -> bool {
+    let remaining = max_burst_size.saturating_sub(recv_buf.len());
+    if remaining == 0 {
+        return false;
     }
-    Ok(())
+    scratch.clear();
+    let count = async_iface.recv_batch(scratch, remaining).await;
+    if count == 0 {
+        return true;
+    }
+    for item in scratch.drain(..) {
+        match item {
+            Ok(packet) => recv_buf.push_back(packet),
+            Err(_) => {
+                metrics.rx_drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    false
 }
 
 fn tcp_syn_endpoints(packet: &[u8]) -> Option<(IpEndpoint, IpEndpoint)> {
@@ -221,24 +294,41 @@ async fn run(
     socket_allocator: SocketAlloctor,
     tcp_listeners: SharedTcpListenerRegistry,
     mut closing_tcp: mpsc::UnboundedReceiver<ClosingTcpSocket>,
-    notify: Arc<Notify>,
+    notify: Arc<CoalescedNotifier>,
     stopper: Arc<Notify>,
+    metrics: Arc<ReactorMetrics>,
 ) -> io::Result<()> {
     let default_timeout = Duration::from_secs(60);
     let timer = sleep(default_timeout.into());
     let max_burst_size = async_iface
         .capabilities()
         .max_burst_size
-        .unwrap_or(MAX_BURST_SIZE);
+        .unwrap_or(DEFAULT_MAX_BURST_SIZE);
     let mut recv_buf = VecDeque::with_capacity(max_burst_size);
+    let mut recv_scratch = Vec::with_capacity(max_burst_size);
+    let mut tx_batch = Vec::with_capacity(max_burst_size);
     let mut closing = Vec::<ClosingTcpSocket>::new();
     let mut closed = Vec::new();
+    let mut inbound_closed = false;
     pin!(timer);
 
     loop {
-        let packets = device.take_send_queue();
-
-        async_iface.send_all(&mut iter(packets).map(Ok)).await?;
+        loop {
+            tx_batch.clear();
+            let tx_count = device.pop_outbound_batch(&mut tx_batch, max_burst_size);
+            if tx_count == 0 {
+                break;
+            }
+            if let Err(err) = async_iface.send_batch(&mut tx_batch).await {
+                metrics
+                    .tx_drops
+                    .fetch_add(tx_count as u64, Ordering::Relaxed);
+                return Err(err);
+            }
+            metrics
+                .tx_packets
+                .fetch_add(tx_count as u64, Ordering::Relaxed);
+        }
         // Keep routing and stack leases until the last protocol output has
         // left the device queue. Drop handles outside the socket-set lock.
         closed.clear();
@@ -268,58 +358,87 @@ async fn run(
                     .reset(crate::foundation::time::Instant::now() + deadline.into());
                 select! {
                     _ = &mut timer => {},
-                    _ = receive(&mut async_iface,&mut recv_buf) => {}
+                    eof = receive(&mut async_iface, &mut recv_buf, &mut recv_scratch, max_burst_size, &metrics), if !inbound_closed => {
+                        inbound_closed = eof;
+                    }
                     _ = notify.notified() => {}
                     Some(socket) = closing_tcp.recv() => closing.push(socket),
                     _ = stopper.notified() => break,
                 };
             }
 
-            while let (true, Some(Ok(p))) = (
-                recv_buf.len() < max_burst_size,
-                async_iface.next().now_or_never().flatten(),
-            ) {
-                recv_buf.push_back(p);
+            if !inbound_closed && recv_buf.len() < max_burst_size {
+                recv_scratch.clear();
+                let remaining = max_burst_size - recv_buf.len();
+                let _ = async_iface.try_recv_batch(&mut recv_scratch, remaining);
+                for item in recv_scratch.drain(..) {
+                    match item {
+                        Ok(packet) => recv_buf.push_back(packet),
+                        Err(_) => {
+                            metrics.rx_drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
         }
+
+        notify.clear();
+        metrics.poll_cycles.fetch_add(1, Ordering::Relaxed);
 
         let now = Instant::now();
         let mut iface = iface.lock();
         let mut listeners = tcp_listeners.lock();
         let mut sockets = socket_allocator.sockets().lock();
         let recv_count = device.avaliable_recv_queue().min(recv_buf.len());
+        if recv_count > 0 {
+            metrics
+                .rx_packets
+                .fetch_add(recv_count as u64, Ordering::Relaxed);
+        }
+        let mut had_ingress_or_state_change = recv_count > 0;
         let mut listener_wakers = Vec::new();
         for packet in recv_buf.drain(..recv_count) {
-            let listener_socket_added =
-                if let Some((remote_endpoint, local_endpoint)) = tcp_syn_endpoints(&packet) {
-                    // Advance timers, reclaim stale pending sockets, and preserve packet
-                    // order before exposing a generic Listen socket.
-                    iface.poll(now, &mut device, &mut sockets);
-                    listener_wakers.extend(update_tcp_listeners(&mut listeners, &mut sockets));
-                    prepare_tcp_listener_socket(
-                        remote_endpoint,
-                        local_endpoint,
-                        &mut listeners,
-                        &mut sockets,
-                        &socket_allocator,
-                    )
-                } else {
-                    false
-                };
-            device.push_recv_queue(std::iter::once(packet));
+            let listener_socket_added = if let Some((remote_endpoint, local_endpoint)) =
+                tcp_syn_endpoints(&packet)
+            {
+                // Advance timers, reclaim stale pending sockets, and preserve packet
+                // order before exposing a generic Listen socket.
+                if iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged {
+                    had_ingress_or_state_change = true;
+                }
+                listener_wakers.extend(update_tcp_listeners(&mut listeners, &mut sockets));
+                prepare_tcp_listener_socket(
+                    remote_endpoint,
+                    local_endpoint,
+                    &mut listeners,
+                    &mut sockets,
+                    &socket_allocator,
+                )
+            } else {
+                false
+            };
+            device.push_inbound_batch(std::iter::once(packet));
             if listener_socket_added {
                 // Bind the generic Listen socket to this SYN before another packet
                 // can be dispatched to it.
-                iface.poll_ingress_single(now, &mut device, &mut sockets);
+                if iface.poll_ingress_single(now, &mut device, &mut sockets)
+                    == PollIngressSingleResult::SocketStateChanged
+                {
+                    had_ingress_or_state_change = true;
+                }
                 listener_wakers.extend(update_tcp_listeners(&mut listeners, &mut sockets));
             }
         }
 
-        iface.poll(now, &mut device, &mut sockets);
+        if iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged {
+            had_ingress_or_state_change = true;
+        }
         listener_wakers.extend(update_tcp_listeners(&mut listeners, &mut sockets));
 
-        if prepare_tcp_close(now, &closing, &mut sockets) {
-            iface.poll(now, &mut device, &mut sockets);
+        if prepare_tcp_close(now, &closing, &mut sockets)
+            && iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged
+        {
+            had_ingress_or_state_change = true;
         }
         let mut index = 0;
         while index < closing.len() {
@@ -333,12 +452,23 @@ async fn run(
             }
         }
 
-        // wake up all closed sockets (smoltcp seems have a bug that it doesn't wake up closed sockets)
-        for (_, socket) in sockets.iter_mut() {
-            if let Socket::Tcp(tcp) = socket
-                && tcp.state() == smoltcp::socket::tcp::State::Closed
-            {
-                tcp.abort();
+        // Only scan for Closed sockets when ingress packets arrived or smoltcp
+        // reported a timer/socket state transition; skip the O(N) scan on idle ticks.
+        if had_ingress_or_state_change {
+            // wake up all closed sockets (smoltcp seems have a bug that it doesn't wake up closed sockets)
+            let mut closed_aborts = 0u64;
+            for (_, socket) in sockets.iter_mut() {
+                if let Socket::Tcp(tcp) = socket
+                    && tcp.state() == smoltcp::socket::tcp::State::Closed
+                {
+                    tcp.abort();
+                    closed_aborts += 1;
+                }
+            }
+            if closed_aborts > 0 {
+                metrics
+                    .closed_aborts
+                    .fetch_add(closed_aborts, Ordering::Relaxed);
             }
         }
         drop(sockets);
@@ -385,7 +515,8 @@ impl Reactor {
         stopper: Arc<Notify>,
     ) -> (Self, impl Future<Output = io::Result<()>> + Send) {
         let iface = Arc::new(Mutex::new(iface));
-        let notify = Arc::new(Notify::new());
+        let notify = Arc::new(CoalescedNotifier::new());
+        let metrics = Arc::new(ReactorMetrics::default());
         let socket_allocator = SocketAlloctor::new(buffer_size);
         let tcp_listeners = Arc::new(Mutex::new(TcpListenerRegistry::default()));
         let (closing_tx, closing_rx) = mpsc::unbounded_channel();
@@ -398,6 +529,7 @@ impl Reactor {
             closing_rx,
             notify.clone(),
             stopper,
+            metrics.clone(),
         );
 
         (
@@ -407,6 +539,7 @@ impl Reactor {
                 socket_allocator,
                 tcp_listeners,
                 closing_tcp: closing_tx,
+                metrics,
             },
             fut,
         )
@@ -546,7 +679,11 @@ impl Reactor {
         // The externally driven WASI runtime can park immediately after a
         // socket enqueues work. Keep one permit when the reactor has not
         // reached its select yet; notify_waiters() would lose that edge.
-        self.notify.notify_one();
+        self.notify.notify();
+    }
+    #[allow(dead_code)]
+    pub fn metrics(&self) -> &Arc<ReactorMetrics> {
+        &self.metrics
     }
     pub fn iface(&self) -> &BufferInterface {
         &self.iface
@@ -560,5 +697,39 @@ impl Drop for Reactor {
                 tcp.close()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration as StdDuration;
+
+    #[tokio::test]
+    async fn coalesced_notifier_deduplicates_until_cleared() {
+        let notifier = CoalescedNotifier::new();
+        assert!(!notifier.pending.load(Ordering::SeqCst));
+        notifier.notify();
+        assert!(notifier.pending.load(Ordering::SeqCst));
+        notifier.notify();
+        notifier.notify();
+
+        tokio::time::timeout(StdDuration::from_millis(50), notifier.notified())
+            .await
+            .expect("first coalesced notification must wake");
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(10), notifier.notified())
+                .await
+                .is_err(),
+            "coalesced notifications must produce only one wakeup before clear"
+        );
+
+        notifier.clear();
+        assert!(!notifier.pending.load(Ordering::SeqCst));
+        notifier.notify();
+        assert!(notifier.pending.load(Ordering::SeqCst));
+        tokio::time::timeout(StdDuration::from_millis(50), notifier.notified())
+            .await
+            .expect("clear must re-arm coalesced notification");
     }
 }

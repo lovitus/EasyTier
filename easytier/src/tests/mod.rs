@@ -19,6 +19,9 @@ mod upnp_test;
 #[cfg(feature = "quic")]
 mod stealth_auto_mesh;
 
+#[cfg(all(feature = "smoltcp", feature = "socks5", feature = "quic"))]
+mod l4_mux_e2e;
+
 use crate::instance::test_instance::TestInstance as Instance;
 use easytier_core::config::PeerId;
 

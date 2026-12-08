@@ -11,13 +11,30 @@ pub struct Socks5AuthConfig {
     pub password: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Runtime configuration for the core-owned SOCKS and port-forward gateway.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayRuntimeConfig {
     pub socks5_bind: Option<SocketAddr>,
     #[serde(default)]
     pub socks5_auth: Option<Socks5AuthConfig>,
     pub port_forwards: Vec<PortForwardConfig>,
+    #[serde(default = "default_true")]
+    pub l4_mux_enabled: bool,
+}
+
+impl Default for GatewayRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            socks5_bind: None,
+            socks5_auth: None,
+            port_forwards: Vec::new(),
+            l4_mux_enabled: true,
+        }
+    }
 }
 
 /// One TCP or UDP port-forward rule.
@@ -143,5 +160,13 @@ mod tests {
     #[test]
     fn proxy_runtime_defaults_preserve_udp_mtu() {
         assert_eq!(ProxyRuntimeConfig::default().udp_response_ipv4_mtu, 1280);
+    }
+
+    #[test]
+    fn gateway_runtime_config_defaults_l4_mux_enabled() {
+        assert!(super::GatewayRuntimeConfig::default().l4_mux_enabled);
+        let decoded: super::GatewayRuntimeConfig =
+            serde_json::from_str(r#"{"socks5_bind":null,"port_forwards":[]}"#).unwrap();
+        assert!(decoded.l4_mux_enabled);
     }
 }

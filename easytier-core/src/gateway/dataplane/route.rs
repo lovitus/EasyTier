@@ -1,5 +1,7 @@
 //! Pure route selection for TCP data-plane connections.
 
+use crate::config::PeerId;
+
 use super::{DataPlaneError, DataPlaneErrorKind, DataPlaneResult};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,6 +20,7 @@ pub(crate) enum DataPlaneTransportPreference {
 pub(super) enum DataPlaneTcpRoute {
     LocalEndpoint,
     LocalHost,
+    L4Mux { target_peer_id: PeerId },
     Smoltcp,
     Kcp,
     Quic,
@@ -32,6 +35,7 @@ pub(super) struct DataPlaneTcpRouteInput {
     pub local_virtual_destination: bool,
     pub overlay_destination: bool,
     pub smoltcp_ready: bool,
+    pub l4_mux_target_peer: Option<PeerId>,
     pub kcp_ready: bool,
     pub kcp_allowed: bool,
     pub quic_ready: bool,
@@ -57,6 +61,9 @@ impl DataPlaneTcpRouteInput {
                 if self.quic_ready && self.quic_allowed {
                     return Ok(DataPlaneTcpRoute::Quic);
                 }
+            }
+            if let Some(target_peer_id) = self.l4_mux_target_peer {
+                return Ok(DataPlaneTcpRoute::L4Mux { target_peer_id });
             }
             return self
                 .smoltcp_ready
@@ -92,6 +99,7 @@ mod tests {
             local_virtual_destination: false,
             overlay_destination: true,
             smoltcp_ready: true,
+            l4_mux_target_peer: None,
             kcp_ready: false,
             kcp_allowed: false,
             quic_ready: false,
@@ -181,5 +189,41 @@ mod tests {
         };
 
         assert_eq!(input.select().unwrap(), DataPlaneTcpRoute::LocalEndpoint);
+    }
+
+    #[test]
+    fn l4_mux_is_selected_over_smoltcp_even_before_smoltcp_net_ready() {
+        let input = DataPlaneTcpRouteInput {
+            smoltcp_ready: false,
+            l4_mux_target_peer: Some(42),
+            ..overlay()
+        };
+
+        assert_eq!(
+            input.select().unwrap(),
+            DataPlaneTcpRoute::L4Mux { target_peer_id: 42 }
+        );
+    }
+
+    #[test]
+    fn kcp_and_quic_precede_l4_mux_when_prefer_kcp_is_active() {
+        let with_kcp = DataPlaneTcpRouteInput {
+            transport: DataPlaneTransportPreference::PreferKcp,
+            l4_mux_target_peer: Some(42),
+            kcp_ready: true,
+            kcp_allowed: true,
+            ..overlay()
+        };
+        assert_eq!(with_kcp.select().unwrap(), DataPlaneTcpRoute::Kcp);
+
+        let without_kcp = DataPlaneTcpRouteInput {
+            transport: DataPlaneTransportPreference::PreferKcp,
+            l4_mux_target_peer: Some(42),
+            ..overlay()
+        };
+        assert_eq!(
+            without_kcp.select().unwrap(),
+            DataPlaneTcpRoute::L4Mux { target_peer_id: 42 }
+        );
     }
 }

@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use bytes::{BufMut, BytesMut};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::{
@@ -16,8 +17,10 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+use super::codec::new_udp_header;
 use super::{
-    codec::{AddrError, Result, SocksError, TargetAddr, new_udp_header, parse_udp_request},
+    codec::{AddrError, Result, SocksError, TargetAddr, parse_udp_request},
     server::{Socks5ServerRuntime, Socks5UdpAssociation},
 };
 
@@ -325,6 +328,24 @@ where
     }
 }
 
+fn write_socks5_udp_frame(scratch: &mut BytesMut, remote: SocketAddr, payload: &[u8]) {
+    scratch.clear();
+    scratch.put_slice(&[0, 0, 0]);
+    match remote {
+        SocketAddr::V4(addr) => {
+            scratch.put_u8(super::codec::consts::SOCKS5_ADDR_TYPE_IPV4);
+            scratch.put_slice(&addr.ip().octets());
+            scratch.put_u16(addr.port());
+        }
+        SocketAddr::V6(addr) => {
+            scratch.put_u8(super::codec::consts::SOCKS5_ADDR_TYPE_IPV6);
+            scratch.put_slice(&addr.ip().octets());
+            scratch.put_u16(addr.port());
+        }
+    }
+    scratch.put_slice(payload);
+}
+
 async fn transfer_responses<H>(
     association: &HostSocks5UdpAssociation<H>,
     outbound: &H::Socket,
@@ -333,15 +354,15 @@ where
     H: VirtualUdpSocketFactory,
 {
     let mut buffer = vec![0u8; 0x10000];
+    let mut scratch = BytesMut::with_capacity(65_536);
     loop {
         let (size, remote) = outbound.recv_from(&mut buffer).await?;
         let client = *association.client.lock().unwrap();
         let Some(client) = client else {
             continue;
         };
-        let mut data = new_udp_header(ipv4_mapped_addr(remote))?;
-        data.extend_from_slice(&buffer[..size]);
-        association.inbound.send_to(&data, client).await?;
+        write_socks5_udp_frame(&mut scratch, ipv4_mapped_addr(remote), &buffer[..size]);
+        association.inbound.send_to(&scratch, client).await?;
     }
 }
 
@@ -357,15 +378,15 @@ where
         notified.await;
     };
     let mut buffer = vec![0u8; 0x10000];
+    let mut scratch = BytesMut::with_capacity(65_536);
     loop {
         let (size, remote) = overlay_sock.recv_from(&mut buffer).await?;
         let client = *association.client.lock().unwrap();
         let Some(client) = client else {
             continue;
         };
-        let mut data = new_udp_header(remote)?;
-        data.extend_from_slice(&buffer[..size]);
-        association.inbound.send_to(&data, client).await?;
+        write_socks5_udp_frame(&mut scratch, remote, &buffer[..size]);
+        association.inbound.send_to(&scratch, client).await?;
     }
 }
 

@@ -14,6 +14,15 @@ use easytier_core::{
     peers::credential_manager::CredentialStorage,
 };
 
+fn parse_l4_mux_env_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let trimmed = value.to_string_lossy();
+    let trimmed = trimmed.trim();
+    !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
+}
+
 /// Projects only native Host policy and build capabilities. All TOML-derived
 /// Instance configuration is normalized by `easytier-core`.
 pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
@@ -56,6 +65,7 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
         udp_broadcast_enabled: cfg!(all(target_os = "windows", feature = "tun")),
         upnp_enabled: cfg!(feature = "upnp"),
         tcp_hole_punching_enabled: cfg!(feature = "tcp-hole-punch"),
+        l4_mux_enabled: parse_l4_mux_env_enabled(std::env::var_os("EASYTIER_L4_MUX").as_deref()),
         ignore_unsupported_config: false,
         connectivity: CoreConnectivityMode::Full,
         easytier_version: EASYTIER_VERSION.to_owned(),
@@ -77,6 +87,7 @@ pub(crate) fn compact_runtime_core_host_config() -> CoreInstanceHostConfig {
     config.udp_broadcast_enabled = false;
     config.upnp_enabled = false;
     config.tcp_hole_punching_enabled = false;
+    config.l4_mux_enabled = false;
     config.ignore_unsupported_config = true;
     config.endpoint_protocols = vec!["tcp".to_owned(), "udp".to_owned()];
     config
@@ -202,6 +213,20 @@ mod tests {
             events.recv().await.unwrap(),
             GlobalCtxEvent::PeerAdded(7)
         ));
+    }
+
+    #[test]
+    fn l4_mux_env_parsing_disables_only_on_zero_or_false() {
+        use std::ffi::OsStr;
+
+        assert!(parse_l4_mux_env_enabled(None));
+        assert!(parse_l4_mux_env_enabled(Some(OsStr::new(""))));
+        assert!(parse_l4_mux_env_enabled(Some(OsStr::new("1"))));
+        assert!(parse_l4_mux_env_enabled(Some(OsStr::new("true"))));
+        assert!(!parse_l4_mux_env_enabled(Some(OsStr::new("0"))));
+        assert!(!parse_l4_mux_env_enabled(Some(OsStr::new(" 0 "))));
+        assert!(!parse_l4_mux_env_enabled(Some(OsStr::new("false"))));
+        assert!(!parse_l4_mux_env_enabled(Some(OsStr::new("FALSE"))));
     }
 
     #[tokio::test]

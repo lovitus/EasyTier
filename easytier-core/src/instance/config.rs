@@ -57,6 +57,7 @@ pub struct CoreInstanceHostConfig {
     pub udp_broadcast_enabled: bool,
     pub upnp_enabled: bool,
     pub tcp_hole_punching_enabled: bool,
+    pub l4_mux_enabled: bool,
     pub ignore_unsupported_config: bool,
     pub connectivity: CoreConnectivityMode,
     pub easytier_version: String,
@@ -83,6 +84,7 @@ impl Default for CoreInstanceHostConfig {
             udp_broadcast_enabled: true,
             upnp_enabled: true,
             tcp_hole_punching_enabled: true,
+            l4_mux_enabled: true,
             ignore_unsupported_config: false,
             connectivity: CoreConnectivityMode::Full,
             easytier_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -224,7 +226,7 @@ impl CoreInstanceConfig {
             config.get_proxy_cidrs()
         };
 
-        let peer_snapshot =
+        let mut peer_snapshot =
             crate::config::peers::PeerRuntimeSnapshot::from_host_input(PeerRuntimeSnapshotInput {
                 node: NodeConfig {
                     peer_id: None,
@@ -280,6 +282,7 @@ impl CoreInstanceConfig {
                     MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK,
                 hmac_secret_digest: false,
             });
+        peer_snapshot.runtime.feature_flags.l4_mux = host.l4_mux_enabled;
         let peer = PortablePeerManagerConfig {
             snapshot: peer_snapshot,
             route_algo: RouteAlgoType::Ospf,
@@ -373,6 +376,7 @@ impl CoreInstanceConfig {
                 } else {
                     config.get_port_forwards()
                 },
+                l4_mux_enabled: host.l4_mux_enabled,
             },
             manual_routes: config
                 .get_routes()
@@ -784,12 +788,20 @@ disable_p2p = true
                 .provider_supported
         );
         assert!(!normalized.connectivity.startup_plan.gateway);
+        assert!(normalized.connectivity.runtime.gateway.l4_mux_enabled);
+        assert!(normalized.peer.snapshot.runtime.feature_flags.l4_mux);
         assert!(!normalized.connectivity.manual.allow_interface_bind);
         assert!(!normalized.connectivity.direct.allow_interface_bind);
         assert_eq!(
             normalized.connectivity.endpoint_discovery.srv_protocols,
             ["host-protocol"]
         );
+
+        let mut disabled_host = host;
+        disabled_host.l4_mux_enabled = false;
+        let disabled = CoreInstanceConfig::from_toml_with_host(&config, &disabled_host).unwrap();
+        assert!(!disabled.connectivity.runtime.gateway.l4_mux_enabled);
+        assert!(!disabled.peer.snapshot.runtime.feature_flags.l4_mux);
     }
 
     #[test]

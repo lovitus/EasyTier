@@ -173,6 +173,23 @@ impl PeerMap {
         peer_id == self.my_peer_id
     }
 
+    pub fn peer_has_reliable_direct_conn(&self, peer_id: PeerId) -> bool {
+        peer_id != self.my_peer_id
+            && self
+                .get_peer_by_id(peer_id)
+                .is_some_and(|peer| peer.has_reliable_direct_conn())
+    }
+
+    pub async fn peer_supports_l4_mux(&self, peer_id: PeerId) -> bool {
+        if peer_id == self.my_peer_id {
+            return false;
+        }
+        self.get_route_peer_info(peer_id)
+            .await
+            .and_then(|info| info.feature_flag)
+            .is_some_and(|flag| flag.l4_mux)
+    }
+
     pub async fn send_msg_directly(&self, msg: ZCPacket, dst_peer_id: PeerId) -> Result<(), Error> {
         if dst_peer_id == self.my_peer_id {
             let packet_send = self.packet_send.clone();

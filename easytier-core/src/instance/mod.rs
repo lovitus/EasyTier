@@ -822,13 +822,23 @@ where
             )
         };
         #[cfg(feature = "proxy-smoltcp-stack")]
-        let data_plane_runtime = DataPlaneRuntime::new(
-            runtime_config.clone(),
-            peer_manager.clone(),
-            wrapped_transport.as_ref(),
-            host.clone(),
-            direct_options.tcp_bind.context.clone(),
-        );
+        let data_plane_runtime = {
+            let l4_mux_host = host.clone();
+            DataPlaneRuntime::new_with_l4_mux_options(
+                runtime_config.clone(),
+                peer_manager.clone(),
+                wrapped_transport.as_ref(),
+                host.clone(),
+                direct_options.tcp_bind.context.clone(),
+                crate::gateway::L4MuxRuntimeOptions {
+                    proxy_cidr_table: Some(proxy_cidr_table.clone()),
+                    protected_tcp_ports: Some(protected_tcp_ports.clone()),
+                    running_listeners: Some(running_listeners.clone()),
+                    is_local_host_ip: Some(Arc::new(move |ip| l4_mux_host.is_local_ip(ip))),
+                    dns: Some(dns.clone()),
+                },
+            )
+        };
         #[cfg(feature = "proxy-smoltcp-stack")]
         let data_plane_session = DataPlaneSession::new(&data_plane_runtime);
         #[cfg(feature = "proxy-smoltcp-stack")]
@@ -976,6 +986,16 @@ where
     /// regular listener path, such as the shared Web listener.
     pub fn peer_manager(&self) -> &Arc<PeerManagerCore> {
         &self.peer_manager
+    }
+
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    pub fn l4_mux_metrics(&self) -> crate::gateway::L4MuxMetricsSnapshot {
+        self.data_plane_runtime.l4_mux_metrics()
+    }
+
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    pub fn dataplane_ingress_dropped_packets(&self) -> u64 {
+        self.data_plane_runtime.ingress_dropped_packets()
     }
 
     fn set_state(&self, state: CoreInstanceState) {

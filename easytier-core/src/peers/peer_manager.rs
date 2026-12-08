@@ -1,6 +1,7 @@
 use std::time::{Duration, SystemTime};
 use std::{
     collections::BTreeSet,
+    hash::{DefaultHasher, Hash, Hasher},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc, Weak,
@@ -1862,6 +1863,68 @@ impl PeerManagerCore {
             .await
     }
 
+    pub async fn send_msg_for_l4_mux(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        is_exit_node: bool,
+        reliable: bool,
+    ) -> Result<(), Error> {
+        self.outbound_packet_router
+            .send_msg_for_l4_mux(msg, dst_peer_id, is_exit_node, reliable)
+            .await
+    }
+
+    pub fn try_send_msg_for_l4_mux(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        is_exit_node: bool,
+    ) -> Result<(), Error> {
+        self.outbound_packet_router
+            .try_send_msg_for_l4_mux(msg, dst_peer_id, is_exit_node)
+    }
+
+    pub fn peer_has_reliable_direct_conn(&self, peer_id: PeerId) -> bool {
+        self.peers.peer_has_reliable_direct_conn(peer_id)
+    }
+
+    pub async fn peer_supports_l4_mux(&self, peer_id: PeerId) -> bool {
+        self.peers.peer_supports_l4_mux(peer_id).await
+    }
+
+    pub fn peer_has_live_conns(&self, peer_id: PeerId) -> bool {
+        self.peers
+            .get_peer_by_id(peer_id)
+            .is_some_and(|peer| peer.has_live_conns())
+    }
+
+    pub(crate) fn subscribe_peer_events(
+        &self,
+    ) -> Option<super::context::PeerContextEventSubscriber> {
+        self.context.subscribe_peer_events()
+    }
+
+    pub fn feature_flags(&self) -> PeerFeatureFlag {
+        self.context.feature_flags()
+    }
+
+    pub fn is_exit_node_enabled(&self) -> bool {
+        self.context.flags().enable_exit_node
+    }
+
+    pub fn local_proxy_cidrs(&self) -> Vec<cidr::Ipv4Cidr> {
+        self.context.proxy_cidrs()
+    }
+
+    pub fn local_ipv4(&self) -> Option<cidr::Ipv4Inet> {
+        self.context.ipv4()
+    }
+
+    pub fn is_local_ipv6(&self, ip: &Ipv6Addr) -> bool {
+        self.context.is_ip_local_ipv6(ip)
+    }
+
     pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
         self.outbound_packet_router.get_msg_dst_peer(addr).await
     }
@@ -2875,6 +2938,135 @@ impl PeerOutboundPacketRouter {
         result
     }
 
+    pub async fn send_msg_for_l4_mux(
+        &self,
+        mut msg: ZCPacket,
+        dst_peer_id: PeerId,
+        is_exit_node: bool,
+        reliable: bool,
+    ) -> Result<(), Error> {
+        const L4MUX_RELIABLE_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+        let packet_policy = self.context.packet_policy();
+        self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
+        self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+
+        if let Some(hdr) = msg.mut_peer_manager_header() {
+            hdr.from_peer_id.set(self.my_peer_id);
+            hdr.to_peer_id.set(dst_peer_id);
+            hdr.set_latency_first(packet_policy.latency_first)
+                .set_exit_node(is_exit_node);
+        }
+        populate_l4_mux_metadata(&mut msg, self.my_peer_id, dst_peer_id);
+
+        self.counters
+            .compress_tx_bytes_before
+            .add(msg.buf_len() as u64);
+
+        let compressor = DefaultCompressor {};
+        compressor
+            .compress(&mut msg, self.data_compress_algo)
+            .await
+            .with_context(|| "compress failed")?;
+
+        let deferred_encryptor = (!self.is_secure_mode_enabled).then_some(self.encryptor.as_ref());
+
+        self.counters
+            .compress_tx_bytes_after
+            .add(msg.buf_len() as u64);
+
+        let msg_len = msg.buf_len() as u64;
+        let result = send_msg_internal_with_options(
+            self.peers.as_ref(),
+            &self.foreign_network_client,
+            &self.relay_peer_map,
+            Some(&self.traffic_metrics),
+            msg,
+            dst_peer_id,
+            packet_policy.p2p_only,
+            deferred_encryptor,
+            reliable.then_some(L4MUX_RELIABLE_SEND_TIMEOUT),
+        )
+        .await;
+        if result.is_ok() {
+            self.counters.self_tx_bytes.add(msg_len);
+            self.counters.self_tx_packets.inc();
+        }
+        result
+    }
+
+    pub fn try_send_msg_for_l4_mux(
+        &self,
+        mut msg: ZCPacket,
+        dst_peer_id: PeerId,
+        is_exit_node: bool,
+    ) -> Result<(), Error> {
+        let packet_policy = self.context.packet_policy();
+        self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
+        self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+
+        if let Some(hdr) = msg.mut_peer_manager_header() {
+            hdr.from_peer_id.set(self.my_peer_id);
+            hdr.to_peer_id.set(dst_peer_id);
+            hdr.set_latency_first(packet_policy.latency_first)
+                .set_exit_node(is_exit_node);
+        }
+        populate_l4_mux_metadata(&mut msg, self.my_peer_id, dst_peer_id);
+
+        let deferred_encryptor = (!self.is_secure_mode_enabled).then_some(self.encryptor.as_ref());
+        let msg_len = msg.buf_len() as u64;
+
+        let remaining = if let Some(peer) = self.peers.get_peer_by_id(dst_peer_id) {
+            match peer.try_send_msg_nonblocking_with_encryptor(msg, deferred_encryptor)? {
+                None => {
+                    self.counters.self_tx_bytes.add(msg_len);
+                    self.counters.self_tx_packets.inc();
+                    return Ok(());
+                }
+                Some(unsent) if packet_policy.p2p_only => {
+                    let _ = unsent;
+                    return Err(Error::PeerNoConnectionError(dst_peer_id));
+                }
+                Some(unsent) => unsent,
+            }
+        } else {
+            msg
+        };
+
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::PeerNoConnectionError(dst_peer_id));
+        }
+        let peers = self.peers.clone();
+        let foreign_network_client = self.foreign_network_client.clone();
+        let relay_peer_map = self.relay_peer_map.clone();
+        let traffic_metrics = self.traffic_metrics.clone();
+        let encryptor = self.encryptor.clone();
+        let is_secure_mode_enabled = self.is_secure_mode_enabled;
+        let self_tx_bytes = self.counters.self_tx_bytes.clone();
+        let self_tx_packets = self.counters.self_tx_packets.clone();
+        tokio::spawn(async move {
+            let deferred_encryptor = (!is_secure_mode_enabled).then_some(encryptor.as_ref());
+            if send_msg_internal_with_options(
+                peers.as_ref(),
+                &foreign_network_client,
+                &relay_peer_map,
+                Some(&traffic_metrics),
+                remaining,
+                dst_peer_id,
+                packet_policy.p2p_only,
+                deferred_encryptor,
+                None,
+            )
+            .await
+            .is_ok()
+            {
+                self_tx_bytes.add(msg_len);
+                self_tx_packets.inc();
+            }
+        });
+        Ok(())
+    }
+
     pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
         match addr {
             IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(ipv4_addr).await,
@@ -3293,6 +3485,7 @@ impl PeerPacketRouter {
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let packet_type = hdr.packet_type;
+        let is_encrypted = hdr.is_encrypted();
         if to_peer_id != self.my_peer_id {
             if drop_relay_data {
                 let ingress_connection = ingress.peer_connection();
@@ -3344,7 +3537,15 @@ impl PeerPacketRouter {
                     || packet_type == PacketType::KcpDst as u8
                     || packet_type == PacketType::QuicSrc as u8
                     || packet_type == PacketType::QuicDst as u8
+                    || packet_type == PacketType::L4MuxTcp as u8
+                    || packet_type == PacketType::L4MuxUdp as u8
                 {
+                    if packet_type == PacketType::L4MuxTcp as u8
+                        && !is_encrypted
+                        && ret.payload().get(1).copied() == Some(0x03)
+                    {
+                        ret.set_l4_mux_is_data(true);
+                    }
                     let _ = try_compress_and_encrypt(
                         self.compress_algo,
                         &self.encryptor,
@@ -3798,6 +3999,8 @@ pub(crate) fn is_encrypted_payload_packet_type(packet_type: u8) -> bool {
                 || x == PacketType::KcpDst as u8
                 || x == PacketType::QuicSrc as u8
                 || x == PacketType::QuicDst as u8
+                || x == PacketType::L4MuxTcp as u8
+                || x == PacketType::L4MuxUdp as u8
         )
 }
 
@@ -3813,7 +4016,10 @@ pub(crate) fn can_accept_unencrypted_local_packet(
     secure_mode_enabled: bool,
     allow_unencrypted_foreign_rpc: bool,
 ) -> bool {
-    if packet_type == PacketType::Data as u8 {
+    if packet_type == PacketType::Data as u8
+        || packet_type == PacketType::L4MuxTcp as u8
+        || packet_type == PacketType::L4MuxUdp as u8
+    {
         return can_accept_unencrypted_local_data(
             my_peer_id,
             from_peer_id,
@@ -3872,6 +4078,38 @@ pub(crate) fn can_accept_unencrypted_local_data(
     }
 }
 
+fn populate_l4_mux_metadata(msg: &mut ZCPacket, from_peer_id: PeerId, dst_peer_id: PeerId) {
+    let need_shard_key = msg.l4_mux_shard_key().is_none();
+    let (is_data, shard_key) = {
+        let Some(hdr) = msg.peer_manager_header() else {
+            return;
+        };
+        if hdr.packet_type != PacketType::L4MuxTcp as u8 || hdr.is_encrypted() {
+            return;
+        }
+        let payload = msg.payload();
+        let is_data = payload.get(1).copied() == Some(0x03);
+        let shard_key = if need_shard_key && payload.len() >= 8 {
+            let stream_id = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let mut hasher = DefaultHasher::new();
+            from_peer_id.hash(&mut hasher);
+            dst_peer_id.hash(&mut hasher);
+            stream_id.hash(&mut hasher);
+            let h = hasher.finish();
+            Some((h as u32) ^ ((h >> 32) as u32))
+        } else {
+            None
+        };
+        (is_data, shard_key)
+    };
+    if is_data {
+        msg.set_l4_mux_is_data(true);
+    }
+    if let Some(shard_key) = shard_key {
+        msg.set_l4_mux_shard_key(Some(shard_key));
+    }
+}
+
 fn ensure_batch_encrypted(
     msg: &mut ZCPacket,
     deferred_encryptor: Option<&dyn Encryptor>,
@@ -3884,6 +4122,12 @@ fn ensure_batch_encrypted(
             .peer_manager_header()
             .is_some_and(|hdr| !hdr.is_encrypted())
         {
+            if packet.peer_manager_header().is_some_and(|hdr| {
+                hdr.packet_type == PacketType::L4MuxTcp as u8
+                    && packet.payload().get(1).copied() == Some(0x03)
+            }) {
+                packet.set_l4_mux_is_data(true);
+            }
             encryptor.encrypt(packet)
         } else {
             Ok(())
@@ -3921,16 +4165,44 @@ pub(crate) async fn send_msg_internal_with_encryptor(
     foreign_network_client: &Arc<ForeignNetworkClient>,
     relay_peer_map: &Arc<RelayPeerMap>,
     direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
+    msg: ZCPacket,
+    dst_peer_id: PeerId,
+    p2p_only: bool,
+    deferred_encryptor: Option<&dyn Encryptor>,
+) -> Result<(), Error> {
+    send_msg_internal_with_options(
+        peers,
+        foreign_network_client,
+        relay_peer_map,
+        direct_tx_metrics,
+        msg,
+        dst_peer_id,
+        p2p_only,
+        deferred_encryptor,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_msg_internal_with_options(
+    peers: &PeerMap,
+    foreign_network_client: &Arc<ForeignNetworkClient>,
+    relay_peer_map: &Arc<RelayPeerMap>,
+    direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
     mut msg: ZCPacket,
     dst_peer_id: PeerId,
     p2p_only: bool,
     deferred_encryptor: Option<&dyn Encryptor>,
+    reliable_wait_timeout: Option<Duration>,
 ) -> Result<(), Error> {
     let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
     let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
     let packet_count = msg.batch_len() as u64;
-    let latency_first_gateway = if is_latency_first {
+    let prefer_direct_reliable =
+        reliable_wait_timeout.is_some() && packet_type == PacketType::L4MuxTcp as u8;
+    let latency_first_gateway = if is_latency_first && !prefer_direct_reliable {
         peers
             .get_gateway_peer_id(dst_peer_id, policy.clone())
             .await
@@ -3949,15 +4221,17 @@ pub(crate) async fn send_msg_internal_with_encryptor(
         }
         let mut msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
             match peer
-                .try_send_msg_with_encryptor(msg, deferred_encryptor)
+                .try_send_msg_with_options(msg, deferred_encryptor, reliable_wait_timeout)
                 .await?
             {
                 None => return Ok(()),
-                Some(_) if p2p_only => {
+                Some(_) if p2p_only || prefer_direct_reliable => {
                     return Err(Error::PeerNoConnectionError(dst_peer_id));
                 }
                 Some(msg) => msg,
             }
+        } else if prefer_direct_reliable {
+            return Err(Error::PeerNoConnectionError(dst_peer_id));
         } else {
             msg
         };

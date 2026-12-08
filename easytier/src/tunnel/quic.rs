@@ -18,7 +18,7 @@ use easytier_core::{
 };
 use quinn::{
     AsyncUdpSocket, ClientConfig, Connecting, Connection, ConnectionError, Endpoint,
-    EndpointConfig, Incoming, ServerConfig, TransportConfig, congestion::BbrConfig,
+    EndpointConfig, Incoming, ServerConfig, TransportConfig, VarInt, congestion::BbrConfig,
     default_runtime,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -372,6 +372,8 @@ pub fn transport_config() -> Arc<TransportConfig> {
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .initial_mtu(1200)
         .min_mtu(1200)
+        .receive_window(VarInt::from_u32(4 * 1024 * 1024))
+        .stream_receive_window(VarInt::from_u32(2 * 1024 * 1024))
         .enable_segmentation_offload(true)
         .congestion_controller_factory(Arc::new(BbrConfig::default()));
 
@@ -400,7 +402,7 @@ pub fn etq1_client_config() -> ClientConfig {
 
 pub(crate) fn endpoint_config_with_versions(versions: Vec<u32>) -> EndpointConfig {
     let mut config = EndpointConfig::default();
-    config.max_udp_payload_size(1200).unwrap();
+    config.max_udp_payload_size(1360).unwrap();
     config.supported_versions(versions);
     config
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use easytier_proto::acl::{Action, ChainType};
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional_with_sizes};
 use tokio_util::io::InspectReader;
 
 use crate::peers::acl::{filter::AclFilter, processor::PacketInfo};
@@ -43,7 +43,7 @@ impl ProxyAclHandler {
         });
         let mut src = tokio::io::join(src_reader, src_writer);
 
-        copy_bidirectional(&mut src, &mut dst).await?;
+        copy_bidirectional_with_sizes(&mut src, &mut dst, 65_536, 65_536).await?;
         Ok(())
     }
 }

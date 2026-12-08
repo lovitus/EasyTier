@@ -152,6 +152,14 @@ pub(crate) fn collect_superseded_direct_conns(
         .collect()
 }
 
+fn hdr_is_l4_mux_tcp_data(packet: &ZCPacket) -> bool {
+    packet.peer_manager_header().is_some_and(|hdr| {
+        hdr.packet_type == PacketType::L4MuxTcp as u8
+            && !hdr.is_encrypted()
+            && packet.payload().get(1).copied() == Some(0x03)
+    })
+}
+
 fn can_skip_inner_aead_on_conn(msg: &ZCPacket, conn: &PeerConn) -> bool {
     if !conn.is_transport_authenticated_aead() {
         return false;
@@ -160,7 +168,9 @@ fn can_skip_inner_aead_on_conn(msg: &ZCPacket, conn: &PeerConn) -> bool {
     let dst_peer_id = conn.get_peer_id();
     msg.all_packets(|pkt| {
         pkt.peer_manager_header().is_some_and(|hdr| {
-            hdr.packet_type == PacketType::Data as u8
+            (hdr.packet_type == PacketType::Data as u8
+                || hdr.packet_type == PacketType::L4MuxTcp as u8
+                || hdr.packet_type == PacketType::L4MuxUdp as u8)
                 && !hdr.is_encrypted()
                 && hdr.from_peer_id.get() != 0
                 && hdr.from_peer_id.get() == my_peer_id
@@ -416,6 +426,32 @@ impl Peer {
         selected
     }
 
+    fn select_reliable_conn(&self) -> Option<ArcPeerConn> {
+        let _update_guard = self.default_conn_update_lock.lock();
+        let priority = load_cached_priority(&self.cached_priority, &self.context);
+        let min_latency_us = if priority.ordered_ranks().is_empty() {
+            0
+        } else {
+            min_measured_latency_us(&self.conns)
+        };
+
+        if let Some(conn) = self.default_conn.load_full()
+            && !conn.is_closed()
+            && conn.is_reliable_scheme()
+            && (self.conns.len() <= 1
+                || priority.ordered_ranks().is_empty()
+                || !is_latency_severely_degraded(conn.get_stats().latency_us, min_latency_us))
+        {
+            return Some(conn);
+        }
+
+        self.conns
+            .iter()
+            .filter(|conn| !conn.is_closed() && conn.is_reliable_scheme())
+            .min_by_key(|conn| conn_selection_key(conn.value(), &priority, min_latency_us))
+            .map(|conn| conn.value().clone())
+    }
+
     fn select_flow_conn(&self, key: FlowKey) -> Option<ArcPeerConn> {
         let mut flows = self.flow_bindings.lock();
         let bucket = flows.bucket(key);
@@ -445,6 +481,20 @@ impl Peer {
         }
     }
 
+    pub async fn send_msg_reliable(
+        &self,
+        msg: ZCPacket,
+        wait_timeout: Duration,
+    ) -> Result<(), Error> {
+        match self
+            .try_send_msg_with_options(msg, None, Some(wait_timeout))
+            .await?
+        {
+            None => Ok(()),
+            Some(_) => Err(Error::PeerNoConnectionError(self.peer_node_id)),
+        }
+    }
+
     /// Returns the unsent packet only when no usable connection can be selected.
     pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
         self.try_send_msg_with_encryptor(msg, None).await
@@ -452,16 +502,36 @@ impl Peer {
 
     /// Selects the concrete outbound `PeerConn` first, and only skips inner AEAD
     /// when the actually chosen connection is mutually TLS-authenticated (`quic-hy2`
-    /// with `et-tls-auth-v1`) and `msg` is a 1-hop direct `Data` packet.
+    /// with `et-tls-auth-v1`) and `msg` is a 1-hop direct `Data` / `L4Mux` packet.
     pub(crate) async fn try_send_msg_with_encryptor(
+        &self,
+        msg: ZCPacket,
+        deferred_encryptor: Option<&dyn Encryptor>,
+    ) -> Result<Option<ZCPacket>, Error> {
+        self.try_send_msg_with_options(msg, deferred_encryptor, None)
+            .await
+    }
+
+    fn prepare_conn_and_encrypt(
         &self,
         mut msg: ZCPacket,
         deferred_encryptor: Option<&dyn Encryptor>,
-    ) -> Result<Option<ZCPacket>, Error> {
+    ) -> Result<Result<(ArcPeerConn, ZCPacket), ZCPacket>, Error> {
         if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
             self.data_active.store(true, Ordering::Relaxed);
         }
-        let selected_conn = if let Some(key) = msg.flow_key {
+        let require_reliable = msg
+            .peer_manager_header()
+            .is_some_and(|hdr| hdr.packet_type == PacketType::L4MuxTcp as u8);
+        let selected_conn = if require_reliable {
+            if let Some(key) = msg.flow_key {
+                self.select_flow_conn(key)
+                    .filter(|conn| conn.is_reliable_scheme())
+                    .or_else(|| self.select_reliable_conn())
+            } else {
+                self.select_reliable_conn()
+            }
+        } else if let Some(key) = msg.flow_key {
             self.select_flow_conn(key)
         } else {
             let cached = self
@@ -471,7 +541,7 @@ impl Peer {
             cached.or_else(|| self.select_conn())
         };
         let Some(conn) = selected_conn else {
-            return Ok(Some(msg));
+            return Ok(Err(msg));
         };
         if let Some(encryptor) = deferred_encryptor
             && !can_skip_inner_aead_on_conn(&msg, &conn)
@@ -481,6 +551,9 @@ impl Peer {
                     .peer_manager_header()
                     .is_some_and(|hdr| !hdr.is_encrypted())
                 {
+                    if hdr_is_l4_mux_tcp_data(packet) {
+                        packet.set_l4_mux_is_data(true);
+                    }
                     encryptor.encrypt(packet)
                 } else {
                     Ok(())
@@ -488,7 +561,37 @@ impl Peer {
             })
             .map_err(|error| anyhow::anyhow!("encrypt failed: {error}"))?;
         }
-        conn.send_msg(msg).await?;
+        Ok(Ok((conn, msg)))
+    }
+
+    pub(crate) async fn try_send_msg_with_options(
+        &self,
+        msg: ZCPacket,
+        deferred_encryptor: Option<&dyn Encryptor>,
+        reliable_wait_timeout: Option<Duration>,
+    ) -> Result<Option<ZCPacket>, Error> {
+        let (conn, msg) = match self.prepare_conn_and_encrypt(msg, deferred_encryptor)? {
+            Ok(prepared) => prepared,
+            Err(unsent) => return Ok(Some(unsent)),
+        };
+        if let Some(wait_timeout) = reliable_wait_timeout {
+            conn.send_msg_reliable(msg, wait_timeout).await?;
+        } else {
+            conn.send_msg(msg).await?;
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn try_send_msg_nonblocking_with_encryptor(
+        &self,
+        msg: ZCPacket,
+        deferred_encryptor: Option<&dyn Encryptor>,
+    ) -> Result<Option<ZCPacket>, Error> {
+        let (conn, msg) = match self.prepare_conn_and_encrypt(msg, deferred_encryptor)? {
+            Ok(prepared) => prepared,
+            Err(unsent) => return Ok(Some(unsent)),
+        };
+        conn.try_send_msg(msg)?;
         Ok(None)
     }
 
@@ -566,6 +669,13 @@ impl Peer {
         self.conns
             .iter()
             .any(|entry| !entry.value().is_closed() && !entry.value().is_hole_punched())
+    }
+
+    pub fn has_reliable_direct_conn(&self) -> bool {
+        self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed() && conn.is_reliable_scheme()
+        })
     }
 
     pub(crate) fn has_direct_attached_conn(&self) -> bool {
@@ -1327,18 +1437,49 @@ mod tests {
             origin: PeerConnectionOrigin::Direct,
             transport_authenticated_aead: false,
         };
-        assert!(
-            !crate::peers::peer_manager::can_accept_unencrypted_local_packet(
-                PacketType::Data as u8,
-                2,
-                1,
-                2,
-                2,
-                relayed_ingress,
-                true,
-                true,
-                false,
-            )
-        );
+        for pkt_type in [PacketType::Data, PacketType::L4MuxTcp, PacketType::L4MuxUdp] {
+            assert!(
+                !crate::peers::peer_manager::can_accept_unencrypted_local_packet(
+                    pkt_type as u8,
+                    2,
+                    1,
+                    2,
+                    2,
+                    relayed_ingress,
+                    true,
+                    true,
+                    false,
+                ),
+                "relayed unencrypted {pkt_type:?} must be rejected"
+            );
+            assert!(
+                !crate::peers::peer_manager::can_accept_unencrypted_local_packet(
+                    pkt_type as u8,
+                    2,
+                    77,
+                    2,
+                    1,
+                    foreign_ingress,
+                    true,
+                    false,
+                    true,
+                ),
+                "unauthenticated {pkt_type:?} must be rejected when enable_encryption=true"
+            );
+            assert!(
+                crate::peers::peer_manager::can_accept_unencrypted_local_packet(
+                    pkt_type as u8,
+                    2,
+                    1,
+                    2,
+                    1,
+                    auth_ingress,
+                    true,
+                    false,
+                    false,
+                ),
+                "1-hop transport-authenticated {pkt_type:?} must be accepted"
+            );
+        }
     }
 }

@@ -182,8 +182,12 @@ impl TunnelFilter for PeerSessionTunnelFilter {
             if from_peer_id != self.my_peer_id.load() || Some(to_peer_id) != self.peer_id.load() {
                 return Some(data);
             }
-            if hdr.packet_type == PacketType::Data as u8
-                && hdr.forward_counter <= 1
+            if matches!(
+                hdr.packet_type,
+                x if x == PacketType::Data as u8
+                    || x == PacketType::L4MuxTcp as u8
+                    || x == PacketType::L4MuxUdp as u8
+            ) && hdr.forward_counter <= 1
                 && self.transport_authenticated_aead.load(Ordering::Acquire)
             {
                 return Some(data);
@@ -247,8 +251,12 @@ impl TunnelFilter for PeerSessionTunnelFilter {
             return Some(Ok(data));
         }
 
-        if hdr.packet_type == PacketType::Data as u8
-            && !hdr.is_encrypted()
+        if matches!(
+            hdr.packet_type,
+            x if x == PacketType::Data as u8
+                || x == PacketType::L4MuxTcp as u8
+                || x == PacketType::L4MuxUdp as u8
+        ) && !hdr.is_encrypted()
             && hdr.forward_counter <= 1
             && self.transport_authenticated_aead.load(Ordering::Acquire)
         {
@@ -471,6 +479,13 @@ impl PeerConn {
 
     fn is_quic_hy2_tunnel(&self) -> bool {
         self.tunnel_scheme().eq_ignore_ascii_case("quic-hy2")
+    }
+
+    pub(crate) fn is_reliable_scheme(&self) -> bool {
+        matches!(
+            self.tunnel_scheme(),
+            "quic-hy2" | "quic" | "tcp" | "ws" | "wss"
+        )
     }
 
     pub(crate) fn tunnel_scheme(&self) -> &str {
@@ -1619,6 +1634,32 @@ impl PeerConn {
         Ok(())
     }
 
+    pub async fn send_msg_reliable(
+        &self,
+        msg: ZCPacket,
+        wait_timeout: Duration,
+    ) -> Result<(), Error> {
+        let result = self.sink.send_reliable(msg, wait_timeout).await;
+        if let Err(error) = result {
+            if !matches!(error, TunnelError::BufferFull | TunnelError::Timeout(_)) {
+                self.close_event_notifier.notify_close();
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    pub fn try_send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
+        let result = self.sink.try_send(msg);
+        if let Err(error) = result {
+            if !matches!(error, TunnelError::BufferFull) {
+                self.close_event_notifier.notify_close();
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     pub fn get_peer_id(&self) -> PeerId {
         self.info.as_ref().unwrap().my_peer_id
     }
@@ -2073,14 +2114,20 @@ mod tests {
         rx_filter.set_peer_id(1);
         rx_filter.set_session(receiver_session.clone());
 
-        // 1-hop direct Data over TLS-authenticated AEAD skips inner cipher and is accepted on RX.
-        let mut direct_data = ZCPacket::new_with_payload(b"fast-path-payload");
-        direct_data.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-        let sent_direct = tx_filter.before_send(direct_data).unwrap();
-        assert!(!sent_direct.peer_manager_header().unwrap().is_encrypted());
-        assert_eq!(sent_direct.payload(), b"fast-path-payload");
-        let recv_direct = rx_filter.after_received(Ok(sent_direct)).unwrap().unwrap();
-        assert_eq!(recv_direct.payload(), b"fast-path-payload");
+        // 1-hop direct Data / L4MuxTcp / L4MuxUdp over TLS-authenticated AEAD skip inner cipher and are accepted on RX.
+        for (pkt_type, payload) in [
+            (PacketType::Data, b"fast-path-payload".as_slice()),
+            (PacketType::L4MuxTcp, b"l4mux-tcp-payload".as_slice()),
+            (PacketType::L4MuxUdp, b"l4mux-udp-payload".as_slice()),
+        ] {
+            let mut direct_data = ZCPacket::new_with_payload(payload);
+            direct_data.fill_peer_manager_hdr(1, 2, pkt_type as u8);
+            let sent_direct = tx_filter.before_send(direct_data).unwrap();
+            assert!(!sent_direct.peer_manager_header().unwrap().is_encrypted());
+            assert_eq!(sent_direct.payload(), payload);
+            let recv_direct = rx_filter.after_received(Ok(sent_direct)).unwrap().unwrap();
+            assert_eq!(recv_direct.payload(), payload);
+        }
 
         // Control/RPC frames still use inner session encryption even on TLS-authenticated tunnels.
         let mut rpc_pkt = ZCPacket::new_with_payload(b"rpc-control");

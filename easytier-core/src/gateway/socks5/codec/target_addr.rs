@@ -47,6 +47,7 @@ pub enum TargetAddr {
 }
 
 impl TargetAddr {
+    #[allow(dead_code)]
     pub fn to_be_bytes(&self) -> anyhow::Result<Vec<u8>> {
         let mut buf = vec![];
         match self {

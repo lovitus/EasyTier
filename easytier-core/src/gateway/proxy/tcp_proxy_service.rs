@@ -316,22 +316,90 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
 
         let mut output_rx = stack.take_output_rx().await?;
         let peer_manager = self.peer_manager.clone();
+        let output_service = Arc::downgrade(self);
         let _ = spawn_tcp_proxy_task(&self.lifecycle, generation, &self.tasks, async move {
-            while let Some(data) = output_rx.recv().await {
-                let packet = ZCPacket::new_from_buf(data, crate::packet::ZCPacketType::NIC);
-                tracing::trace!(
-                    ?packet,
-                    "receive from smoltcp stack and send to peer manager"
-                );
-                let dst = match output_dst_ip(packet.payload()) {
-                    Ok(dst) => dst,
-                    Err(err) => {
-                        tracing::error!(?err, ?packet, "invalid smoltcp output packet");
+            let mut batch = Vec::with_capacity(64);
+            while output_rx.recv_many(&mut batch, 64).await > 0 {
+                let Some(service) = output_service.upgrade() else {
+                    break;
+                };
+                let my_peer_id = peer_manager.my_peer_id();
+                let latency_first = peer_manager.flags().latency_first;
+                let mut cached_route: Option<(std::net::IpAddr, crate::config::PeerId, bool)> =
+                    None;
+
+                for data in batch.drain(..) {
+                    let mut packet = ZCPacket::new_from_buf(data, crate::packet::ZCPacketType::NIC);
+                    tracing::trace!(
+                        ?packet,
+                        "receive from smoltcp stack and send to peer manager"
+                    );
+                    let dst = match output_dst_ip(packet.payload()) {
+                        Ok(dst) => dst,
+                        Err(err) => {
+                            tracing::error!(?err, ?packet, "invalid smoltcp output packet");
+                            continue;
+                        }
+                    };
+                    let cur_to_peer_id: crate::config::PeerId = packet
+                        .peer_manager_header()
+                        .map(|hdr| hdr.to_peer_id.into())
+                        .unwrap_or(0);
+                    if cur_to_peer_id != 0 {
+                        if let Err(err) = peer_manager.send_msg_by_ip(packet, dst, false).await {
+                            tracing::error!(?err, "send to peer failed in smoltcp sender");
+                        }
                         continue;
                     }
-                };
-                if let Err(err) = peer_manager.send_msg_by_ip(packet, dst, false).await {
-                    tracing::error!(?err, "send to peer failed in smoltcp sender");
+
+                    let (target_peer_id, is_exit_node) = match cached_route {
+                        Some((cached_ip, peer_id, is_exit_node)) if cached_ip == dst => {
+                            (peer_id, is_exit_node)
+                        }
+                        _ => {
+                            let (dst_peers, is_exit_node) =
+                                peer_manager.get_msg_dst_peer(&dst).await;
+                            if dst_peers.len() == 1 {
+                                let peer_id = dst_peers[0];
+                                cached_route = Some((dst, peer_id, is_exit_node));
+                                (peer_id, is_exit_node)
+                            } else {
+                                if let Err(err) =
+                                    peer_manager.send_msg_by_ip(packet, dst, false).await
+                                {
+                                    tracing::error!(?err, "send to peer failed in smoltcp sender");
+                                }
+                                continue;
+                            }
+                        }
+                    };
+
+                    packet.fill_peer_manager_hdr(
+                        my_peer_id,
+                        0,
+                        crate::packet::PacketType::Data as u8,
+                    );
+                    if !peer_manager.acl_filter().process_packet_with_acl(
+                        &packet,
+                        false,
+                        None,
+                        |_| false,
+                        peer_manager.get_route().as_ref(),
+                    ) {
+                        continue;
+                    }
+                    let _ = service.handle_nic_packet(&mut packet).await;
+                    if let Some(hdr) = packet.mut_peer_manager_header() {
+                        hdr.to_peer_id.set(target_peer_id);
+                        hdr.set_latency_first(latency_first)
+                            .set_exit_node(is_exit_node);
+                    }
+                    if let Err(err) = peer_manager
+                        .send_msg_for_proxy(packet, target_peer_id)
+                        .await
+                    {
+                        tracing::error!(?err, "send to peer failed in smoltcp sender");
+                    }
                 }
             }
             tracing::error!("smoltcp stack stream exited");

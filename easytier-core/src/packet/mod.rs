@@ -110,6 +110,8 @@ pub enum PacketType {
     NoiseHandshakeMsg3 = 15,
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
+    L4MuxTcp = 22,
+    L4MuxUdp = 23,
 
     // used internally,
     DataWithKcpSrcModified = 18,
@@ -561,10 +563,16 @@ impl ZCPacketType {
     }
 }
 
+const L4MUX_META_IS_DATA: u8 = 0b1000_0000;
+const L4MUX_META_HAS_SHARD: u8 = 0b0100_0000;
+const L4MUX_META_SHARD_MASK: u8 = 0b0011_1111;
+
 #[derive(Clone)]
 pub struct ZCPacket {
     inner: BytesMut,
     packet_type: ZCPacketType,
+    /// Compact non-serialized L4Mux metadata: bit7=is_data, bit6=has_shard, bits0..=5=shard_bucket.
+    l4_mux_meta: u8,
     /// Local scheduling metadata; never serialized into a tunnel packet.
     pub(crate) flow_key: Option<FlowKey>,
     /// Remaining RPC fragments, kept together only until the connection writer.
@@ -581,6 +589,8 @@ impl std::fmt::Debug for ZCPacket {
             .field("inner", &self.inner)
             .field("packet_type", &self.packet_type)
             .field("flow_key", &self.flow_key)
+            .field("l4_mux_shard_key", &self.l4_mux_shard_key())
+            .field("l4_mux_is_data", &self.l4_mux_is_data())
             .field("batch", &self.batch)
             .field("peer_session", &self.peer_session.is_some())
             .finish()
@@ -594,6 +604,37 @@ impl ZCPacket {
 
     pub fn set_flow_key(&mut self, flow_key: Option<FlowKey>) {
         self.flow_key = flow_key;
+    }
+
+    pub fn l4_mux_shard_key(&self) -> Option<u32> {
+        ((self.l4_mux_meta & L4MUX_META_HAS_SHARD) != 0)
+            .then_some(u32::from(self.l4_mux_meta & L4MUX_META_SHARD_MASK))
+    }
+
+    pub fn set_l4_mux_shard_key(&mut self, l4_mux_shard_key: Option<u32>) {
+        match l4_mux_shard_key {
+            Some(key) => {
+                let folded = ((key ^ (key >> 6) ^ (key >> 12) ^ (key >> 18) ^ (key >> 24))
+                    & u32::from(L4MUX_META_SHARD_MASK)) as u8;
+                self.l4_mux_meta =
+                    (self.l4_mux_meta & L4MUX_META_IS_DATA) | L4MUX_META_HAS_SHARD | folded;
+            }
+            None => {
+                self.l4_mux_meta &= L4MUX_META_IS_DATA;
+            }
+        }
+    }
+
+    pub(crate) fn l4_mux_is_data(&self) -> bool {
+        (self.l4_mux_meta & L4MUX_META_IS_DATA) != 0
+    }
+
+    pub(crate) fn set_l4_mux_is_data(&mut self, is_data: bool) {
+        if is_data {
+            self.l4_mux_meta |= L4MUX_META_IS_DATA;
+        } else {
+            self.l4_mux_meta &= !L4MUX_META_IS_DATA;
+        }
     }
 
     /// Keep a locally generated RPC in one queue entry without changing its wire format.
@@ -672,6 +713,7 @@ impl ZCPacket {
         Self {
             inner: BytesMut::new(),
             packet_type: ZCPacketType::NIC,
+            l4_mux_meta: 0,
             flow_key: None,
             batch: None,
             peer_session: None,
@@ -682,6 +724,7 @@ impl ZCPacket {
         Self {
             inner: buf,
             packet_type,
+            l4_mux_meta: 0,
             flow_key: None,
             batch: None,
             peer_session: None,
@@ -733,6 +776,7 @@ impl ZCPacket {
 
         ret.fill_peer_manager_hdr(0, 0, PacketType::ForeignNetworkPacket as u8);
         ret.flow_key = foreign_zc_packet.flow_key;
+        ret.l4_mux_meta = foreign_zc_packet.l4_mux_meta;
         ret.batch = foreign_zc_packet.batch.as_ref().map(|rest| {
             Box::new(
                 rest.iter()
@@ -919,6 +963,7 @@ impl ZCPacket {
             buf.extend_from_slice(tunnel_payload);
             let mut packet = Self::new_from_buf(buf, target_packet_type);
             packet.flow_key = self.flow_key;
+            packet.l4_mux_meta = self.l4_mux_meta;
             packet.batch = self.batch.take();
             packet.peer_session = self.peer_session.take();
             return packet;
@@ -952,6 +997,7 @@ impl ZCPacket {
                 // actual peer header. No other peer fields are inspected.
                 let kind = hdr.packet_type;
                 kind == PacketType::Data as u8
+                    || kind == PacketType::L4MuxUdp as u8
                     || kind == FEC_SOURCE_KIND
                     || kind & FEC_KIND_MASK == FEC_REPAIR_KIND
             })
@@ -998,6 +1044,7 @@ impl ZCPacket {
             ZCPacketType::DummyTunnel,
         );
         packet.flow_key = self.flow_key;
+        packet.l4_mux_meta = self.l4_mux_meta;
         packet.batch = batch.map(|rest| {
             Box::new(
                 (*rest)
@@ -1194,5 +1241,37 @@ mod tests {
     #[test]
     fn reports_zstd_as_available_when_compiled() {
         assert!(CompressorAlgo::ZstdDefault.is_available());
+    }
+
+    #[test]
+    fn zc_packet_stays_under_large_err_threshold_and_preserves_l4_mux_metadata() {
+        assert!(std::mem::size_of::<ZCPacket>() < 128);
+        let mut pkt = ZCPacket::new_with_payload(b"l4mux");
+        pkt.fill_peer_manager_hdr(1, 2, PacketType::L4MuxTcp as u8);
+        assert!(!pkt.is_lossy());
+        assert_eq!(pkt.l4_mux_shard_key(), None);
+        assert!(!pkt.l4_mux_is_data());
+
+        for key in [0u32, 1, 2, 63] {
+            pkt.set_l4_mux_shard_key(Some(key));
+            assert_eq!(pkt.l4_mux_shard_key(), Some(key));
+        }
+        pkt.set_l4_mux_is_data(true);
+        assert!(pkt.l4_mux_is_data());
+        pkt.set_l4_mux_shard_key(Some(1));
+        assert!(pkt.l4_mux_is_data());
+
+        let converted = pkt.convert_type(ZCPacketType::WG);
+        assert_eq!(converted.l4_mux_shard_key(), Some(1));
+        assert!(converted.l4_mux_is_data());
+
+        let mut converted = converted;
+        converted.set_l4_mux_shard_key(None);
+        assert_eq!(converted.l4_mux_shard_key(), None);
+        assert!(converted.l4_mux_is_data());
+
+        let mut udp_pkt = ZCPacket::new_with_payload(b"udp");
+        udp_pkt.fill_peer_manager_hdr(1, 2, PacketType::L4MuxUdp as u8);
+        assert!(udp_pkt.is_lossy());
     }
 }

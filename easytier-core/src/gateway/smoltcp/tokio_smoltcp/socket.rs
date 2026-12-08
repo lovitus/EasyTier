@@ -167,7 +167,10 @@ impl AsyncRead for TcpStream {
             let read = socket
                 .recv_slice(buf.initialize_unfilled())
                 .map_err(map_err)?;
-            self.reactor.notify();
+            drop(socket);
+            if read > 0 {
+                self.reactor.notify();
+            }
             buf.advance(read);
             return Poll::Ready(Ok(()));
         }
@@ -188,7 +191,10 @@ impl AsyncWrite for TcpStream {
         }
         if socket.can_send() {
             let r = socket.send_slice(buf).map_err(map_err)?;
-            self.reactor.notify();
+            drop(socket);
+            if r > 0 {
+                self.reactor.notify();
+            }
             return Poll::Ready(Ok(r));
         }
         socket.register_send_waker(cx.waker());
@@ -208,18 +214,28 @@ impl AsyncWrite for TcpStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
 
-        if socket.may_send() {
+        let closed = if socket.may_send() {
             socket.close();
-            self.reactor.notify();
-        }
+            true
+        } else {
+            false
+        };
         if matches!(
             socket.state(),
             tcp::State::FinWait2 | tcp::State::TimeWait | tcp::State::Closed
         ) {
+            drop(socket);
+            if closed {
+                self.reactor.notify();
+            }
             return Poll::Ready(Ok(()));
         }
 
         socket.register_send_waker(cx.waker());
+        drop(socket);
+        if closed {
+            self.reactor.notify();
+        }
         Poll::Pending
     }
 }
@@ -265,6 +281,7 @@ impl UdpSocket {
             Err(udp::SendError::BufferFull) => {}
             r => {
                 r.map_err(map_err)?;
+                drop(socket);
                 self.reactor.notify();
                 return Poll::Ready(Ok(buf.len()));
             }
@@ -290,7 +307,10 @@ impl UdpSocket {
             Err(udp::RecvError::Exhausted) => {}
             r => {
                 let (size, metadata) = r.map_err(map_err)?;
-                self.reactor.notify();
+                drop(socket);
+                if size > 0 {
+                    self.reactor.notify();
+                }
                 return Poll::Ready(Ok((size, ep2sa(&metadata.endpoint))));
             }
         }
@@ -317,7 +337,10 @@ impl UdpSocket {
                 let copy_len = payload.len().min(max_len);
                 let truncated = copy_len < payload.len();
                 let data = payload[..copy_len].to_vec();
-                self.reactor.notify();
+                drop(socket);
+                if !data.is_empty() {
+                    self.reactor.notify();
+                }
                 return Poll::Ready(Ok((data, ep2sa(&metadata.endpoint), truncated)));
             }
         }

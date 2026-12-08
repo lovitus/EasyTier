@@ -23,6 +23,7 @@ use std::{
     time::Duration,
 };
 
+use atomic_shim::AtomicU64;
 use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 use tokio::{
     select,
@@ -31,9 +32,13 @@ use tokio::{
 };
 
 use crate::{
-    config::runtime::CoreRuntimeConfigStore,
+    config::{PeerId, runtime::CoreRuntimeConfigStore},
     foundation::task::reap_joinset_background,
     gateway::{
+        l4_mux::{
+            L4MuxConnectError, L4MuxMetricsSnapshot, L4MuxPacketFilter, L4MuxRuntime,
+            L4MuxRuntimeOptions, runtime::L4_MUX_FAST_FALLBACK_BUDGET,
+        },
         proxy::{
             traits::TcpProxyStream,
             wrapped_transport::{WrappedTransportKind, WrappedTransportProxyModule},
@@ -175,6 +180,11 @@ pub(super) enum FlowData {
 const TCP_ENTRY: FlowKind = FlowKind::Tcp;
 const TCP_LISTEN_ENTRY: FlowKind = FlowKind::TcpListen;
 
+#[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
+pub(super) const DATAPLANE_PACKET_CHANNEL_CAP: usize = 4096;
+#[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
+pub(super) const DATAPLANE_PACKET_CHANNEL_CAP: usize = 2048;
+
 type FlowSet = Arc<FlowTable<FlowData>>;
 pub(super) enum DataPlaneTcpIo {
     Smoltcp(crate::gateway::smoltcp::TcpStream),
@@ -206,10 +216,14 @@ where
     pub(super) runtime_tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
     packet_sender: mpsc::Sender<ZCPacket>,
     packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
+    ingress_dropped_packets: AtomicU64,
+    ingress_backpressure_events: AtomicU64,
 
     net: Arc<Mutex<Option<SmoltcpPlane>>>,
     pub(super) entries: FlowSet,
     udp_fragments: Arc<std::sync::Mutex<UdpFragments>>,
+    pub(super) l4_mux: Arc<L4MuxRuntime<H>>,
+    l4_mux_pipeline_guard: Mutex<Option<PipelineRegistrationGuard>>,
 
     data_plane_consumers: Arc<DataPlaneConsumers>,
     // Tracks whether the smoltcp `net` is ready for data-plane callers.
@@ -319,13 +333,29 @@ where
                 entry_count = self.entries.count(),
                 "data plane delivered packet from peer to smoltcp"
             ),
-            Err(err) => tracing::trace!(
-                ?entry_key,
-                ?tcp_flags,
-                ?err,
-                entry_count = self.entries.count(),
-                "data plane failed to deliver packet from peer to smoltcp"
-            ),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.ingress_backpressure_events
+                    .fetch_add(1, Ordering::Relaxed);
+                let dropped = self.ingress_dropped_packets.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped == 1 || dropped.is_power_of_two() {
+                    tracing::debug!(
+                        ?entry_key,
+                        ?tcp_flags,
+                        dropped,
+                        entry_count = self.entries.count(),
+                        "data plane ingress channel full; dropped packet from peer"
+                    );
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.ingress_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(
+                    ?entry_key,
+                    ?tcp_flags,
+                    entry_count = self.entries.count(),
+                    "data plane failed to deliver packet from peer to smoltcp: channel closed"
+                );
+            }
         }
 
         PeerPacketFilterResult::Consumed
@@ -336,6 +366,7 @@ impl<H> DataPlaneRuntime<H>
 where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
 {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         runtime_config: CoreRuntimeConfigStore,
         peer_manager: Arc<PeerManagerCore>,
@@ -343,7 +374,32 @@ where
         host: Arc<H>,
         socket_context: SocketContext,
     ) -> Arc<Self> {
-        let (packet_sender, packet_recv) = mpsc::channel(1024);
+        Self::new_with_l4_mux_options(
+            runtime_config,
+            peer_manager,
+            transport_proxy,
+            host,
+            socket_context,
+            L4MuxRuntimeOptions::default(),
+        )
+    }
+
+    pub(crate) fn new_with_l4_mux_options(
+        runtime_config: CoreRuntimeConfigStore,
+        peer_manager: Arc<PeerManagerCore>,
+        transport_proxy: Option<&Arc<WrappedTransportProxyModule>>,
+        host: Arc<H>,
+        socket_context: SocketContext,
+        l4_mux_options: L4MuxRuntimeOptions,
+    ) -> Arc<Self> {
+        let (packet_sender, packet_recv) = mpsc::channel(DATAPLANE_PACKET_CHANNEL_CAP);
+        let l4_mux = L4MuxRuntime::new_with_options(
+            runtime_config.clone(),
+            peer_manager.clone(),
+            host.clone(),
+            socket_context.clone(),
+            l4_mux_options,
+        );
         Arc::new(Self {
             operation: Mutex::new(()),
             runtime_started: AtomicBool::new(false),
@@ -357,15 +413,32 @@ where
             runtime_tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
             packet_recv: Arc::new(Mutex::new(packet_recv)),
             packet_sender,
+            ingress_dropped_packets: AtomicU64::new(0),
+            ingress_backpressure_events: AtomicU64::new(0),
 
             net: Arc::new(Mutex::new(None)),
             entries: Arc::new(FlowTable::default()),
             udp_fragments: Arc::new(std::sync::Mutex::new(UdpFragments::default())),
+            l4_mux,
+            l4_mux_pipeline_guard: Mutex::new(None),
 
             data_plane_consumers: Arc::new(DataPlaneConsumers::new()),
             data_plane_net_ready: tokio::sync::watch::channel(false).0,
             pipeline_guard: Mutex::new(None),
         })
+    }
+
+    pub fn ingress_dropped_packets(&self) -> u64 {
+        self.ingress_dropped_packets.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn ingress_backpressure_events(&self) -> u64 {
+        self.ingress_backpressure_events.load(Ordering::Relaxed)
+    }
+
+    pub fn l4_mux_metrics(&self) -> L4MuxMetricsSnapshot {
+        self.l4_mux.metrics()
     }
 
     fn runtime_ipv4(runtime_config: &CoreRuntimeConfigStore) -> Option<cidr::Ipv4Inet> {
@@ -526,6 +599,16 @@ where
         let Some(peer_manager) = self.peer_manager.upgrade() else {
             return Err(anyhow::anyhow!("peer manager is gone"));
         };
+        self.l4_mux.start().await;
+        let l4_mux_guard = peer_manager
+            .add_managed_packet_process_pipeline(Box::new(L4MuxPacketFilter::new(
+                self.l4_mux.clone(),
+            )))
+            .await;
+        self.l4_mux_pipeline_guard
+            .lock()
+            .await
+            .replace(l4_mux_guard);
         let guard = peer_manager
             .add_managed_packet_process_pipeline(Box::new(self.clone()))
             .await;
@@ -569,12 +652,16 @@ where
         self.runtime_started.store(false, Ordering::Release);
         self.runtime_guard
             .close(DataPlaneErrorKind::InstanceStopped);
+        if let Some(guard) = self.l4_mux_pipeline_guard.lock().await.take() {
+            guard.close();
+        }
         if let Some(guard) = self.pipeline_guard.lock().await.take() {
             guard.close();
         }
         if let Some(net) = self.net.lock().await.take() {
             net.close(DataPlaneErrorKind::InstanceStopped);
         }
+        self.l4_mux.stop().await;
         let _ = self.data_plane_net_ready.send_replace(false);
         self.entries.clear();
         Self::shutdown_tasks(&self.runtime_tasks).await;
@@ -595,7 +682,7 @@ where
         &self,
         dst_addr: SocketAddr,
         options: DataPlaneTcpConnectOptions,
-    ) -> DataPlaneResult<DataPlaneTcpRouteInput> {
+    ) -> DataPlaneResult<(DataPlaneTcpRouteInput, bool)> {
         let IpAddr::V4(dst_ip) = dst_addr.ip() else {
             return Err(DataPlaneError::new(
                 DataPlaneErrorKind::AddressFamilyUnsupported,
@@ -618,17 +705,17 @@ where
                 "peer manager is no longer available",
             )
         })?;
-        let overlay_destination = if local_virtual_destination {
-            true
+        let (dst_peers, is_exit_node) = if local_virtual_destination {
+            (Vec::new(), false)
         } else {
-            let (peers, _) = options
+            options
                 .deadline
                 .run(async {
                     Ok::<_, DataPlaneError>(peer_manager.get_msg_dst_peer(&dst_addr.ip()).await)
                 })
-                .await?;
-            !peers.is_empty()
+                .await?
         };
+        let overlay_destination = local_virtual_destination || !dst_peers.is_empty();
 
         let prefer_wrapped = options.transport == DataPlaneTransportPreference::PreferKcp;
         let transport_proxy = self.transport_proxy.as_ref().and_then(Weak::upgrade);
@@ -691,18 +778,35 @@ where
             false
         };
 
-        Ok(DataPlaneTcpRouteInput {
-            policy: options.policy,
-            transport: options.transport,
-            local_endpoint,
-            local_virtual_destination,
-            overlay_destination,
-            smoltcp_ready: self.net.lock().await.is_some(),
-            kcp_ready,
-            kcp_allowed,
-            quic_ready,
-            quic_allowed,
-        })
+        let l4_mux_target_peer = if prefer_wrapped
+            && !local_endpoint
+            && !local_virtual_destination
+            && dst_peers.len() == 1
+            && !(kcp_ready && kcp_allowed)
+            && !(quic_ready && quic_allowed)
+            && self.l4_mux.can_use_l4_mux_tcp(dst_peers[0]).await
+        {
+            Some(dst_peers[0])
+        } else {
+            None
+        };
+
+        Ok((
+            DataPlaneTcpRouteInput {
+                policy: options.policy,
+                transport: options.transport,
+                local_endpoint,
+                local_virtual_destination,
+                overlay_destination,
+                smoltcp_ready: self.net.lock().await.is_some(),
+                l4_mux_target_peer,
+                kcp_ready,
+                kcp_allowed,
+                quic_ready,
+                quic_allowed,
+            },
+            is_exit_node,
+        ))
     }
 
     async fn connect_smoltcp_tcp(
@@ -821,12 +925,105 @@ where
         ))
     }
 
+    async fn connect_l4_mux_tcp(
+        &self,
+        target_peer_id: PeerId,
+        is_exit_node: bool,
+        dst_addr: SocketAddr,
+        options: DataPlaneTcpConnectOptions,
+        data_plane_ref: Option<DataPlaneLease>,
+    ) -> DataPlaneResult<DataPlaneTcpStream> {
+        self.runtime_guard.ensure_open()?;
+        let remaining = options.deadline.remaining()?;
+        let allow_fast_fallback = remaining.is_none_or(|d| d > L4_MUX_FAST_FALLBACK_BUDGET);
+        let src_ip = Self::runtime_ipv4(&self.runtime_config)
+            .map(|inet| IpAddr::V4(inet.address()))
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let src_port = options.source_hint.map(|s| s.port()).unwrap_or(0);
+        let src_addr = SocketAddr::new(src_ip, src_port);
+
+        let l4_result = self
+            .runtime_guard
+            .while_open(async {
+                Ok::<_, DataPlaneError>(
+                    self.l4_mux
+                        .connect_tcp(
+                            target_peer_id,
+                            is_exit_node,
+                            src_addr,
+                            dst_addr,
+                            remaining,
+                            allow_fast_fallback,
+                        )
+                        .await,
+                )
+            })
+            .await?;
+
+        match l4_result {
+            Ok(stream) => Ok(DataPlaneTcpStream::new(
+                DataPlaneTcpIo::External(Box::new(stream)),
+                src_addr,
+                None,
+                DataPlaneTcpStreamRoute::External,
+                self.runtime_guard.clone(),
+            )),
+            Err(L4MuxConnectError::DeniedPolicy(msg)) => {
+                Err(DataPlaneError::new(DataPlaneErrorKind::Cancelled, msg))
+            }
+            Err(L4MuxConnectError::ConnRefused(msg)) => Err(DataPlaneError::new(
+                DataPlaneErrorKind::ConnectionRefused,
+                msg,
+            )),
+            Err(L4MuxConnectError::DeadlineExceeded(_)) => Err(DataPlaneError::deadline_exceeded()),
+            Err(L4MuxConnectError::Transport(msg)) => {
+                Err(DataPlaneError::new(DataPlaneErrorKind::Io, msg))
+            }
+            Err(L4MuxConnectError::FallbackEligible {
+                reason,
+                cache_backoff,
+            }) => {
+                tracing::debug!(
+                    target_peer_id,
+                    ?dst_addr,
+                    %reason,
+                    cache_backoff,
+                    "L4Mux TCP connect eligible for fast fallback to smoltcp"
+                );
+                let data_plane_ref = match data_plane_ref {
+                    Some(lease) => lease,
+                    None => match self.acquire_data_plane_ref() {
+                        Ok(lease) => lease,
+                        Err(err) => {
+                            self.l4_mux.record_fallback();
+                            return Err(err);
+                        }
+                    },
+                };
+                match self
+                    .connect_smoltcp_tcp(dst_addr, options.deadline, data_plane_ref)
+                    .await
+                {
+                    Ok(stream) => {
+                        self.l4_mux
+                            .record_peer_fallback_backoff(target_peer_id, cache_backoff);
+                        Ok(stream)
+                    }
+                    Err(smol_err) => {
+                        self.l4_mux.record_fallback();
+                        Err(smol_err)
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) async fn connect_tcp(
         &self,
         dst_addr: SocketAddr,
         options: DataPlaneTcpConnectOptions,
     ) -> DataPlaneResult<DataPlaneTcpStream> {
-        let mut route_input = self.tcp_route_input(dst_addr, options).await?;
+        let (mut route_input, is_exit_node) = self.tcp_route_input(dst_addr, options).await?;
         let route = match route_input.select() {
             Ok(route) => route,
             Err(error) if error.kind() == DataPlaneErrorKind::PathNotReady => {
@@ -835,12 +1032,18 @@ where
                 route_input.smoltcp_ready = true;
                 let route = route_input.select()?;
                 return self
-                    .connect_selected_tcp(dst_addr, options, route, Some(data_plane_ref))
+                    .connect_selected_tcp(
+                        dst_addr,
+                        options,
+                        route,
+                        is_exit_node,
+                        Some(data_plane_ref),
+                    )
                     .await;
             }
             Err(error) => return Err(error),
         };
-        self.connect_selected_tcp(dst_addr, options, route, None)
+        self.connect_selected_tcp(dst_addr, options, route, is_exit_node, None)
             .await
     }
 
@@ -849,6 +1052,7 @@ where
         dst_addr: SocketAddr,
         options: DataPlaneTcpConnectOptions,
         route: DataPlaneTcpRoute,
+        is_exit_node: bool,
         data_plane_ref: Option<DataPlaneLease>,
     ) -> DataPlaneResult<DataPlaneTcpStream> {
         tracing::debug!(?dst_addr, ?route, "selected data-plane TCP route");
@@ -865,6 +1069,16 @@ where
                 self.connect_host_tcp(
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dst_addr.port()),
                     options,
+                )
+                .await
+            }
+            DataPlaneTcpRoute::L4Mux { target_peer_id } => {
+                self.connect_l4_mux_tcp(
+                    target_peer_id,
+                    is_exit_node,
+                    dst_addr,
+                    options,
+                    data_plane_ref,
                 )
                 .await
             }
@@ -1060,9 +1274,11 @@ where
         generation.ensure_open()?;
         let local_addr = smol.local_addr().map_err(DataPlaneError::from)?;
         let socket = Arc::new(DataPlaneUdpIo(smol));
+        let l4_mux = Some(self.l4_mux.bind_udp_socket(local_addr));
 
         Ok(DataPlaneUdpSocket {
             socket,
+            l4_mux,
             _bind_flow: bind_flow,
             local_addr,
             _data_plane_lease: data_plane_ref,
