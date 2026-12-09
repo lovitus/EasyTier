@@ -651,7 +651,7 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
         .insert("txt-stealth.example".to_owned(), txt_entries.join(" "));
 
     for trial in 0..3 {
-        let mut client = start_node_with_dns(
+        let client = start_node_with_dns(
             process_runtime.clone(),
             build_compat_toml(
                 &format!("disc-txt-stealth-{trial}"),
@@ -727,7 +727,7 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
         );
     }
 
-    let mut srv_client = start_node_with_dns(
+    let srv_client = start_node_with_dns(
         process_runtime.clone(),
         build_compat_toml(
             "disc-srv-stealth",
@@ -773,7 +773,7 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
     .await;
     srv_client.stop().await;
 
-    let mut srv_fallback_client = start_node_with_dns(
+    let srv_fallback_client = start_node_with_dns(
         process_runtime.clone(),
         build_compat_toml(
             "disc-srv-fallback",
@@ -819,7 +819,7 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
         compat_txt_entries.join(" "),
     );
     for trial in 0..3 {
-        let mut compat_client = start_node_with_dns(
+        let compat_client = start_node_with_dns(
             process_runtime.clone(),
             build_compat_toml(
                 &format!("disc-txt-compat-{trial}"),

@@ -134,7 +134,7 @@ impl<V> Default for FlowTable<V> {
 
 impl<V> FlowTable<V> {
     fn next_ephemeral(port: u16) -> u16 {
-        if port >= STANDALONE_EPHEMERAL_PORT_END {
+        if port == STANDALONE_EPHEMERAL_PORT_END {
             STANDALONE_EPHEMERAL_PORT_START
         } else {
             port + 1
@@ -149,7 +149,10 @@ impl<V> FlowTable<V> {
             })
             .unwrap();
         std::iter::once(start).chain(
-            (start + 1..=STANDALONE_EPHEMERAL_PORT_END)
+            start
+                .checked_add(1)
+                .into_iter()
+                .flat_map(|next| next..=STANDALONE_EPHEMERAL_PORT_END)
                 .chain(STANDALONE_EPHEMERAL_PORT_START..start)
                 .inspect(|&port| {
                     let _ = self.next_ephemeral_port.compare_exchange(

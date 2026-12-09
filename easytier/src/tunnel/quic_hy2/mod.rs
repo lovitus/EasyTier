@@ -2358,7 +2358,11 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 tunnel.info().unwrap().resolved_remote_addr,
-                Some(format!("quic-hy2://{bound_addr}").into())
+                Some(
+                    url::Url::parse(&format!("quic-hy2://{bound_addr}"))
+                        .expect("valid quic-hy2 url")
+                        .into()
+                )
             );
             let _accepted = accept_task.await.unwrap();
         })

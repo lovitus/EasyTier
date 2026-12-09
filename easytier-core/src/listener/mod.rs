@@ -292,13 +292,15 @@ where
             Accepted: Send + 'static,
         {
             Deferred,
-            Ready(RegisteredListener<Accepted>),
+            Ready(Box<RegisteredListener<Accepted>>),
             SuppressedPermanentFailure,
         }
 
-        let mut initial_outcomes: Vec<
-            Option<Result<Box<dyn SocketListener<Accepted = Accepted>>, (Url, anyhow::Error)>>,
-        > = Vec::with_capacity(self.factories.len());
+        type InitialListenOutcome<Accepted> =
+            Option<Result<Box<dyn SocketListener<Accepted = Accepted>>, (Url, anyhow::Error)>>;
+
+        let mut initial_outcomes: Vec<InitialListenOutcome<Accepted>> =
+            Vec::with_capacity(self.factories.len());
         let mut wildcard_group_succeeded: HashMap<u32, bool> = HashMap::new();
 
         for factory in &self.factories {
@@ -359,12 +361,12 @@ where
             .zip(initial_outcomes)
             .map(|(factory, outcome)| match outcome {
                 None => InitialListenState::Deferred,
-                Some(Ok(listener)) => InitialListenState::Ready(RegisteredListener::new(
+                Some(Ok(listener)) => InitialListenState::Ready(Box::new(RegisteredListener::new(
                     listener,
                     self.events.clone(),
                     self.registry.clone(),
                     self.port_mapping.clone(),
-                )),
+                ))),
                 Some(Err((url, err))) => {
                     if is_permanent_address_family_error(&err) {
                         tracing::warn!(
@@ -397,7 +399,7 @@ where
         for (factory, initial_state) in self.factories.iter().zip(initial_states) {
             let initial_listener = match initial_state {
                 InitialListenState::Deferred => None,
-                InitialListenState::Ready(registered) => Some(registered),
+                InitialListenState::Ready(registered) => Some(*registered),
                 InitialListenState::SuppressedPermanentFailure => continue,
             };
             let cancel = self.cancel.clone();
