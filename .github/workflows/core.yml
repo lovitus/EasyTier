@@ -112,7 +112,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: core-check-${{ matrix.TARGET }}
-          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-on-failure: "true"
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       - name: Check Core and Web
         run: cargo check --locked --all-targets --target ${{ matrix.TARGET }} --features ${{ matrix.FEATURES }}
@@ -245,6 +246,7 @@ jobs:
           prefix-key: ""
           shared-key: core-release-${{ matrix.TARGET }}
           cache-targets: "true"
+          cache-on-failure: "true"
 
       - uses: mlugg/setup-zig@v2
         if: ${{ contains(matrix.OS, 'ubuntu') }}

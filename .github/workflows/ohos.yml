@@ -104,6 +104,13 @@ jobs:
           sudo chmod +x \
             "$OHOS_NDK_HOME/native/llvm/aarch64-unknown-linux-ohos-clang.sh"
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ohos-aarch64
+          cache-targets: "true"
+          cache-on-failure: "true"
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
       - name: Check formatting
         run: |
           cargo fmt --all --manifest-path \

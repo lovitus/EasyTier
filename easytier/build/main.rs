@@ -78,6 +78,16 @@ fn git_output(args: &[&str]) -> Option<String> {
 }
 
 fn set_git_commit_date() {
+    println!("cargo:rustc-check-cfg=cfg(easytier_ci_fixed_version)");
+    println!("cargo:rerun-if-env-changed=EASYTIER_CI_FIXED_VERSION");
+    if env::var("EASYTIER_CI_FIXED_VERSION")
+        .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+    {
+        println!("cargo:rustc-cfg=easytier_ci_fixed_version");
+        println!("cargo:rustc-env=EASYTIER_COMMIT_DATE=");
+        return;
+    }
+
     let suffix = git_output(&["log", "-1", "--format=%cd", "--date=format-local:%Y%m%d"])
         .map(|date| format!("-{date}"))
         .unwrap_or_default();

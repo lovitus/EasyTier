@@ -120,7 +120,8 @@ jobs:
           prefix-key: ""
           shared-key: mobile-${{ env.TARGET }}-${{ needs.pre_job.outputs.full_build }}
           cache-targets: "true"
-          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-on-failure: "true"
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       - name: Check Android ARM64
         if: needs.pre_job.outputs.full_build != 'true'

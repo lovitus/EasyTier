@@ -11,7 +11,7 @@ Test 运行 CI 脚本测试、fmt、clippy、WASI、Cargo.lock 检查，以及
 `easytier`/`easytier-core` 的 Linux 测试（含 `three_node`）。全量模式还逐个
 检查 `easytier` 的 feature，排除 `macos-ne`。
 
-Linux 测试使用一个 runner，nextest 总并发度为 32。网络集成测试为每个测试
+Linux 测试使用 4 组并行 nextest 分片（`1/4`..`4/4`），每组总并发度为 32。网络集成测试为每个测试
 创建独立的 namespace 和网桥。子网代理用例最多同时运行八个；带宽测试、
 使用宿主机全局网络状态的测试和时间敏感的连通性测试优先独占
 执行，完成后再运行并发测试。
@@ -28,6 +28,13 @@ Test 在普通模式下跳过前端构建，测试归档仅构建 Rust 包。
 PR 可上传供 CI 内部复用的测试归档。Web 前端仅在全量模式上传。
 Core 二进制、GUI 安装包、APK 和 Magisk 产物仅在全量模式上传。编译产物
 启用缓存。普通 push 不会取消全量构建。
+
+## 快速调试内环（`fast.yml`）
+
+`EasyTier Fast` 提供面向 Linux 与 macOS 的轻量快速验证通道，适合在跑完整全平台门禁前高频迭代。它在 `codex/**`、`feat/**`、`fix/**`、`perf/**` 分支 push（自动忽略纯文档/资源改动）、其他分支的 Draft PR 以及手动 `workflow_dispatch` 时触发。
+
+- 默认执行 `fmt`、`Cargo.lock` 校验、核心包（`easytier-proto`/`easytier-core`/`easytier`）Linux `clippy` + WASI 检查、macOS 原生 `clippy` 以及 4 分片 Linux `nextest`，并开启失败保留缓存与基于 SHA-256 校验的工作区 crate 缓存。
+- `workflow_dispatch` 支持四个调试参数：`mode`（`fast-test` 或 `check-only`）、`test_filter`（单机直跑目标用例，跳过归档传输）、`build_profile`（`fast`、`full-debug`、`release-perf`）与 `run_macos_tests`（在 macOS runner 上原生运行跨平台单测）。
 
 ## 每日构建
 

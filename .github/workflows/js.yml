@@ -41,6 +41,13 @@ jobs:
           cache: false
           rustflags: ''
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: js-wasm32-wasip1
+          cache-targets: "true"
+          cache-on-failure: "true"
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
       - uses: arduino/setup-protoc@v3
         with:
           version: '35.1'

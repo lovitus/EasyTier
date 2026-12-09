@@ -11,11 +11,12 @@ Test runs CI script tests, fmt, clippy, WASI, Cargo.lock validation, and
 Linux tests for `easytier`/`easytier-core`, including `three_node`. Full mode
 also checks each `easytier` feature except `macos-ne`.
 
-Linux tests run on one runner with 32 concurrent nextest processes. Network
-integration tests use separate namespaces and bridges for each test. Subnet
-proxy cases run at most eight at a time. Tests that use host-wide network state,
-measure bandwidth, or make time-sensitive connectivity assertions run first,
-exclusively, before the parallel tests.
+Linux tests run across 4 parallel nextest partition shards (`1/4`..`4/4`) with
+32 concurrent processes per shard. Network integration tests use separate
+namespaces and bridges for each test. Subnet proxy cases run at most eight at a
+time. Tests that use host-wide network state, measure bandwidth, or make
+time-sensitive connectivity assertions run first, exclusively, before the
+parallel tests.
 
 These four workflows skip build/test jobs for draft PRs. Path and duplicate
 content checks can skip ordinary builds and Rust jobs. The result jobs are
@@ -31,6 +32,21 @@ PR runs can upload the test archive for reuse within CI. The dashboard is
 uploaded only in full mode.
 Core binaries, GUI installers, APKs, and Magisk artifacts require full mode.
 Compilation outputs are cached. Ordinary pushes do not cancel full builds.
+
+## Fast inner-loop CI (`fast.yml`)
+
+`EasyTier Fast` provides a lightweight Linux + macOS verification loop before
+running the full platform matrices. It triggers automatically on pushes to
+`codex/**`, `feat/**`, `fix/**`, and `perf/**` (ignoring docs/assets-only
+commits), on draft PRs from other branches, and via `workflow_dispatch`.
+
+- Runs `fmt`, `Cargo.lock` verification, Linux `clippy` + WASI check on
+  `easytier-proto`/`easytier-core`/`easytier`, native macOS `clippy`, and
+  4-shard Linux nextest runs with SHA-256-verified workspace crate caching.
+- `workflow_dispatch` supports `mode` (`fast-test` or `check-only`),
+  `test_filter` (single-runner direct targeted Linux test run without archive
+  round-trip), `build_profile` (`fast`, `full-debug`, `release-perf`), and
+  `run_macos_tests` (native macOS portable unit tests).
 
 ## Nightly
 

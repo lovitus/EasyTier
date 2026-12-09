@@ -85,7 +85,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: gui-check-x86_64-unknown-linux-gnu
-          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-on-failure: "true"
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       - name: Check GUI
         run: cargo check --locked --all-targets --package easytier-gui --features custom-protocol
@@ -158,6 +159,7 @@ jobs:
           prefix-key: ""
           shared-key: gui-release-${{ matrix.GUI_TARGET }}
           cache-targets: "true"
+          cache-on-failure: "true"
 
       - name: copy correct DLLs
         if: ${{ contains(matrix.GUI_TARGET, 'windows') }}

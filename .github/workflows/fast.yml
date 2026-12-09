@@ -1,0 +1,601 @@
+name: EasyTier Fast
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode (fast-test runs Linux tests + Linux/macOS checks; check-only skips running tests)"
+        required: false
+        type: choice
+        default: fast-test
+        options:
+          - fast-test
+          - check-only
+      test_filter:
+        description: "Optional nextest filter (substring like quic_hy2 or filterset like test(stealth_auto_mesh))"
+        required: false
+        type: string
+        default: ""
+      build_profile:
+        description: "Debug/optimization profile (fast=line-tables, full-debug=DWARF2, release-perf=LTO release)"
+        required: false
+        type: choice
+        default: fast
+        options:
+          - fast
+          - full-debug
+          - release-perf
+      run_macos_tests:
+        description: "Execute portable unit tests natively on macOS in addition to clippy check"
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - "codex/**"
+      - "feat/**"
+      - "fix/**"
+      - "perf/**"
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "assets/**"
+      - "LICENSE"
+  pull_request:
+    branches: [ "develop", "main" ]
+    types: [ opened, synchronize, reopened, converted_to_draft ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux-check:
+    name: Fast Check (Linux & WASI)
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name != 'pull_request' ||
+      (
+        github.event.pull_request.draft &&
+        (
+          github.event.pull_request.head.repo.full_name != github.repository ||
+          (
+            !startsWith(github.head_ref, 'codex/') &&
+            !startsWith(github.head_ref, 'feat/') &&
+            !startsWith(github.head_ref, 'fix/') &&
+            !startsWith(github.head_ref, 'perf/')
+          )
+        )
+      )
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Prepare build environment
+        uses: ./.github/actions/prepare-build
+        with:
+          gui: false
+          pnpm: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add rustfmt, clippy, and WASI target
+        run: |
+          rustup component add rustfmt clippy
+          rustup target add wasm32-wasip1
+
+      - name: Configure build profile
+        env:
+          BUILD_PROFILE: ${{ inputs.build_profile }}
+        run: |
+          profile="${BUILD_PROFILE:-fast}"
+          echo "RESOLVED_PROFILE=${profile}" >> "$GITHUB_ENV"
+          case "$profile" in
+            fast)
+              echo "EASYTIER_CI_FIXED_VERSION=1" >> "$GITHUB_ENV"
+              echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+              echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+              ;;
+            full-debug)
+              echo "EASYTIER_CI_FIXED_VERSION=1" >> "$GITHUB_ENV"
+              ;;
+            release-perf)
+              ;;
+          esac
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fast-linux-check-${{ inputs.build_profile || 'fast' }}
+          cache-workspace-crates: "true"
+          cache-on-failure: "true"
+          cache-directories: ~/.cache/easytier-ci-meta
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          key: ws-${{ hashFiles('easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+
+      - name: Restore verified workspace crate timestamps
+        env:
+          PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
+          CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
+          HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+        run: |
+          meta_dir="$HOME/.cache/easytier-ci-meta"
+          mkdir -p "$meta_dir"
+          if [[ -f "$meta_dir/proto.sha256" && "$(cat "$meta_dir/proto.sha256")" == "$PROTO_HASH" ]]; then
+            find easytier-proto -exec touch -t 202001010000 {} +
+          fi
+          if [[ -f "$meta_dir/core.sha256" && "$(cat "$meta_dir/core.sha256")" == "$CORE_HASH" ]]; then
+            find easytier-core -exec touch -t 202001010000 {} +
+          fi
+          if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" && -f "$meta_dir/host.sha256" && "$(cat "$meta_dir/host.sha256")" == "$HOST_HASH" ]]; then
+            find easytier -exec touch -t 202001010000 {} +
+          fi
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check Cargo.lock is up to date
+        run: cargo metadata --format-version 1 --locked > /dev/null
+
+      - name: Check Clippy (core & host)
+        run: |
+          profile_args=()
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_args=(--profile release-test)
+          fi
+          cargo clippy --locked --lib --bins --tests \
+            -p easytier-proto -p easytier-core -p easytier \
+            --features full "${profile_args[@]}" -- -D warnings
+
+      - name: Check WASI
+        run: >-
+          cargo check --locked --package easytier-core --lib --target wasm32-wasip1
+          --features management-rpc,proxy-smoltcp-stack,ring-crypto,wasi-crypto-offload
+
+      - name: Record verified workspace crate hashes
+        env:
+          PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
+          CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
+          HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+        run: |
+          meta_dir="$HOME/.cache/easytier-ci-meta"
+          mkdir -p "$meta_dir"
+          printf '%s' "$PROTO_HASH" > "$meta_dir/proto.sha256"
+          printf '%s' "$CORE_HASH" > "$meta_dir/core.sha256"
+          if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" ]]; then
+            printf '%s' "$HOST_HASH" > "$meta_dir/host.sha256"
+          fi
+
+  macos:
+    name: Fast Check (macOS)
+    runs-on: macos-15-intel
+    if: >-
+      github.event_name != 'pull_request' ||
+      (
+        github.event.pull_request.draft &&
+        (
+          github.event.pull_request.head.repo.full_name != github.repository ||
+          (
+            !startsWith(github.head_ref, 'codex/') &&
+            !startsWith(github.head_ref, 'feat/') &&
+            !startsWith(github.head_ref, 'fix/') &&
+            !startsWith(github.head_ref, 'perf/')
+          )
+        )
+      )
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Prepare build environment
+        uses: ./.github/actions/prepare-build
+        with:
+          gui: false
+          pnpm: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add clippy component
+        run: rustup component add clippy
+
+      - uses: taiki-e/install-action@nextest
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_tests }}
+
+      - name: Configure build profile
+        env:
+          BUILD_PROFILE: ${{ inputs.build_profile }}
+        run: |
+          profile="${BUILD_PROFILE:-fast}"
+          echo "RESOLVED_PROFILE=${profile}" >> "$GITHUB_ENV"
+          case "$profile" in
+            fast)
+              echo "EASYTIER_CI_FIXED_VERSION=1" >> "$GITHUB_ENV"
+              echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+              echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+              ;;
+            full-debug)
+              echo "EASYTIER_CI_FIXED_VERSION=1" >> "$GITHUB_ENV"
+              ;;
+            release-perf)
+              ;;
+          esac
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fast-macos-${{ inputs.build_profile || 'fast' }}
+          cache-workspace-crates: "true"
+          cache-on-failure: "true"
+          cache-directories: ~/.cache/easytier-ci-meta
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          key: ws-${{ hashFiles('easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+
+      - name: Restore verified workspace crate timestamps
+        env:
+          PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
+          CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
+          HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+        run: |
+          meta_dir="$HOME/.cache/easytier-ci-meta"
+          mkdir -p "$meta_dir"
+          if [[ -f "$meta_dir/proto.sha256" && "$(cat "$meta_dir/proto.sha256")" == "$PROTO_HASH" ]]; then
+            find easytier-proto -exec touch -t 202001010000 {} +
+          fi
+          if [[ -f "$meta_dir/core.sha256" && "$(cat "$meta_dir/core.sha256")" == "$CORE_HASH" ]]; then
+            find easytier-core -exec touch -t 202001010000 {} +
+          fi
+          if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" && -f "$meta_dir/host.sha256" && "$(cat "$meta_dir/host.sha256")" == "$HOST_HASH" ]]; then
+            find easytier -exec touch -t 202001010000 {} +
+          fi
+
+      - name: Check Clippy (macOS native)
+        run: |
+          profile_args=()
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_args=(--profile release-test)
+          fi
+          cargo clippy --locked --lib --bins --tests \
+            -p easytier-proto -p easytier-core -p easytier \
+            "${profile_args[@]}" -- -D warnings
+
+      - name: Run portable unit tests (macOS native)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_tests }}
+        env:
+          TEST_FILTER: ${{ inputs.test_filter }}
+        run: |
+          nextest_profile_args=()
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            nextest_profile_args=(--cargo-profile release-test)
+          fi
+          if [[ -n "$TEST_FILTER" ]]; then
+            if [[ "$TEST_FILTER" == *"("* || "$TEST_FILTER" == "not "* ]]; then
+              filter_args=(-E "$TEST_FILTER")
+            else
+              filter_args=("$TEST_FILTER")
+            fi
+            cargo nextest run --locked \
+              -p easytier-core -p easytier --lib \
+              --no-fail-fast "${nextest_profile_args[@]}" "${filter_args[@]}"
+          else
+            cargo nextest run --locked \
+              -p easytier-core --lib \
+              --no-fail-fast "${nextest_profile_args[@]}"
+            cargo nextest run --locked \
+              -p easytier --lib \
+              --no-fail-fast "${nextest_profile_args[@]}" \
+              -E 'test(quic_hy2) | test(stealth_auto_mesh) | test(protocol_compat) | test(l4_mux) | test(ipv6)'
+          fi
+
+      - name: Record verified workspace crate hashes
+        env:
+          PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
+          CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
+          HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+        run: |
+          meta_dir="$HOME/.cache/easytier-ci-meta"
+          mkdir -p "$meta_dir"
+          printf '%s' "$PROTO_HASH" > "$meta_dir/proto.sha256"
+          printf '%s' "$CORE_HASH" > "$meta_dir/core.sha256"
+          if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" ]]; then
+            printf '%s' "$HOST_HASH" > "$meta_dir/host.sha256"
+          fi
+
+  linux-targeted-test:
+    name: Targeted Test (Linux)
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.mode != 'check-only' &&
+      inputs.test_filter != ''
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup system and tools for test
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qqy \
+            bridge-utils miniupnpd miniupnpd-iptables iptables
+          sudo modprobe br_netfilter
+          sudo modprobe tun
+          if [ ! -e /dev/net/tun ]; then
+            sudo mkdir -p /dev/net
+            sudo mknod /dev/net/tun c 10 200
+          fi
+          sudo sysctl net.bridge.bridge-nf-call-iptables=0
+          sudo sysctl net.bridge.bridge-nf-call-ip6tables=0
+          sudo sysctl net.ipv6.conf.lo.disable_ipv6=0
+          if ! ip -6 addr show dev lo | grep -q '2001:db8::2/64'; then
+            sudo ip addr add 2001:db8::2/64 dev lo
+          fi
+
+      - name: Prepare build environment
+        uses: ./.github/actions/prepare-build
+        with:
+          gui: false
+          pnpm: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: taiki-e/install-action@nextest
+
+      - name: Configure build profile
+        env:
+          BUILD_PROFILE: ${{ inputs.build_profile }}
+        run: |
+          profile="${BUILD_PROFILE:-fast}"
+          echo "RESOLVED_PROFILE=${profile}" >> "$GITHUB_ENV"
+          case "$profile" in
+            fast)
+              echo "EASYTIER_CI_FIXED_VERSION=1" >> "$GITHUB_ENV"
+              echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+              echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+              ;;
+            full-debug)
+              echo "EASYTIER_CI_FIXED_VERSION=1" >> "$GITHUB_ENV"
+              ;;
+            release-perf)
+              ;;
+          esac
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fast-linux-test-${{ inputs.build_profile || 'fast' }}
+          cache-workspace-crates: "true"
+          cache-on-failure: "true"
+          cache-directories: ~/.cache/easytier-ci-meta
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          key: ws-${{ hashFiles('easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+
+      - name: Restore verified workspace crate timestamps
+        env:
+          PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
+          CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
+          HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+        run: |
+          meta_dir="$HOME/.cache/easytier-ci-meta"
+          mkdir -p "$meta_dir"
+          if [[ -f "$meta_dir/proto.sha256" && "$(cat "$meta_dir/proto.sha256")" == "$PROTO_HASH" ]]; then
+            find easytier-proto -exec touch -t 202001010000 {} +
+          fi
+          if [[ -f "$meta_dir/core.sha256" && "$(cat "$meta_dir/core.sha256")" == "$CORE_HASH" ]]; then
+            find easytier-core -exec touch -t 202001010000 {} +
+          fi
+          if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" && -f "$meta_dir/host.sha256" && "$(cat "$meta_dir/host.sha256")" == "$HOST_HASH" ]]; then
+            find easytier -exec touch -t 202001010000 {} +
+          fi
+
+      - name: Build test binaries (unprivileged)
+        run: |
+          profile_args=()
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_args=(--profile release-test)
+          fi
+          cargo test --no-run --locked \
+            -p easytier -p easytier-core --lib --features full "${profile_args[@]}"
+
+      - name: Record verified workspace crate hashes
+        env:
+          PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
+          CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
+          HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+        run: |
+          meta_dir="$HOME/.cache/easytier-ci-meta"
+          mkdir -p "$meta_dir"
+          printf '%s' "$PROTO_HASH" > "$meta_dir/proto.sha256"
+          printf '%s' "$CORE_HASH" > "$meta_dir/core.sha256"
+          if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" ]]; then
+            printf '%s' "$HOST_HASH" > "$meta_dir/host.sha256"
+          fi
+
+      - name: Run targeted tests
+        env:
+          TEST_FILTER: ${{ inputs.test_filter }}
+        run: |
+          nextest_profile_args=()
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            nextest_profile_args=(--cargo-profile release-test)
+          fi
+          if [[ "$TEST_FILTER" == *"("* || "$TEST_FILTER" == "not "* ]]; then
+            filter_args=(-E "$TEST_FILTER")
+          else
+            filter_args=("$TEST_FILTER")
+          fi
+          sudo prlimit --pid $$ --nofile=1048576:1048576
+          sudo -E env "PATH=$PATH" EASYTIER_LINUX_BPF_INTEGRATION=required \
+            cargo nextest run --locked \
+            -p easytier -p easytier-core --lib --features full \
+            --profile ci --no-fail-fast "${nextest_profile_args[@]}" "${filter_args[@]}"
+
+      - name: Restore target ownership for cache save
+        if: ${{ always() }}
+        run: |
+          if [[ -d target ]]; then
+            sudo chown -R "$(id -u):$(id -g)" target
+          fi
+
+  linux-build-tests:
+    name: Build Fast Tests (Linux)
+    runs-on: ubuntu-24.04
+    if: >-
+      (
+        github.event_name != 'pull_request' ||
+        (
+          github.event.pull_request.draft &&
+          (
+            github.event.pull_request.head.repo.full_name != github.repository ||
+            (
+              !startsWith(github.head_ref, 'codex/') &&
+              !startsWith(github.head_ref, 'feat/') &&
+              !startsWith(github.head_ref, 'fix/') &&
+              !startsWith(github.head_ref, 'perf/')
+            )
+          )
+        )
+      ) &&
+      (
+        github.event_name != 'workflow_dispatch' ||
+        (inputs.mode != 'check-only' && inputs.test_filter == '')
+      )
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Prepare build environment
+        uses: ./.github/actions/prepare-build
+        with:
+          gui: false
+          pnpm: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: taiki-e/install-action@nextest
+
+      - name: Configure build profile
+        env:
+          BUILD_PROFILE: ${{ inputs.build_profile }}
+        run: |
+          profile="${BUILD_PROFILE:-fast}"
+          echo "RESOLVED_PROFILE=${profile}" >> "$GITHUB_ENV"
+          case "$profile" in
+            fast)
+              echo "EASYTIER_CI_FIXED_VERSION=1" >> "$GITHUB_ENV"
+              echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+              echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+              ;;
+            full-debug)
+              echo "EASYTIER_CI_FIXED_VERSION=1" >> "$GITHUB_ENV"
+              ;;
+            release-perf)
+              ;;
+          esac
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fast-linux-test-${{ inputs.build_profile || 'fast' }}
+          cache-workspace-crates: "true"
+          cache-on-failure: "true"
+          cache-directories: ~/.cache/easytier-ci-meta
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          key: ws-${{ hashFiles('easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+
+      - name: Restore verified workspace crate timestamps
+        env:
+          PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
+          CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
+          HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+        run: |
+          meta_dir="$HOME/.cache/easytier-ci-meta"
+          mkdir -p "$meta_dir"
+          if [[ -f "$meta_dir/proto.sha256" && "$(cat "$meta_dir/proto.sha256")" == "$PROTO_HASH" ]]; then
+            find easytier-proto -exec touch -t 202001010000 {} +
+          fi
+          if [[ -f "$meta_dir/core.sha256" && "$(cat "$meta_dir/core.sha256")" == "$CORE_HASH" ]]; then
+            find easytier-core -exec touch -t 202001010000 {} +
+          fi
+          if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" && -f "$meta_dir/host.sha256" && "$(cat "$meta_dir/host.sha256")" == "$HOST_HASH" ]]; then
+            find easytier -exec touch -t 202001010000 {} +
+          fi
+
+      - name: Archive tests
+        run: |
+          nextest_profile_args=()
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            nextest_profile_args=(--cargo-profile release-test)
+          fi
+          cargo nextest archive --archive-file tests.tar.zst --locked \
+            --package easytier --package easytier-core --lib \
+            --features full "${nextest_profile_args[@]}"
+
+      - name: Record verified workspace crate hashes
+        env:
+          PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
+          CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
+          HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+        run: |
+          meta_dir="$HOME/.cache/easytier-ci-meta"
+          mkdir -p "$meta_dir"
+          printf '%s' "$PROTO_HASH" > "$meta_dir/proto.sha256"
+          printf '%s' "$CORE_HASH" > "$meta_dir/core.sha256"
+          if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" ]]; then
+            printf '%s' "$HOST_HASH" > "$meta_dir/host.sha256"
+          fi
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: fast-tests
+          path: tests.tar.zst
+          retention-days: 1
+
+  linux-run-tests:
+    name: Run Fast Tests (${{ matrix.partition }}/4)
+    runs-on: ubuntu-24.04
+    needs: linux-build-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [ 1, 2, 3, 4 ]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup system and tools for test
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qqy \
+            bridge-utils miniupnpd miniupnpd-iptables iptables
+          sudo modprobe br_netfilter
+          sudo modprobe tun
+          if [ ! -e /dev/net/tun ]; then
+            sudo mkdir -p /dev/net
+            sudo mknod /dev/net/tun c 10 200
+          fi
+          sudo sysctl net.bridge.bridge-nf-call-iptables=0
+          sudo sysctl net.bridge.bridge-nf-call-ip6tables=0
+          sudo sysctl net.ipv6.conf.lo.disable_ipv6=0
+          if ! ip -6 addr show dev lo | grep -q '2001:db8::2/64'; then
+            sudo ip addr add 2001:db8::2/64 dev lo
+          fi
+
+      - uses: taiki-e/install-action@nextest
+
+      - name: Download tests
+        uses: actions/download-artifact@v4
+        with:
+          name: fast-tests
+
+      - name: Run tests
+        run: |
+          sudo prlimit --pid $$ --nofile=1048576:1048576
+          sudo -E env "PATH=$PATH" EASYTIER_LINUX_BPF_INTEGRATION=required \
+            cargo nextest run --archive-file tests.tar.zst --profile ci --no-fail-fast \
+            --partition "hash:${{ matrix.partition }}/4"
+
+  fast-result:
+    name: Fast CI Result
+    runs-on: ubuntu-latest
+    needs: [ linux-check, macos, linux-targeted-test, linux-build-tests, linux-run-tests ]
+    if: ${{ always() }}
+    steps:
+      - name: Mark result as failed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

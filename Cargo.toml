@@ -108,12 +108,19 @@ zerocopy = "0.7.35"
 panic = "unwind"
 debug = 2
 
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 panic = "abort"
 lto = true
 codegen-units = 1
 opt-level = 3
 strip = true
+
+[profile.release-test]
+inherits = "release"
+panic = "unwind"
 
 [profile.mini]
 inherits = "release"
