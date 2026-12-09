@@ -348,3 +348,181 @@ To resolve the weak-network jitter collapse (`lan_06`), spurious PMTU collapse t
 
 1. **Default `auto` -> `jitter-bbr` (Safe, Wire-Compatible Default)**: Eliminates the `lan_06` pure-jitter collapse (**`4.53 -> 24.64 Mbps`**, **`5.4x`**), leads unshaped WAN (`236.26 Mbps` vs `compat` TCP `158.30 Mbps`), avoids `<1444` MTU handshake failures (`min_mtu = 1200`), keeps Brutal target-respecting (`79.85 Mbps` on `100M` LAN instead of `282.90 Mbps` overrun), and preserves 100% wire compatibility with `v4.0.0-2` (`cecbd6a1`).
 2. **Opt-In `hybrid-stream` for Lossy & Cross-Border TCP Paths (`v4.0.0-3+` Both Ends)**: Because QUIC handles packet recovery across `N=8` TCP-flow-sharded `0x54` streams without HoL-blocking UDP/FEC (`DATAGRAM`) or Control (`Stream 0`), `hybrid-stream` delivers **`626.69–686.43 Mbps` at 1–5% packet loss (`6.8x–26x` faster than pure-datagram profiles)**, **`21.07 Mbps` under `+50 ms + 1% loss + 20 ms` jitter (`5.7x` vs `jitter-bbr`)**, and **`10.3x` faster real cross-Pacific Internet transfer** (`82,407 B/s` vs `8,000 B/s` on `Host-09 <-> Host-06`). Use `--quic-hy2-profile hybrid-stream` (or `?profile=hybrid-stream`) whenever both peers run `v4.0.0-3+` over lossy WAN/cross-border links.
+
+### 4.4 `L4Mux` + Track A `--no-tun` Dataplane Overhaul, R3 Multi-Comparator Benchmarks & R4 Violent Soak (`728be7e8`–`4f0e2724`)
+
+Following `2576c541`, commit `728be7e8` (`perf(gateway): optimize --no-tun smoltcp/socks5 batching and add L4Mux bypass`, verified through `4f0e2724`) eliminated `--no-tun` single-thread `smoltcp` serialization and silent dataplane queue drops by introducing:
+1. **Track A (`smoltcp`/SOCKS5 batching & reliable control delivery)**: bounded batched queue pumping, reliable backpressured control frame emission (no silent `BufferFull` drops), and RFC 1928 `UDP ASSOCIATE` teardown cleanup when the control TCP stream closes.
+2. **`L4Mux` (`PacketType::L4MuxTcp = 22`, `PacketType::L4MuxUdp = 23`, `PeerFeatureFlag::l4_mux = 12`)**: sharded multiplexed L4 stream transport across reliable direct tunnels (`quic-hy2`, `quic`, `tcp`, `ws`, `wss`), avoiding double-TCP-over-TUN/smoltcp on `SOCKS5`, `--port-forward`, and subnet proxy while preserving automatic fast fallback to IPv4 `smoltcp` (or immediate `AddressTypeNotSupported` on IPv6 `--no-tun` when no `L4Mux`-capable direct peer exists).
+
+*Host role legend (anonymized)*: `LAN-A`/`LAN-B` (`Host-03`/`Host-04`, 10GbE 2-vCPU pair), `VPS-A`/`VPS-B` (`Host-06`/`Host-07`, same-DC 1-vCPU metro WAN pair), `Router-Home`/`Edge-APAC` (`Host-09`, OpenWrt edge <-> `VPS-A` cross-Pacific ~180 ms WAN, ~42 Mbps uplink).
+
+#### R3 Multi-Comparator Matrix (`6a70dc25` Full + `728be7e8` Spot-Checks, Medians of `3` x `10s` Runs)
+
+| Path & Underlay | Comparator & Mode | UL P1 | UL P16 | DL P1 | DL P16 | Bidir P1 | Bidir P8 / P16 | Churn (`1000` ops, `c=32`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **10GbE LAN** (`LAN-A` <-> `LAN-B`, ping `0.16ms`, direct `12.6–21.2 Gbps`) | `v4_new_l4mux` (`socks5`) | **1319.06** | **1167.07** | **1250.70** | **1212.37** | **1434.92** | **1245.68 / 1251.18** | **3752.88 ops/s** (`err=0`, p99 `17.52ms`) |
+| 10GbE LAN | `v4_new_l4mux` (`port_forward`) | **1320.69** | **1160.37** | **1264.66** | **1217.79** | **1402.68** | **1308.65 / 1264.44** | **4196.05 ops/s** (`err=0`, p99 `15.98ms`) |
+| 10GbE LAN | `v4_new_l4mux` (`subnet_proxy`) | **1331.52** | **1170.04** | **1271.91** | **1206.03** | **1359.00** | **1275.67 / 1249.14** | — |
+| 10GbE LAN (`728be7e8` spot) | `v4_new_l4mux` (`socks5` / `pf`) | — | — | — | 1174.71 (P8) | — | 1165.75 (P8) | **3636.88 / 4065.51 ops/s** (`err=0`) |
+| 10GbE LAN | `v4_new_track_a` (`L4_MUX=0`) | 869.42 | FAIL (`0/3`) | 439.99 | FAIL (`0/3`) | 38.36 | 720.08 / FAIL | 189.54 ops/s (`err=49`, p99 `21.29ms`) |
+| 10GbE LAN | `v4_base` (`2576c541`) | 708.13 | FAIL (`0/3`) | 290.62 | FAIL (`0/3`) | 99.24 | 343.43 / FAIL | 189.02 ops/s (`err=26`, p99 `28.02ms`) |
+| 10GbE LAN | `v4_new_tun` (Kernel TUN) | 725.25 | 685.44 | 739.60 | 694.90 | 731.32 | 692.23 / 666.27 | **4698.08 ops/s** (`err=0`, p99 `10.18ms`) |
+| 10GbE LAN | `v3` (`v3.0.16-4`, `socks5`) | 61.44 | 769.92 | 73.69 | 1055.15 | 232.63 | 901.41 / 913.83 | 115.66 ops/s (`err=399`, p99 `21.60ms`) |
+| 10GbE LAN | `vanilla` (`v2.7.1`, `socks5`) | 306.35 | 762.31 | 292.68 | 301.37 | 44.14 | 675.40 / 762.57 | 191.21 ops/s (`err=16`, p99 `18.26ms`) |
+| **Metro WAN** (`VPS-A` <-> `VPS-B`, ping `0.26ms`, direct `7.5–11.0 Gbps`) | `v4_new_l4mux` (`socks5`) | **649.22** | **554.71** | **937.99** | **957.51** | **789.78** | **781.85 / 784.77** | **2129.19 ops/s** (`err=0`, p99 `23.55ms`) |
+| Metro WAN | `v4_new_l4mux` (`pf` / `subnet`) | **650–651** | **575–598** | **901–912** | **925–970** | **809–814** | **768–805 / 753–770** | **2110.79 ops/s** (`pf`, `err=0`) |
+| Metro WAN | `v4_new_track_a` (`socks5`) | 396.34 | 294.16 (`2/3`) | 472.45 | FAIL (`0/3`) | 77.56 | 452.70 / 452.81 | 179.35 ops/s (`err=88`, p99 `23.36ms`) |
+| Metro WAN | `v4_base` (`2576c541`) | 385.60 | 291.88 (`2/3`) | 238.88 | 106.83 (`1/3`) | 32.87 | 461.76 / 420.97 | 176.93 ops/s (`err=79`, p99 `25.45ms`) |
+| Metro WAN | `v4_new_tun` (Kernel TUN) | 223.13 | 130.92 | 274.52 | 245.76 | 294.10 | 215.57 / 202.87 | 1423.44 ops/s (`err=0`) |
+| Metro WAN | `v3` (`v3.0.16-4`, `socks5`) | 74.20 | 338.26 | 71.42 | 505.15 | 168.00 | 362.36 / 376.66 | 1153.98 ops/s (`err=498`, p99 `35.83ms`) |
+| Metro WAN | `vanilla` (`v2.7.1`, `socks5`) | 264.02 | 209.04 | 232.22 | 93.07 | 34.59 | 327.73 / 347.94 | 186.53 ops/s (`err=16`, p99 `24.49ms`) |
+| **Cross-Pacific** (`Edge-APAC` <-> `VPS-A`, ~180 ms RTT) | `v4_new_l4mux` (`728be7e8` spot) | — | **33.47** (`pf`) | — | **116.18** (`16/16`) | — | **75.45** (P16, `16/16`) | **21.78 (`socks5`) / 34.12 (`pf`) ops/s** (`err=0`) |
+| Cross-Pacific | `v4_new_l4mux` (`6a70dc25`) | 22.96 | **32.98** (`pf`; `socks5` UL P16 `0/3`*) | **10.45–13.82** | **161.78–167.00** | — | **79.7–87.1 / 70.0–77.6** | **42.84 ops/s** (`pf`, `err=0`; `socks5` `21.90`, `err=86`*) |
+| Cross-Pacific | `v4_new_track_a` (`L4_MUX=0`) | 5.76 | FAIL (`0/3`) | 0.05 | FAIL (`0/3`) | — | 13.23 (P4) / FAIL | 11.36 ops/s (`err=139`, p99 `5911.55ms`) |
+| Cross-Pacific | `v4_base` (`2576c541`) | 7.82 | FAIL (`0/3`) | 0.04 | FAIL (`0/3`) | — | 12.12 (P4) / FAIL | 13.06 ops/s (`err=136`, p99 `7740.40ms`) |
+| Cross-Pacific | `v3` (`v3.0.16-4`, `socks5`) | 0.77 | 70.46 | 0.02 | FAIL (`0/3`) | — | 24.83 (`1/3`) / FAIL | Timed out (`>120s`) |
+| Cross-Pacific | `vanilla` (`v2.7.1`, `socks5`) | 0.38 | 18.02 | 0.02 | FAIL (`0/3`) | — | 16.90 (`1/3`) / FAIL | Timed out (`>120s`) |
+
+- **R3 Note (`6a70dc25` -> `728be7e8`)**: *`6a70dc25` Cross-Pacific `socks5` UL P16 (`0/3`) and `churn_socks5` (`err=86`) were fixed in `728be7e8`, where `socks5` `dl/bidir P16` (`16/16`), `pf_ul_P16` (`16/16`), and `churn_socks5` (`1000/1000`, `err=0`) all passed cleanly.*
+- **R3 UDP & Resource Telemetry**: On `v4_new_l4mux` LAN `socks5_bidir8`, Client RSS `56.42 MiB` (`VmHWM 66.98 MiB`), `28 FDs`, `8 threads`, avg CPU `110.85%` (Server `66.33 MiB`, `24 FDs`, `110.53%`), while delivering `50.0M` (`0.0%` loss) & `150.0M` (`0–0.04%` loss) UDP UL and `18.15–36.14 Mbps` Cross-Pacific `1400B` UDP bidir (`v3`/`vanilla` failed `socks5_udp` `0/3` and dropped Cross-Pacific UDP to `0.04–0.10 Mbps`).
+- **R3 Interop Spot-Check (`LAN-A` <-> `LAN-B`)**: `v4_new` <-> `v3` (`tcp://`): `1380.34 Mbps` `socks5` / `1301.47 Mbps` `pf` / `19.95 Mbps` `pf_udp`; `v4_new` <-> `vanilla` (`tcp://`): `1002.10 Mbps` `socks5` / `1037.33 Mbps` `pf` / `20.00 Mbps` `pf_udp`; `v4_new` <-> `v4_base` (`quic-hy2://`): `762.02 Mbps` `socks5` / `20.00 Mbps` `socks5_udp`.
+
+#### R4 Violent Mixed-Workload Soak + 60s Cooldown & Red->Green Stabilization History
+
+Concurrent soak profile: `8`-stream bidir `socks5` + `4`-stream bidir `port_forward` + `20 Mbps` `socks5_udp` (`128B`/`1400B`) + every-60s burst (`200`-op churn @ `c=32` + `32`-op `SO_LINGER` `RST` @ `c=16`) + `2x` server kill/restart reconnects at `T/3` & `2T/3` (`client` kept alive).
+
+| Run & Binary | `T0 -> Cool` Client FDs | `T0 -> Cool` Client RSS (`VmHWM`) | `T0 -> Cool` Threads | `init -> final` `socks_bidir8` | Load Errors | Hard Gates Passed |
+| --- | --- | --- | --- | --- | --- | --- |
+| **LAN Red (`df9cca3a`, 30m + 60s)** | `20 -> 425` (`FAIL`) | `30.4 -> 146.4 MiB` (`187.5 MiB`, `FAIL`) | `10 -> 8` | `710.55 -> 803.73 Mbps` | `0` (`4` reconnect window) | `3 / 6` (uncovered stream FD leak) |
+| **LAN Green (`6a70dc25`, 30m + 60s)** | `20 -> 20` (**PASS**) | `30.5 -> 34.5 MiB` (`86.2 MiB`, **PASS**) | `10 -> 8` (**PASS**) | `727.25 -> 747.17 Mbps` (**+2.7%, PASS**) | **`0`** (`29` bursts, `151` samples) | **`6 / 6 PASS`** |
+| **LAN Green (`728be7e8`, 30m + 60s)** | `20 -> 20` (**PASS**) | `30.3 -> 34.5 MiB` (`79.4 MiB`, **PASS**) | `10 -> 9` (**PASS**) | `750.89 -> 802.66 Mbps` (**+6.9%, PASS**) | **`0`** (`29` bursts, `152` samples) | **`6 / 6 PASS`** |
+| **WAN Red (`6a70dc25`, 15m + 60s)** | `20 -> 44` (`FAIL`) | `30.4 -> 63.6 MiB` (`277.8 MiB`, `FAIL`) | `10 -> 8` | `72.93 -> 42.83 Mbps` (`FAIL`) | `25` (`FAIL`) | `1 / 6` (uncovered `confirmed_peers` / `Rst` drop bug) |
+| **WAN Green (`728be7e8`, 15m + 60s)** | `20 -> 20` (**PASS**) | `30.4 -> 35.0 MiB` (`91.1 MiB`, **PASS**) | `10 -> 8` (**PASS**) | `73.09 -> 75.47 Mbps` (**+3.3%, PASS**) | **`1`** (`t=34.6s` `pf_bidir4 http_hdr:11`; `0` errors `t=35..900s`, `0` `socks_bidir8` errs) | **`5 / 6` Hard Gates PASS** (`0` leaks, `rss_tail_non_monotonic=True`) |
+
+#### CI & Teamwork Gate Ledger (`728be7e8` & Final Verified Trunk `4f0e2724`)
+
+- **Red->Green CI Proofs (All Temp Branches Deleted)**:
+  - Track A + `L4Mux` (`30831f18`): Red CI `47998904430` (`2241 passed, 10 failed`) -> Green `48074159115` (`728be7e8`, `2254 passed, 0 failed`).
+  - `SOCKS5` UDP Assoc Control-Close Cleanup (`2cb52855`): Red CI `48038019051` (`2251 passed, 1 failed`) -> Green `48074159115`.
+  - `L4Mux` `confirmed_peers` + Reliable `Rst` (`acc89011`): Red CI `48074237140` (`2251 passed, 3 failed`) -> Green `48074159115`.
+  - Pre-M1–M4 Red CI Proof (`18a55d6d` atop `728be7e8`): `48257035780` (`2255 passed, 7 failed, 5 skipped`) -> Fixed across M1–M4 (`bee933f8`..`4f0e2724`).
+- **Final Code/Test CI Gates (`4f0e2724a5c4086d7142f1ef554de40ebe92fce2`)**:
+  - `rustup run 1.95 cargo fmt --all -- --check`: **PASS** (`exit 0`).
+  - `rustup run 1.95 cargo metadata --format-version 1 --locked`: **PASS** (`exit 0`).
+  - GitHub Actions `test.yml` (`48281511846`): **`success`** (`Node CI tests`, `clippy --all-targets --features full --all -- -D warnings`, `cargo hack --each-feature`, `wasm32-wasip1`, `Cargo.lock`, full Linux nextest).
+  - GitHub Actions `core.yml` (`48281518215`): **`success`** (all **17/17** cross-platform musl/FreeBSD/macOS/Windows release targets + web + Magisk).
+
+---
+
+## 5. Official Upstream Protocol Support & Interop Matrix (`vanilla-v2.7.1`)
+
+All official upstream EasyTier protocols were audited at source level (`easytier-core/src/connectivity/protocol/`, `easytier-core/src/connectivity/manual/`, `easytier/src/tunnel/`) and verified after M1–M4 fixes in **both** GitHub Actions CI (`easytier::tests::protocol_compat::*`, `stealth_auto_mesh::*`) **and** live isolated WAN cluster runs (`VPS-A` `203.0.113.10` <-> `VPS-B` `203.0.113.20`) against official `vanilla-v2.7.1` (`2.7.1-0d9c52b1-20261115`).
+
+### Audit & Defect Fixes Landed (M1–M4)
+- **FakeTCP Early-Packet Race (`easytier/src/socket/fake_tcp/{stack.rs,mod.rs}`)**: Previously, `listen_socket()` dropped pre-`accept` inbound `SYN`/data frames arriving before socket allocation. Fixed with a bounded `early_packets` ring buffer in `StackState` (max 64 tuples, 8 packets/tuple, 5s TTL) + `FakeTcpSocketListener::prewarm_stack`, verified by `early_payload_packets_are_buffered_until_established_socket_is_allocated` and live `VPS-A <-> VPS-B` `faketcp` interop.
+- **`txt://` & `srv://` Posture Filtering (`easytier-core/src/connectivity/manual/discovery.rs`)**: Previously tested only in static unit tests; audited and verified end-to-end under both `auto` (`StealthFirst` prefers `quic-hy2://`, emits `txt-quic-hy2` / `srv-quic-hy2`) and `compatibility-first` (dialed `txt-tcp` / `srv-tcp`, falls back to `tcp` when TXT/SRV advertises only vanilla schemes).
+
+| Scheme | Prior Status | Code Audit Location | CI Tests (`4f0e2724`) | Live Cluster vs `vanilla-v2.7.1` (`VPS-A` <-> `VPS-B`) | Posture Behavior (`auto` vs `compat`) |
+| --- | --- | --- | --- | --- | --- |
+| `tcp` | Tested (perf only) | `easytier-core/src/tunnel/tcp.rs`, `protocol/raw.rs` | `all_upstream_schemes_smoke` | **PASS both ways** (`0.224ms` v4->van, `0.396ms` van->v4, `SOCKS5` OK) | Suppressed in `auto` bare `-l`; enabled in `compatibility-first` |
+| `udp` | Tested (perf only) | `easytier-core/src/tunnel/udp.rs`, `udp_nat` | `all_upstream_schemes_smoke` | **PASS both ways** (`0.282ms` / `0.426ms`, `SOCKS5` OK) | Suppressed in `auto` bare `-l`; enabled in `compatibility-first` |
+| `ws` | **Untested vs vanilla** | `easytier/src/tunnel/websocket.rs` | `all_upstream_schemes_smoke` | **PASS both ways** (`0.203ms` / `0.199ms`, `SOCKS5` OK) | Requires `compatibility-first` or explicit `-p`/`-l` |
+| `wss` | **Untested vs vanilla** | `easytier/src/tunnel/websocket.rs` | `all_upstream_schemes_smoke` | **PASS both ways** (`0.215ms` / `0.516ms`, `SOCKS5` OK) | Requires `compatibility-first` or explicit `-p`/`-l` |
+| `wg` | **Untested vs vanilla** | `easytier/src/tunnel/wireguard.rs` (`boringtun`) | `all_upstream_schemes_smoke` | **PASS both ways** (`0.560ms` / `0.541ms`, `SOCKS5` OK) | Requires `compatibility-first` or explicit `-p`/`-l` |
+| `quic` (`ETQ1`/v1) | Tested v4<->v4 only | `easytier/src/tunnel/quic.rs` | `all_upstream_schemes_smoke`, `accepted_udp_session_supports_multiple_quic_connections` | **PASS both ways** (`0.274ms` / `0.450ms`; `VersionMismatch` v1 fallback verified) | Excluded from `auto` bare `-l`; enabled in `compatibility-first` |
+| `faketcp` | **Untested on v4** | `easytier/src/socket/fake_tcp/` | `faketcp_ipv6_and_netns_listener_test`, `early_payload_packets_...` | **PASS both ways** (`0.277ms` / `0.169ms`, `SOCKS5` OK) | Requires `compatibility-first` (`CAP_NET_RAW`/BPF on Linux) |
+| `ring` | **Untested explicitly** | `easytier-core/src/tunnel/ring.rs` | `all_upstream_schemes_smoke` (`ring://` node pair) | N/A (in-process memory ring, no network wire framing) | Always allowed locally (Exempt from `StealthFirst` network filter) |
+| `txt://` / `srv://` | **Untested E2E/live** | `easytier-core/src/connectivity/manual/discovery.rs` | `srv_and_txt_discovery_respects_transport_priority` | **ALL 6 PASS** in `etm5_dns` netns (`txt_stealth` `0.30ms`, `txt_compat` `0.39ms`, `srv_stealth` `0.19ms`, `srv_compat` `0.43ms`, `txt_van_fallback` `0.27ms`, `srv_van_fallback` `0.27ms`) | `auto` selects `quic-hy2` (`txt-quic-hy2`/`srv-quic-hy2`) & falls back to `tcp` if absent; `compat` selects `tcp` |
+| `quic-hy2` (v4 stealth) | Tested (wire audit) | `easytier/src/tunnel/quic_hy2/` | `stealth_auto_mesh::*` | **Negative isolation PASS**: bare `-l 27410` binds ONLY UDP `27414`, `vanilla` `tcp://27410` & `quic://27414` dial attempts = `0` peers | Default listener expansion in `auto` (`StealthFirst`) |
+
+---
+
+## 6. Dual-Stack IPv6 & True IPv6-Only Verification (`4f0e2724`)
+
+### Code Audit & Defects Fixed
+1. **`L4MuxUdp` / `L4MuxUdpNat` IPv6 Default Bind Fix (`easytier/src/socket/udp.rs`)**: Previously, `create_udp_socket()` defaulted `local_addr: None` to `0.0.0.0:0` even when `SocketContext.ip_version == IpVersion::V6`, breaking `L4MuxUdpNat` (`proxy_nat()`) on IPv6 targets. Fixed to bind `[::]:0` with `only_v6 = true` when `ip_version == IpVersion::V6`; verified by `proxy_nat_ipv6_context_defaults_to_ipv6_bind_and_exchanges_datagram`.
+2. **True IPv6-Only Listener Resilience (`easytier-core/src/listener/{plan.rs,transport.rs,mod.rs}`, `easytier-core/src/instance/mod.rs`)**: Verified via `wildcard_group` / `must_succeed: false` that when `0.0.0.0` bind fails or no IPv4 address exists on an IPv6-only host, bare `-l 11010` expands `quic-hy2://0.0.0.0:11014` (`must_succeed: false`) + `quic-hy2://[::]:11014`, surviving IPv4 bind failure cleanly without tearing down the node (`ipv6_only_bare_listener_succeeds_when_ipv4_unavailable`). Note also a minor non-blocking boundary for manual `-p quic-hy2://hostname:port`: external connectors resolve domains via `easytier/src/common/dns.rs::socket_addrs()` rather than the NetNS-scoped `RuntimeDnsResolver` (whereas IP literals and `DirectConnectorData::connect_ordinary` already use `RuntimeDnsResolver` / IP hosts).
+3. **Architecture Boundaries Verified (Not Silent Failures)**:
+   - **`--no-tun` `SOCKS5` TCP over IPv6**: Handled by `L4MuxTcp` across reliable schemes (`quic-hy2`, `tcp`, `ws`, `wss`, `quic`). Lossy schemes (`udp`, `wg`) deliberately return `has_reliable_direct_conn() == false`, and `smoltcp` is IPv4-only (`wait_data_plane_net` carries `Ipv4Inet`), so `--no-tun` IPv6 `SOCKS5` TCP over `udp6`/`wg6` cleanly returns RFC 1928 `AddressTypeNotSupported` (`0x08`) while Kernel TUN over `udp6`/`wg6` passes full IPv6 traffic.
+   - **IPv6 `MagicDNS` Scope**: `MagicDNS` local DNS zone maps IPv4 virtual interfaces/records; IPv6 overlay resolution uses explicit virtual IPv6 (`--ipv6`) or `--dhcpv6`.
+
+### Isolated Linux `ip netns` (Zero IPv4) & Native Global IPv6 WAN Evidence
+
+- **True IPv6-Only `ip netns` (`etm5_a` <-> `etm5_b`, `127.0.0.1` flushed on `lo`, zero IPv4 addresses or routes)**:
+  - Bare `-l 27410` + `--socks5 27418` + `--port-forward "udp://[::1]:27419/[fd00:2740::2]:27439"`:
+    - `SOCKS5 TCP` (`[::1]:27418` -> `[fd00:2740::2]:27438`): **PASS**
+    - `SOCKS5 UDP ASSOCIATE` (`ATYP=0x04` IPv6, `512B` & `1500B` payloads): **PASS**
+    - `PortForward IPv6 UDP` (`512B` & `1500B`): **PASS**
+  - Kernel TUN + `--dhcpv6` inside zero-IPv4 `ip netns`: auto-assigned `fd00:2742::/64` peer address and passed `ping -6 fd00:2742::1`: **PASS**.
+- **Native Global IPv6 WAN (`VPS-A` `2001:db8:1::10` <-> `VPS-B` `2001:db8:2::20`)**:
+
+| Transport / Mode | `--no-tun` / TUN | Result | Measured Metrics |
+| --- | --- | --- | --- |
+| `quic-hy2://[::]:27414` (`h3`, `auto`-SNI) | `--no-tun` (`L4Mux`) | **PASS** | `2 MiB` SOCKS5 POST `164.34 Mbps`, `1450B` UDP echo `OK`, `0.17ms` `p2p`, RSS `31.9 MiB`, `20/20` IPv6 pcap pkts |
+| `quic-hy2://[::]:27414?stealth=salamander` (IPv6 PMTU `1416`) | `--no-tun` (`L4Mux`) | **PASS** | `2 MiB` SOCKS5 POST `155.02 Mbps`, `1450B` UDP echo `OK`, `0.24ms` `p2p`, RSS `31.6 MiB`, `20/20` IPv6 pcap pkts |
+| `tcp://[::]` / `ws://[::]` / `wss://[::]` / `quic://[::]` | `--no-tun` (`L4Mux`) | **ALL 4 PASS** | `tcp6` `0.19ms`, `ws6` `0.35ms`, `wss6` `0.26ms`, `quic6` `0.65ms` (`SOCKS5` HTTP OK) |
+| `udp://[::]` / `wg://[::]` | Kernel TUN (`etm5tun0`) | **ALL 2 PASS** | `udp6` `0.29ms` (`ping -6` + HTTP OK), `wg6` `0.57ms` (`ping -6` + HTTP OK) |
+
+---
+
+## 7. Bootstrap Peer Snapshot & Disaster Recovery Verification (`4f0e2724`)
+
+### Code Audit & Defect Fixed (M1)
+- **Persistence Format & Scope (`easytier/src/instance/host.rs`, `easytier/src/core.rs`)**: `--state-dir <DIR>` persists `<state_dir>/bootstrap_peers_<instance>.json` (`{"version":1,"urls":[...]}` via atomic temp-file + rename every 30s with 5s debounce while running and on clean shutdown), preserving `quic-hy2://` URLs with `?stealth=salamander`, `?profile=`, and bracketed IPv6 literals (`[2001:db8:1::10]:27424`).
+- **Root-Cause Defect Fixed (`easytier-core/src/connectivity/direct/mod.rs`)**: Previously, `collect_cacheable_listeners()` relied on `url.host()` parsing `"0.0.0.0"` on non-special schemes (`quic-hy2://0.0.0.0:27414?stealth=salamander`) as `Host::Domain("0.0.0.0")`, failing wildcard substitution when rewriting `GetIpListResponse` addresses from peers. Fixed by explicitly parsing `IpAddr` from `Host::Domain` strings and rewriting via `set_host`; verified by `cacheable_listeners_preserve_zero_ipv4_literal_and_v6_wildcard`.
+
+### Verified Disaster Recovery Matrix
+- **CI E2E (`4f0e2724`)**: `bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss` & `bootstrap_snapshot_restore_respects_stealth_first_filter` (**PASS**).
+- **Live 3-Node Cluster DR (`Seed` + `NodeB` on `VPS-A`, `NodeA` on `VPS-B`, `--state-dir`, `salamander`)**:
+  1. `NodeA` booted pointing only to `Seed`, formed P2P to `NodeB`, and persisted `bootstrap_peers_m5nodea.json` **while still running** (`live_snapshot_ok=True`, preserving both IPv4 & `[2001:db8:1::10]:27424?stealth=salamander` URLs).
+  2. `Seed` was permanently terminated (`SIGKILL`), then `NodeA` was terminated (`SIGKILL`, no graceful shutdown) and restarted pointing **only** to the dead `Seed`: `NodeA` recovered `p2p quic-hy2` connectivity to `NodeB` (`0.27ms` latency) and served HTTP traffic (`M5_OK:dr_mesh:/dr_recover`, `sigkill_recovery_ok=True`).
+  3. **StealthFirst Restore Filter (`R4-B3`)**: Injected an unmasked decoy `tcp://127.0.0.1:27451` alongside `quic-hy2://[2001:db8:1::10]:27424?stealth=salamander` into `bootstrap_peers_m5nodea.json` under `auto` posture, restarted `NodeA`: recovered mesh over IPv6 `quic-hy2` with **`TCP_DECOY_HITS=0`** (`stealth_first_restore_filter_ok=True`).
+
+---
+
+## 8. Three-Way Comparison (`Upstream v2.7.1` vs `Legacy v3` vs `v4`) & Upstream Replayability Audit
+
+### 8.1 Three-Way Architecture & Feature Comparison
+
+| Dimension | Official Upstream `v2.7.1` (`0d9c52b1`) | Archived Legacy `v3` (`cec4ad83` / `v3.0.16-4`) | Current `v4` (`4f0e2724`, atop `dbd665d2`) |
+| --- | --- | --- | --- |
+| **Diff Footprint vs Upstream** | Baseline (`0d9c52b1`, 35 commits behind fork base `dbd665d2`) | `1427` files changed (`+252,193` / `-269,266` lines) vs `v2.7.1` | **`161` files changed (`+32,280` / `-1,193` lines)** across `32` commits atop `dbd665d2` |
+| **External Sidecars / C FFI** | None (single binary) | Required `easytier-gost` (`~34–37 MiB` extra RSS) + embedded `Mihomo`/`sing-box` Go core | **Removed (`0` sidecars)**: single pure-Rust binary (`7.92 MiB` musl static ELF) |
+| **Stealth Wire & Obfuscation** | None (`ETQ1`/raw TCP/UDP/WG/WS/WSS/FakeTCP) | Custom XOR/padding across legacy schemes, incompatible wire with `v2.7.1` | **`quic-hy2://` real TLS 1.3 `h3`** (`auto`-SNI + exporter auth + RFC 9114 404 decoy + optional `Salamander` obfuscation) + **`--transport-priority compatibility-first`** for 100% `v2.7.1` wire interop |
+| **Built-In `SOCKS5` & `--no-tun` Data Plane** | Basic `smoltcp` TCP-only `SOCKS5` (`UDP ASSOCIATE` broken/missing) | Delegated to `easytier-gost` sidecar (`2` process hops) | Native **`L4Mux` + Track A batched `smoltcp`** (`SOCKS5` TCP + RFC 1928 `UDP ASSOCIATE` + RFC 1929 auth + `--port-forward` + subnet proxy; `2.4x–4.3x` faster LAN/WAN, `1000/1000` `err=0` churn) |
+| **TUN Restriction Resilience** | Fatal exit on `EPERM` / `ENOENT` | Fatal exit (`easytier-core` + `Mihomo` crash) | **Auto-fallback** to `--no-tun` on unprivileged/no-`/dev/net/tun` hosts (unless explicit `--dev-name`/`--ipv4`/strict TUN) |
+| **Bootstrap Disaster Recovery** | None (ephemeral peers lost if seed dies) | Complex `bootstrap_peer_helper` / pause cooldowns + sidecar state | Native `<state_dir>/bootstrap_peers_<instance>.json` periodic + shutdown snapshot with `StealthFirst` restore filtering |
+| **Deprecated / Removed from `v3`** | N/A | Present in `v3` | Deprecated/removed: `easytier-gost` sidecar, `Mihomo`/`sing-box` Go embed & geoip/rule-provider plumbing, legacy `v3` obfuscated UDP/TCP dialers, heavyweight Tauri/C-library proxy chains |
+| **Newly Added vs Both `v3` & `v2.7.1`** | — | — | `quic-hy2` (`h3`/`salamander`/tuned BBR/Brutal + `jitter-bbr` + `hybrid-stream`), `TransportPriority` + `TransportPosture` + 15s hysteresis & RTT demotion, conditional 1-hop `1x` AEAD bypass, `L4Mux`, native UDP `SOCKS5`, `--state-dir` DR |
+
+### 8.2 Upstream Divergence Footprint & Proto Tag Ledger (`dbd665d2..4f0e2724`)
+
+- **Diff Breakdown by Top-Level Directory** (`161` files: `18` newly added `A`, `2` deleted `D`, `141` modified `M`):
+  - `easytier-core`: `93` files (`+19,349 / -853` lines; `6` new, `87` modified)
+  - `easytier`: `39` files (`+11,355 / -282` lines; `7` new, `32` modified)
+  - `.github`: `9` files (`+695 / -32`), `docs`: `4` files (`+454 / -1`), `easytier-web`: `8` files (`+304 / -9`), `README.md`/`README_CN.md`/`AGENTS.md`/`Cargo.*`/`easytier-go`: minor (`<100` lines each), `easytier-proto`: `2` files (`+16 / -0`).
+- **Reserved Protocol & Protobuf Tag Ledger (Upstream Conflict-Free)**:
+  - `common.Flags` (`easytier-proto/proto/common.proto`): **`180..187`** (`180` `transport_priority`, `181` `stealth_mode`, `182` `stealth_sni`, `183` `quic_tx_mbps`, `184` `quic_rx_mbps`, `185` `stealth_cert_path`, `186` `stealth_key_path`, `187` `quic_hy2_profile`; `188..189` reserved).
+  - `common.PeerFeatureFlag`: **`12`** (`l4_mux`).
+  - `PacketType` (`easytier-core/src/packet/mod.rs`): **`22..23`** (`22` `L4MuxTcp`, `23` `L4MuxUdp`).
+
+### 8.3 Live Upstream Sync Check & Concrete Rebase / Replay Procedure
+
+- **Fetched `upstream/main` Comparison (`dbd665d2` -> `d6a1b6dc`, `6` upstream commits ahead)**:
+  - Upstream commits fetched: `42f076f2` (`gui`), `beef3adb` (`proxy` queue drop counter), `79a23e77` (`boringtun 0.7.1`), `bbd31564` (`socks5` half-closed progress), `4efa852c` (`Noise msg3` secret digest), `d6a1b6dc` (`proxy` non-TCP packet fix).
+  - **Exact File Overlap** (`15` upstream-touched files $\cap$ `161` v4-touched files = **only `8` files**):
+    1. `Cargo.lock` & `easytier/Cargo.toml` (`boringtun` bump)
+    2. `easytier-core/src/gateway/socks5/{adapter.rs,server.rs}` (`bbd31564` half-close handling vs `L4Mux`/Track A)
+    3. `easytier-core/src/peers/conn/{peer_conn.rs,peer_map.rs}` + `easytier-core/src/peers/{context.rs,tests.rs}` (`4efa852c` Noise msg3 + `1x` AEAD bypass hooks)
+- **Top Upstream Conflict Hotspots (`dbd665d2..4f0e2724` modified core files)**:
+  - `easytier-core/src/peers/peer_manager.rs` (`+1146 / -57`), `easytier-core/src/peers/conn/peer.rs` (`+813 / -33`), `easytier-core/src/connectivity/direct/mod.rs` (`+788 / -25`), `easytier-core/src/listener/mod.rs` (`+736 / -29`), `easytier/src/core.rs` (`+608 / -75`), `easytier-core/src/gateway/socks5/{server.rs,host.rs}` (`+1161 / -106`), `easytier/src/instance/host.rs` (`+466 / -6`), `easytier-core/src/connectivity/manual/mod.rs` (`+448 / -64`), `easytier-core/src/gateway/dataplane/mod.rs` (`+417 / -51`).
+- **Recommended Rebase / Replay Procedure**:
+  1. **Fetch & Branch**: `git fetch upstream main --no-tags` and create a clean replay branch `codex/v4-replay-<upstream-sha>` atop the target `upstream/main` commit.
+  2. **Replay Order (Clean Patch Grouping rather than 32-commit raw history)**:
+     - **Layer 1 (Proto & Flags)**: `easytier-proto` (`180..187` + `PeerFeatureFlag = 12` + `PacketType = 22..23`), resolve any adjacent `common.Flags` numbers only if upstream added `<=179`.
+     - **Layer 2 (`quic-hy2` Standalone Transport)**: cherry-pick `easytier/src/tunnel/quic_hy2/*` (`4,783` isolated lines) + `Cargo.toml`/`Cargo.lock` (`quinn`, `rustls`, `blake2`), verifying `boringtun` / `quinn` versions.
+     - **Layer 3 (`TransportPriority` / Posture / Hysteresis / DR / `1x` AEAD)**: replay `connectivity/{direct,manual,transport_priority,hole_punch,stun}`, `listener`, and `peers/` (`conn/*`, `peer_manager.rs`), taking extra care on `peer_conn.rs` Noise `msg3` (`4efa852c`) and `1x` AEAD invariants.
+     - **Layer 4 (`L4Mux` + Track A + SOCKS5/Dataplane)**: replay `gateway/{l4_mux,dataplane,socks5}`, re-applying upstream half-close guards (`bbd31564`) alongside `L4MuxTcp`.
+     - **Layer 5 (Host Runtime, Bootstrap DR, Socket Fixes, Tests & CI)**: replay `easytier/src/{core.rs,instance/host.rs,socket/*,tests/*}` and `.github/workflows/*`.
+  3. **Verification Gate**: Run `rustup run 1.95 cargo fmt --all -- --check` and `rustup run 1.95 cargo metadata --format-version 1 --locked` locally, push candidate branch to verify GitHub Actions `test.yml` (2260+ nextest, WASI, clippy, `cargo hack`) and `core.yml` (17 targets), then run sanitized cluster R2/R3/R4 spot-checks before moving `codex/v4-trunk`.
