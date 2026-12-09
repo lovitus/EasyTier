@@ -572,8 +572,6 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
         }
     }
 
-    impl StunDnsRuntime for MockDiscoveryDns {}
-
     async fn start_node_with_dns(
         process_runtime: Arc<CoreProcessRuntime>,
         toml_config: TomlConfig,

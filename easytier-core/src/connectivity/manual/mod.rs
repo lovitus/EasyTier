@@ -1856,6 +1856,8 @@ mod tests {
         use std::task::{Context, Poll};
         use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 
+        use crate::socket::tcp::TcpConnectOptions;
+
         struct DummyTcp(DuplexStream, SocketAddr, SocketAddr);
 
         impl AsyncRead for DummyTcp {

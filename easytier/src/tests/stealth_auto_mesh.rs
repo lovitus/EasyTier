@@ -1190,7 +1190,7 @@ async fn ipv6_only_bare_listener_succeeds_when_ipv4_unavailable() {
     let v6_port = bound_v6.port().unwrap();
 
     // Verify a client can dial `[::1]:<port>` and exchange overlay packets.
-    let mut client = start_loopback_node(
+    let client = start_loopback_node(
         process_runtime.clone(),
         build_loopback_toml(
             "v6-only-bare-cli",
@@ -1426,7 +1426,7 @@ async fn bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss(
     persist_instance_bootstrap_peers(&node_b.instance, state_dir_b.path());
     node_b.stop().await;
 
-    let mut node_b_restarted = start_loopback_node(process_runtime, make_b_toml()).await;
+    let node_b_restarted = start_loopback_node(process_runtime, make_b_toml()).await;
     node_b_restarted.instance.add_connector(seed_url).unwrap();
     let restored_b =
         restore_instance_bootstrap_peers(&node_b_restarted.instance, state_dir_b.path());

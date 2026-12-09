@@ -1,6 +1,5 @@
 use std::{collections::HashMap, fmt::Debug, future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use anyhow::Context as _;
 use async_trait::async_trait;
 use tokio::{
     sync::{Mutex, mpsc},

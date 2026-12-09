@@ -52,7 +52,6 @@ async fn quic_hy2_dual_stack_hostname_dial_succeeds_on_ipv6_only() {
     use async_trait::async_trait;
     use easytier_core::{
         config::toml::{ConfigLoader as _, TomlConfig},
-        connectivity::stun::StunDnsRuntime,
         host::dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord},
         instance::CoreHostAdapters,
         process_runtime::CoreProcessRuntime,
@@ -163,8 +162,6 @@ async fn quic_hy2_dual_stack_hostname_dial_succeeds_on_ipv6_only() {
             anyhow::bail!("no SRV record")
         }
     }
-
-    impl StunDnsRuntime for DualStackMockDns {}
 
     let process_runtime = CoreProcessRuntime::new();
     let make_toml = |name: &str, ipv4: &str, listeners: Vec<url::Url>| {

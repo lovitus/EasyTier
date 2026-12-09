@@ -746,7 +746,9 @@ mod tests {
             }
         }
 
+        #[derive(Default)]
         struct FailIpv4UdpSocket {
+            receives: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
             sends: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
         }
 
@@ -769,8 +771,30 @@ mod tests {
                 Ok(data.len())
             }
 
-            async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                let Some((data, addr)) = self.receives.lock().unwrap().pop_front() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "mock socket queue exhausted",
+                    ));
+                };
+                buf[..data.len()].copy_from_slice(&data);
+                Ok((data.len(), addr))
+            }
+        }
+
+        #[derive(Default)]
+        struct FailIpv4UdpHost;
+
+        #[async_trait::async_trait]
+        impl VirtualUdpSocketFactory for FailIpv4UdpHost {
+            type Socket = FailIpv4UdpSocket;
+
+            async fn bind_udp(
+                &self,
+                _options: UdpBindOptions,
+            ) -> anyhow::Result<Arc<Self::Socket>> {
+                Ok(Arc::new(FailIpv4UdpSocket::default()))
             }
         }
 
@@ -809,7 +833,7 @@ mod tests {
         );
 
         let client: SocketAddr = "[::1]:1000".parse().unwrap();
-        let inbound = Arc::new(MockSocket::default());
+        let inbound = Arc::new(FailIpv4UdpSocket::default());
         let mut overlay_req = new_udp_header(("mixed-overlay.example", 5353)).unwrap();
         overlay_req.extend_from_slice(b"v6-overlay");
         let mut fallback_req = new_udp_header(("dual.example", 53)).unwrap();
@@ -822,7 +846,7 @@ mod tests {
 
         let association = HostSocks5UdpAssociation {
             inbound,
-            host: Arc::new(MockHost::default()),
+            host: Arc::new(FailIpv4UdpHost),
             dns: Arc::new(MixedDns),
             dns_cache: Arc::new(BoundedDnsCache::default()),
             socket_context: SocketContext::default(),
@@ -831,9 +855,7 @@ mod tests {
             overlay_bound: Notify::new(),
             client: Mutex::new(None),
         };
-        let outbound = FailIpv4UdpSocket {
-            sends: Mutex::new(Vec::new()),
-        };
+        let outbound = FailIpv4UdpSocket::default();
         let err = transfer_requests(&association, &outbound)
             .await
             .unwrap_err();

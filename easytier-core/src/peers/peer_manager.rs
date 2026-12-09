@@ -29,7 +29,7 @@ use crate::{
         toml::ManagedCredentialConfig,
     },
     events::CoreEventSink,
-    foundation::task::ExternalTaskSignal,
+    foundation::{small_map_shard_amount, task::ExternalTaskSignal},
     host::packet::{HostPacket, HostPacketSender},
     packet::{
         CompressorAlgo, PacketType, ZCPacket,
@@ -1791,11 +1791,9 @@ impl PeerManagerCore {
     }
 
     pub fn live_outbound_peer_urls(&self) -> Vec<Url> {
-        let mut urls = Vec::new();
-        let mut seen = HashSet::new();
-        let mut push_unique = |url: Url| {
+        fn push_unique(urls: &mut Vec<Url>, seen: &mut HashSet<String>, url: Url) -> bool {
             if urls.len() >= MAX_LIVE_OUTBOUND_PEER_URLS {
-                return;
+                return false;
             }
             let dedup_key = if url.path().is_empty() || url.path() == "/" {
                 match (
@@ -1818,30 +1816,34 @@ impl PeerManagerCore {
             if seen.insert(dedup_key) {
                 urls.push(url);
             }
-        };
+            urls.len() < MAX_LIVE_OUTBOUND_PEER_URLS
+        }
 
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
         for url in self.peers.live_client_urls() {
-            push_unique(url);
+            if !push_unique(&mut urls, &mut seen, url) {
+                return urls;
+            }
         }
         for url in self
             .foreign_network_client
             .get_peer_map()
             .live_client_urls()
         {
-            push_unique(url);
+            if !push_unique(&mut urls, &mut seen, url) {
+                return urls;
+            }
         }
-        if urls.len() < MAX_LIVE_OUTBOUND_PEER_URLS {
-            let mut live_peers = self.peers.list_live_peers();
-            live_peers.sort_unstable();
-            for peer_id in live_peers {
-                let Some(cached) = self.cached_peer_listeners.get(&peer_id) else {
-                    continue;
-                };
-                for url in cached.value() {
-                    push_unique(url.clone());
-                    if urls.len() >= MAX_LIVE_OUTBOUND_PEER_URLS {
-                        return urls;
-                    }
+        let mut live_peers = self.peers.list_live_peers();
+        live_peers.sort_unstable();
+        for peer_id in live_peers {
+            let Some(cached) = self.cached_peer_listeners.get(&peer_id) else {
+                continue;
+            };
+            for url in cached.value() {
+                if !push_unique(&mut urls, &mut seen, url.clone()) {
+                    return urls;
                 }
             }
         }
