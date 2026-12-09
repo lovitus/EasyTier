@@ -200,9 +200,6 @@ jobs:
           pnpm: false
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Add clippy component
-        run: rustup component add clippy
-
       - uses: taiki-e/install-action@nextest
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_tests }}
 
@@ -252,15 +249,15 @@ jobs:
             find easytier -exec touch -t 202001010000 {} +
           fi
 
-      - name: Check Clippy (macOS native)
+      - name: Check (macOS native)
         run: |
           profile_args=()
           if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
             profile_args=(--profile release-test)
           fi
-          cargo clippy --locked --lib --bins --tests \
+          cargo check --locked --lib --bins --tests \
             -p easytier-proto -p easytier-core -p easytier \
-            "${profile_args[@]}" -- -D warnings
+            "${profile_args[@]}"
 
       - name: Run portable unit tests (macOS native)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_tests }}

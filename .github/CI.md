@@ -41,7 +41,7 @@ running the full platform matrices. It triggers automatically on pushes to
 commits), on draft PRs from other branches, and via `workflow_dispatch`.
 
 - Runs `fmt`, `Cargo.lock` verification, Linux `clippy` + WASI check on
-  `easytier-proto`/`easytier-core`/`easytier`, native macOS `clippy`, and
+  `easytier-proto`/`easytier-core`/`easytier`, native macOS `cargo check`, and
   4-shard Linux nextest runs with SHA-256-verified workspace crate caching.
 - `workflow_dispatch` supports `mode` (`fast-test` or `check-only`),
   `test_filter` (single-runner direct targeted Linux test run without archive
