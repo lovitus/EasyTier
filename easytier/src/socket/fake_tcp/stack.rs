@@ -652,7 +652,7 @@ impl Stack {
                                             ?tuple,
                                             "Buffering early fake_tcp payload before socket allocation"
                                         );
-                                        state.buffer_early_packet(tuple, buf);
+                                        state.buffer_early_packet(tuple.clone(), buf);
                                         SlowPathAction::Buffered
                                     } else {
                                         SlowPathAction::Ignore
