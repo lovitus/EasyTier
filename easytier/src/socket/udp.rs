@@ -1,21 +1,21 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
 };
 
 use async_trait::async_trait;
-#[cfg(any(feature = "wireguard", test))]
 use easytier_core::socket::{
-    NetNamespace,
-    udp::{UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionSocketListener},
-};
-use easytier_core::socket::{
-    SocketContext,
+    IpVersion, SocketContext,
     udp::{
         MAX_UDP_DATAGRAM_SIZE, MAX_UDP_SESSION_DATAGRAM_SIZE, UdpBindOptions, UdpSocketDatagram,
         UdpSocketPurpose, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
         VirtualUdpSocketFactory,
     },
+};
+#[cfg(any(feature = "wireguard", test))]
+use easytier_core::socket::{
+    NetNamespace,
+    udp::{UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionSocketListener},
 };
 use tokio::net::UdpSocket;
 
@@ -163,14 +163,20 @@ impl RuntimeUdpSocketFactory {
 /// it can be used by DNS, a route probe, or a virtual socket adapter.
 pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Result<UdpSocket> {
     let factory = RuntimeUdpSocketFactory::new();
-    let bind_addr = options
-        .local_addr
-        .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
+    let default_only_v6 =
+        options.local_addr.is_none() && options.context.ip_version == IpVersion::V6;
+    let bind_addr = options.local_addr.unwrap_or_else(|| {
+        if default_only_v6 {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        }
+    });
     Ok(bind::<UdpSocket>()
         .addr(bind_addr)
         .dev(factory.bind_device_for(options))
         .net_ns(NetNS::from_socket_context(&options.context))
-        .only_v6(options.only_v6)
+        .only_v6(options.only_v6 || default_only_v6)
         // Independent UDP receivers must not share a bound endpoint, including
         // kernel-assigned ports. Only an explicit request may enable reuse.
         .reuse_addr(options.reuse_addr)
@@ -467,5 +473,45 @@ mod tests {
             factory.bind_device_for(&UdpBindOptions::hole_punch_control()),
             BindDev::Disabled
         ));
+    }
+
+    #[tokio::test]
+    async fn proxy_nat_ipv6_context_defaults_to_ipv6_bind_and_exchanges_datagram() {
+        let receiver = UdpSocket::bind("[::1]:0").await.unwrap();
+        let receiver_addr = receiver.local_addr().unwrap();
+
+        let factory = RuntimeUdpSocketFactory::new();
+        let bound = factory
+            .bind_udp(
+                UdpBindOptions::proxy_nat()
+                    .with_context(SocketContext::default().with_ip_version(IpVersion::V6)),
+            )
+            .await
+            .unwrap();
+        let local_addr = bound.local_addr().unwrap();
+        assert!(local_addr.is_ipv6(), "expected IPv6 bind, got {local_addr}");
+
+        let sent = bound.send_to(b"v6-proxy-nat", receiver_addr).await.unwrap();
+        assert_eq!(sent, b"v6-proxy-nat".len());
+
+        let mut buf = [0u8; 32];
+        let (len, peer) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            receiver.recv_from(&mut buf),
+        )
+        .await
+        .expect("timed out waiting for IPv6 proxy_nat datagram")
+        .unwrap();
+        assert_eq!(&buf[..len], b"v6-proxy-nat");
+        assert!(peer.is_ipv6());
+
+        receiver.send_to(b"v6-reply", peer).await.unwrap();
+        let (reply_len, reply_from) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), bound.recv_from(&mut buf))
+                .await
+                .expect("timed out waiting for IPv6 proxy_nat reply")
+                .unwrap();
+        assert_eq!(&buf[..reply_len], b"v6-reply");
+        assert_eq!(reply_from, receiver_addr);
     }
 }

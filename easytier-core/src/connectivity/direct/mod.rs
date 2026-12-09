@@ -554,14 +554,28 @@ where
             if !priority.allows_auto_dial(listener.scheme()) {
                 continue;
             }
-            if mapped_listener_port(&listener).is_none() || listener.host().is_none() {
+            if mapped_listener_port(&listener).is_none() {
                 continue;
             }
-            if !self.options.enable_ipv6 && matches!(listener.host(), Some(Host::Ipv6(_))) {
+            let parsed_host = match listener.host() {
+                Some(Host::Ipv4(ip)) => Some(Ok(IpAddr::V4(ip))),
+                Some(Host::Ipv6(ip)) => Some(Ok(IpAddr::V6(ip))),
+                Some(Host::Domain(domain)) => Some(
+                    domain
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .parse::<IpAddr>()
+                        .map_err(|_| ()),
+                ),
+                None => None,
+            };
+            let Some(parsed_host) = parsed_host else {
+                continue;
+            };
+            if !self.options.enable_ipv6 && matches!(parsed_host, Ok(IpAddr::V6(_))) {
                 continue;
             }
-            match listener.host() {
-                Some(Host::Ipv4(ip)) if ip.is_unspecified() => {
+            match parsed_host {
+                Ok(IpAddr::V4(ip)) if ip.is_unspecified() => {
                     for candidate_ip in ip_list
                         .public_ipv4
                         .iter()
@@ -577,12 +591,12 @@ where
                             continue;
                         }
                         let mut url = listener.clone();
-                        if url.set_ip_host(IpAddr::V4(candidate_ip)).is_ok() {
+                        if url.set_host(Some(&candidate_ip.to_string())).is_ok() {
                             collected.push(url);
                         }
                     }
                 }
-                Some(Host::Ipv6(ip)) if ip.is_unspecified() => {
+                Ok(IpAddr::V6(ip)) if ip.is_unspecified() => {
                     for candidate_ip in ip_list
                         .public_ipv6
                         .iter()
@@ -607,16 +621,15 @@ where
                         }
                     }
                 }
-                Some(Host::Ipv6(ip)) => {
+                Ok(IpAddr::V6(ip)) => {
                     if self.peer_manager.is_easytier_managed_ipv6(&ip).await {
                         continue;
                     }
                     collected.push(listener);
                 }
-                Some(Host::Ipv4(_)) | Some(Host::Domain(_)) => {
+                Ok(IpAddr::V4(_)) | Err(()) => {
                     collected.push(listener);
                 }
-                None => {}
             }
         }
         collected

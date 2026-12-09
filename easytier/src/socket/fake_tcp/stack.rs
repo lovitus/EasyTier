@@ -41,7 +41,7 @@
 use super::packet::*;
 use bytes::{Bytes, BytesMut};
 use crossbeam::atomic::AtomicCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 #[cfg(test)]
 use std::net::Ipv4Addr;
@@ -50,6 +50,7 @@ use std::sync::{
     Arc, RwLock,
     atomic::{AtomicU32, Ordering},
 };
+use std::time::{Duration as StdDuration, Instant as StdInstant};
 use tokio::sync::broadcast;
 use tokio::time;
 use tokio_util::task::AbortOnDropHandle;
@@ -57,6 +58,9 @@ use tracing::{error, info, trace, warn};
 
 const TIMEOUT: time::Duration = time::Duration::from_secs(1);
 const MPMC_BUFFER_LEN: usize = 512;
+const EARLY_PACKET_TTL: StdDuration = StdDuration::from_secs(5);
+const MAX_EARLY_PACKET_TUPLES: usize = 64;
+const MAX_EARLY_PACKETS_PER_TUPLE: usize = 8;
 const TCP_OPTION_END: u8 = 0;
 const TCP_OPTION_NOP: u8 = 1;
 const TCP_OPTION_SACK: u8 = 5;
@@ -124,7 +128,60 @@ impl AddrTuple {
 #[derive(Default)]
 struct StackState {
     tuples: HashMap<AddrTuple, flume::Sender<Bytes>>,
+    early_packets: HashMap<AddrTuple, VecDeque<(StdInstant, Bytes)>>,
     closed: bool,
+}
+
+impl StackState {
+    fn prune_expired_early_packets(&mut self, now: StdInstant) {
+        self.early_packets.retain(|_, queue| {
+            while let Some((ts, _)) = queue.front() {
+                if now.saturating_duration_since(*ts) > EARLY_PACKET_TTL {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !queue.is_empty()
+        });
+    }
+
+    fn buffer_early_packet(&mut self, tuple: AddrTuple, packet: Bytes) {
+        if self.closed {
+            return;
+        }
+        let now = StdInstant::now();
+        self.prune_expired_early_packets(now);
+        if !self.early_packets.contains_key(&tuple)
+            && self.early_packets.len() >= MAX_EARLY_PACKET_TUPLES
+            && let Some(oldest_key) = self
+                .early_packets
+                .iter()
+                .min_by_key(|(_, queue)| queue.front().map(|(ts, _)| *ts).unwrap_or(now))
+                .map(|(key, _)| key.clone())
+        {
+            self.early_packets.remove(&oldest_key);
+        }
+        let queue = self.early_packets.entry(tuple).or_default();
+        while queue.len() >= MAX_EARLY_PACKETS_PER_TUPLE {
+            queue.pop_front();
+        }
+        queue.push_back((now, packet));
+    }
+
+    fn take_early_packets(&mut self, tuple: &AddrTuple) -> Vec<Bytes> {
+        let now = StdInstant::now();
+        let Some(mut queue) = self.early_packets.remove(tuple) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(queue.len());
+        while let Some((ts, pkt)) = queue.pop_front() {
+            if now.saturating_duration_since(ts) <= EARLY_PACKET_TTL {
+                out.push(pkt);
+            }
+        }
+        out
+    }
 }
 
 struct Shared {
@@ -143,6 +200,7 @@ impl Shared {
         state.closed = true;
         let len = state.tuples.len();
         state.tuples.clear();
+        state.early_packets.clear();
         len
     }
 }
@@ -512,6 +570,11 @@ impl Stack {
             Some(0), // Initial ACK
             state,
         );
+        if state == State::Established {
+            for pkt in stack_state.take_early_packets(&tuple) {
+                let _ = incoming.try_send(pkt);
+            }
+        }
         assert!(stack_state.tuples.insert(tuple, incoming).is_none());
         Some(sock)
     }
@@ -570,17 +633,27 @@ impl Stack {
                                 // path below
                             } else {
                                 trace!("Cache miss, checking the shared tuples table for connection");
-                                let sender = {
-                                    let state = shared.state.read().unwrap();
-                                    state.tuples.get(&tuple).cloned()
-                                };
-
-                                if let Some(c) = sender {
+                                let mut state = shared.state.write().unwrap();
+                                if let Some(c) = state.tuples.get(&tuple).cloned() {
+                                    drop(state);
                                     trace!("Storing connection information into local tuples");
                                     tuples.insert(tuple, c.clone());
                                     if let Err(e) = c.send_async(buf).await {
                                         trace!("Error sending packet to connection: {:?}", e);
                                     }
+                                    continue;
+                                }
+
+                                if !tcp_packet.syn()
+                                    && !tcp_packet.rst()
+                                    && !tcp_packet.fin()
+                                    && !tcp_packet.payload().is_empty()
+                                {
+                                    trace!(
+                                        ?tuple,
+                                        "Buffering early fake_tcp payload before socket allocation"
+                                    );
+                                    state.buffer_early_packet(tuple, buf);
                                     continue;
                                 }
                             }
@@ -739,5 +812,91 @@ mod tests {
         assert!(new_socket.is_none());
 
         drop(socket);
+    }
+
+    #[tokio::test]
+    async fn early_payload_packets_are_buffered_until_established_socket_is_allocated() {
+        struct ScriptedTun {
+            rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Bytes>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Tun for ScriptedTun {
+            async fn recv(&self, packet: &mut BytesMut) -> Result<usize, io::Error> {
+                let Some(next) = self.rx.lock().await.recv().await else {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+                };
+                packet.extend_from_slice(&next);
+                Ok(next.len())
+            }
+
+            fn try_send(&self, _packet: &Bytes) -> Result<(), io::Error> {
+                Ok(())
+            }
+
+            fn driver_type(&self) -> &'static str {
+                "scripted"
+            }
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let tun = Arc::new(ScriptedTun {
+            rx: tokio::sync::Mutex::new(rx),
+        });
+        let stack = Stack::new(tun, None);
+
+        let local_addr: SocketAddr = "[2001:db8::1]:11013".parse().unwrap();
+        let remote_addr: SocketAddr = "[2001:db8::2]:42000".parse().unwrap();
+        let early_pkt = build_tcp_packet(
+            MacAddr::default(),
+            MacAddr::default(),
+            remote_addr,
+            local_addr,
+            100,
+            1,
+            TCP_FLAG_ACK,
+            Some(b"first-handshake"),
+        );
+        let syn_pkt = build_tcp_packet(
+            MacAddr::default(),
+            MacAddr::default(),
+            remote_addr,
+            local_addr,
+            99,
+            0,
+            TCP_FLAG_SYN,
+            None,
+        );
+        tx.send(syn_pkt).unwrap();
+        tx.send(early_pkt).unwrap();
+
+        let tuple = AddrTuple::new(local_addr, remote_addr);
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if stack
+                    .shared
+                    .state
+                    .read()
+                    .unwrap()
+                    .early_packets
+                    .contains_key(&tuple)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader_task should buffer early non-SYN payload packet");
+
+        let socket = stack
+            .try_alloc_established_socket(local_addr, remote_addr, State::Established)
+            .unwrap();
+        let mut buf = BytesMut::new();
+        let len = timeout(Duration::from_secs(1), socket.recv(&mut buf))
+            .await
+            .expect("buffered early packet should be delivered immediately")
+            .unwrap();
+        assert_eq!(&buf[..len], b"first-handshake");
     }
 }

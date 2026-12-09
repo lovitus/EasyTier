@@ -676,7 +676,7 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
         wait_direct_scheme_conn(
             &client,
             server.peer_id(),
-            "quic-hy2",
+            "txt-quic-hy2",
             Duration::from_secs(15),
         )
         .await;
@@ -751,7 +751,7 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
     wait_direct_scheme_conn(
         &srv_client,
         server.peer_id(),
-        "quic-hy2",
+        "srv-quic-hy2",
         Duration::from_secs(15),
     )
     .await;
@@ -797,7 +797,7 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
     wait_direct_scheme_conn(
         &srv_fallback_client,
         server.peer_id(),
-        "tcp",
+        "srv-tcp",
         Duration::from_secs(15),
     )
     .await;
@@ -843,7 +843,7 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
         wait_direct_scheme_conn(
             &compat_client,
             server.peer_id(),
-            "tcp",
+            "txt-tcp",
             Duration::from_secs(15),
         )
         .await;

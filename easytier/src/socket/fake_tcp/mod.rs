@@ -102,8 +102,8 @@ pub(crate) struct FakeTcpSocketListener {
     addr: url::Url,
     net_ns: NetNS,
     os_listener: Option<tokio::net::TcpListener>,
-    // interface_name -> fake tcp stack
-    stack_map: DashMap<String, Arc<stack::Stack>>,
+    // interface_name -> (bound local ip, fake tcp stack)
+    stack_map: DashMap<String, (IpAddr, Arc<stack::Stack>)>,
     // a cache from ip addr to interface name
     ip_to_ifname: IpToIfNameCache,
 }
@@ -169,26 +169,33 @@ impl FakeTcpSocketListener {
         }
     }
 
-    async fn get_stack(
+    async fn ensure_stack(
         &self,
-        accept_result: &AcceptResult,
+        interface_name: &str,
+        local_socket_addr: SocketAddr,
+        mac: Option<MacAddr>,
     ) -> Result<Arc<stack::Stack>, TunnelError> {
-        let local_socket_addr = accept_result.local_addr;
-
-        let interface_name = &accept_result.interface_name;
-
         if let Some(entry) = self.stack_map.get(interface_name) {
-            let stack = entry.clone();
+            let (bound_ip, stack) = entry.clone();
             drop(entry);
 
-            if !stack.is_closed() {
+            if bound_ip == local_socket_addr.ip() && !stack.is_closed() {
                 return Ok(stack);
             }
 
-            tracing::warn!(
-                interface_name,
-                "fake_tcp stack reader_task finished, recreating stack"
-            );
+            if stack.is_closed() {
+                tracing::warn!(
+                    interface_name,
+                    "fake_tcp stack reader_task finished, recreating stack"
+                );
+            } else {
+                tracing::debug!(
+                    interface_name,
+                    old_ip = %bound_ip,
+                    new_ip = %local_socket_addr.ip(),
+                    "recreating fake_tcp stack for new local IP"
+                );
+            }
             self.stack_map.remove(interface_name);
         }
 
@@ -204,11 +211,73 @@ impl FakeTcpSocketListener {
             "create new stack with interface_name: {:?}",
             interface_name
         );
-        let stack = Arc::new(stack::Stack::new(tun, accept_result.mac));
-        self.stack_map
-            .insert(interface_name.to_string(), stack.clone());
+        let stack = Arc::new(stack::Stack::new(tun, mac));
+        self.stack_map.insert(
+            interface_name.to_string(),
+            (local_socket_addr.ip(), stack.clone()),
+        );
 
         Ok(stack)
+    }
+
+    async fn get_stack(
+        &self,
+        accept_result: &AcceptResult,
+    ) -> Result<Arc<stack::Stack>, TunnelError> {
+        self.ensure_stack(
+            &accept_result.interface_name,
+            accept_result.local_addr,
+            accept_result.mac,
+        )
+        .await
+    }
+
+    async fn prewarm_stack(&self, actual_addr: SocketAddr) {
+        if !actual_addr.ip().is_unspecified() {
+            let if_info = self
+                .net_ns
+                .run(|| self.ip_to_ifname.get_ifname(&actual_addr.ip()));
+            if let Some((interface_name, mac)) = if_info
+                && let Err(error) = self.ensure_stack(&interface_name, actual_addr, mac).await
+            {
+                tracing::debug!(?error, %actual_addr, interface_name, "faketcp prewarm failed");
+            }
+            return;
+        }
+
+        let targets = self.net_ns.run(|| {
+            self.ip_to_ifname.reload_ip_to_ifname();
+            let Ok(interfaces) = network_interface::NetworkInterface::show() else {
+                return Vec::new();
+            };
+            let want_v4 = actual_addr.is_ipv4();
+            let mut per_iface = Vec::new();
+            for iface in interfaces {
+                let mac = iface.mac_addr.as_deref().and_then(parse_mac_addr);
+                let mut candidates: Vec<IpAddr> = iface
+                    .addr
+                    .iter()
+                    .map(|addr| addr.ip())
+                    .filter(|ip| ip.is_ipv4() == want_v4)
+                    .collect();
+                // Prefer non-link-local addresses on each interface so the BPF filter
+                // binds to the routable interface address rather than fe80:: / 169.254.x.x.
+                candidates.sort_by_key(|ip| match ip {
+                    IpAddr::V4(v4) => v4.is_link_local(),
+                    IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+                });
+                if let Some(ip) = candidates.into_iter().next() {
+                    per_iface.push((iface.name, SocketAddr::new(ip, actual_addr.port()), mac));
+                }
+            }
+            per_iface
+        });
+
+        for (interface_name, local_addr, mac) in targets {
+            if let Err(error) = self.ensure_stack(&interface_name, local_addr, mac).await {
+                tracing::debug!(?error, %local_addr, interface_name, "faketcp prewarm failed");
+            }
+        }
     }
 }
 
@@ -406,6 +475,7 @@ impl FakeTcpSocketListener {
         let _ = self.addr.set_port(Some(actual_addr.port()));
         tracing::info!(port = actual_addr.port(), %actual_addr, "FakeTcpSocketListener listening");
         self.os_listener = Some(os_listener);
+        self.prewarm_stack(actual_addr).await;
         Ok(())
     }
 }
