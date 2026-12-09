@@ -27,7 +27,7 @@ use crate::{
 const ORDINARY_QUEUE_CAPACITY: usize = 32;
 pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
 pub const L4MUX_DATA_MAX_SLOTS: usize = 64;
-pub const L4MUX_CTRL_SLOTS: usize = 32;
+pub const L4MUX_CTRL_SLOTS: usize = 128;
 const L4MUX_MSG_TYPE_DATA: u8 = 0x03;
 
 struct QueuedPacket {

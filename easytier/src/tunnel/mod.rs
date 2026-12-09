@@ -301,4 +301,36 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn try_expand_default_listeners_handles_ipv4_and_ipv6_wildcards_across_postures() {
+        let v4_stealth = try_expand_default_listeners(
+            "0.0.0.0:11010".parse().unwrap(),
+            &TransportPriority::auto(),
+        )
+        .unwrap();
+        assert_eq!(v4_stealth, vec!["quic-hy2://0.0.0.0:11014"]);
+
+        let v6_stealth =
+            try_expand_default_listeners("[::]:11010".parse().unwrap(), &TransportPriority::auto())
+                .unwrap();
+        assert_eq!(v6_stealth, vec!["quic-hy2://[::]:11014"]);
+
+        let v4_compat = try_expand_default_listeners(
+            "0.0.0.0:11010".parse().unwrap(),
+            &TransportPriority::compatibility_first(),
+        )
+        .unwrap();
+        let v6_compat = try_expand_default_listeners(
+            "[::]:11010".parse().unwrap(),
+            &TransportPriority::compatibility_first(),
+        )
+        .unwrap();
+        assert!(v4_compat.contains(&"tcp://0.0.0.0:11010".to_owned()));
+        assert!(v4_compat.contains(&"udp://0.0.0.0:11010".to_owned()));
+        assert!(v4_compat.contains(&"quic-hy2://0.0.0.0:11014".to_owned()));
+        assert!(v6_compat.contains(&"tcp://[::]:11010".to_owned()));
+        assert!(v6_compat.contains(&"udp://[::]:11010".to_owned()));
+        assert!(v6_compat.contains(&"quic-hy2://[::]:11014".to_owned()));
+    }
 }

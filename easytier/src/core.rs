@@ -9,9 +9,12 @@ use crate::{
             load_toml_config_from_str_with_source, parse_mapped_listener_urls,
         },
         constants::EASYTIER_VERSION,
+        global_ctx::GlobalCtxEvent,
         log,
     },
-    instance::factory::{NativeInstanceManager, native_cli_instance_manager},
+    instance::factory::{
+        NativeInstanceManager, native_cli_instance_manager, subscribe_native_instance_event,
+    },
     proto::common::{CompressionAlgoPb, Flags, FlagsPatch, SecureModeConfig},
     rpc_service::ApiRpcServer,
     utils::panic::setup_panic_handler,
@@ -35,6 +38,7 @@ use rust_i18n::t;
 use serde_json::{Value, json};
 use std::str::FromStr;
 use std::{
+    collections::HashSet,
     fmt::Write as _,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -42,6 +46,8 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 use tokio::io::AsyncReadExt;
+use tokio::sync::Notify;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::tunnel::{IpScheme, try_expand_default_listeners};
 #[cfg(feature = "jemalloc-prof")]
@@ -367,9 +373,10 @@ struct NetworkOptions {
     #[arg(
         long,
         env = "ET_SOCKS5",
+        value_parser = parse_socks5_cli_arg,
         help = t!("core_clap.socks5").to_string()
     )]
-    socks5: Option<u16>,
+    socks5: Option<String>,
 
     #[arg(
         long,
@@ -924,12 +931,11 @@ impl NetworkOptions {
         }
 
         #[cfg(feature = "socks5")]
-        if let Some(socks5_proxy) = self.socks5 {
-            cfg.set_socks5_portal(Some(
-                format!("socks5://0.0.0.0:{}", socks5_proxy)
-                    .parse()
-                    .unwrap(),
-            ));
+        if let Some(socks5_proxy) = &self.socks5 {
+            let prefer_ipv6_bind = (cfg.get_ipv6().is_some() || cfg.get_dhcpv6())
+                && cfg.get_ipv4().is_none()
+                && !cfg.get_dhcp();
+            cfg.set_socks5_portal(Some(parse_socks5_portal(socks5_proxy, prefer_ipv6_bind)?));
         }
 
         for port_forward in self.port_forward.iter() {
@@ -1495,6 +1501,11 @@ async fn run_with_manager(
         }
     };
 
+    let _bootstrap_persister = cli
+        .state_dir
+        .clone()
+        .map(|state_dir| spawn_bootstrap_snapshot_persister(manager.clone(), state_dir));
+
     tokio::select! {
         _ = manager.wait() => {
             let infos = manager.collect_network_infos().await?;
@@ -1646,6 +1657,149 @@ pub async fn main() -> ExitCode {
     set_prof_active(false);
 
     ExitCode::from(ret_code)
+}
+
+fn watch_bootstrap_instances(
+    manager: &NativeInstanceManager,
+    watched: &mut HashSet<uuid::Uuid>,
+    watcher_tasks: &mut tokio::task::JoinSet<()>,
+    change_notify: &Arc<Notify>,
+) {
+    for instance in manager.instances() {
+        let instance_id = instance.instance_id();
+        if !watched.insert(instance_id) {
+            continue;
+        }
+        let Some(mut events) = subscribe_native_instance_event(&instance) else {
+            continue;
+        };
+        let notify = change_notify.clone();
+        watcher_tasks.spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(
+                        GlobalCtxEvent::PeerAdded(_)
+                        | GlobalCtxEvent::PeerRemoved(_)
+                        | GlobalCtxEvent::PeerConnAdded(_)
+                        | GlobalCtxEvent::PeerConnRemoved(_),
+                    ) => {
+                        notify.notify_one();
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        notify.notify_one();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+}
+
+fn spawn_bootstrap_snapshot_persister(
+    manager: Arc<NativeInstanceManager>,
+    state_dir: PathBuf,
+) -> AbortOnDropHandle<()> {
+    const BOOTSTRAP_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+    const BOOTSTRAP_PERSIST_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        let change_notify = Arc::new(Notify::new());
+        let mut watched = HashSet::new();
+        let mut watcher_tasks = tokio::task::JoinSet::new();
+        watch_bootstrap_instances(&manager, &mut watched, &mut watcher_tasks, &change_notify);
+
+        let mut periodic = tokio::time::interval(BOOTSTRAP_PERSIST_INTERVAL);
+        periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        periodic.tick().await;
+
+        let mut debounce_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            let debounce_sleep = async {
+                match debounce_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                _ = periodic.tick() => {
+                    debounce_deadline = None;
+                    watch_bootstrap_instances(
+                        &manager,
+                        &mut watched,
+                        &mut watcher_tasks,
+                        &change_notify,
+                    );
+                    for instance in manager.instances() {
+                        crate::instance::host::persist_instance_bootstrap_peers(
+                            &instance,
+                            &state_dir,
+                        );
+                    }
+                }
+                _ = debounce_sleep => {
+                    debounce_deadline = None;
+                    watch_bootstrap_instances(
+                        &manager,
+                        &mut watched,
+                        &mut watcher_tasks,
+                        &change_notify,
+                    );
+                    for instance in manager.instances() {
+                        crate::instance::host::persist_instance_bootstrap_peers(
+                            &instance,
+                            &state_dir,
+                        );
+                    }
+                }
+                _ = change_notify.notified() => {
+                    if debounce_deadline.is_none() {
+                        debounce_deadline =
+                            Some(tokio::time::Instant::now() + BOOTSTRAP_PERSIST_DEBOUNCE);
+                    }
+                }
+            }
+        }
+    }))
+}
+
+#[cfg(feature = "socks5")]
+fn parse_socks5_cli_arg(value: &str) -> Result<String, String> {
+    parse_socks5_portal(value, false)
+        .map(|_| value.to_owned())
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[cfg(feature = "socks5")]
+fn parse_socks5_portal(raw: &str, prefer_ipv6_bind: bool) -> anyhow::Result<url::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("socks5 portal address cannot be empty");
+    }
+    if let Ok(port) = trimmed.parse::<u16>() {
+        let host = if prefer_ipv6_bind { "[::]" } else { "0.0.0.0" };
+        return Ok(url::Url::parse(&format!("socks5://{host}:{port}"))?);
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(url::Url::parse(&format!("socks5://{addr}"))?);
+    }
+    let url = url::Url::parse(trimmed)
+        .with_context(|| format!("invalid socks5 portal address: {trimmed}"))?;
+    if !url.scheme().eq_ignore_ascii_case("socks5") {
+        anyhow::bail!("socks5 portal URL must use socks5:// scheme: {trimmed}");
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("socks5 portal URL missing host: {trimmed}"))?;
+    let port = url
+        .port()
+        .ok_or_else(|| anyhow::anyhow!("socks5 portal URL missing port: {trimmed}"))?;
+    let _: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .with_context(|| format!("invalid socks5 bind socket address in {trimmed}"))?;
+    Ok(url)
 }
 
 fn validate_stealth_cert_key_files(flags: &Flags) -> anyhow::Result<()> {
@@ -2692,5 +2846,70 @@ virtual_ip = "10.144.144.9/24"
             ..Flags::default()
         };
         assert!(validate_stealth_cert_key_files(&bad_flags).is_err());
+    }
+
+    #[cfg(feature = "socks5")]
+    #[test]
+    fn socks5_cli_supports_bare_port_ipv6_selection_and_explicit_addresses() {
+        // Default / IPv4-only / dual-stack bare port binds 0.0.0.0:<port>.
+        for extra_args in [
+            vec![],
+            vec!["--ipv4", "10.0.0.1/24"],
+            vec!["--ipv6", "fd00::1/64", "--ipv4", "10.0.0.1/24"],
+            vec!["--ipv6", "fd00::1/64", "--dhcp"],
+        ] {
+            let mut argv = vec!["easytier-core", "--socks5", "1080"];
+            argv.extend(extra_args);
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let cfg = TomlConfigLoader::default();
+            cli.network_options.merge_into(&cfg).unwrap();
+            assert_eq!(
+                cfg.get_socks5_portal().unwrap().as_str(),
+                "socks5://0.0.0.0:1080"
+            );
+        }
+
+        // IPv6-only (--ipv6 or --dhcpv6 without ipv4/dhcp) bare port binds [::]:<port>.
+        for extra_args in [vec!["--ipv6", "fd00::1/64"], vec!["--dhcpv6"]] {
+            let mut argv = vec!["easytier-core", "--socks5", "1080"];
+            argv.extend(extra_args);
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let cfg = TomlConfigLoader::default();
+            cli.network_options.merge_into(&cfg).unwrap();
+            assert_eq!(
+                cfg.get_socks5_portal().unwrap().as_str(),
+                "socks5://[::]:1080"
+            );
+        }
+
+        // Explicit <ip>:<port> and socks5://... preserve host & auth regardless of IPv4/IPv6 flags.
+        for (input, expected) in [
+            ("127.0.0.1:1080", "socks5://127.0.0.1:1080"),
+            ("[::1]:1080", "socks5://[::1]:1080"),
+            ("[::]:1080", "socks5://[::]:1080"),
+            ("socks5://[::]:1080", "socks5://[::]:1080"),
+            (
+                "socks5://alice:secret@[::1]:1080",
+                "socks5://alice:secret@[::1]:1080",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["easytier-core", "--socks5", input]).unwrap();
+            let cfg = TomlConfigLoader::default();
+            cli.network_options.merge_into(&cfg).unwrap();
+            assert_eq!(cfg.get_socks5_portal().unwrap().as_str(), expected);
+        }
+
+        for invalid in [
+            "",
+            "99999",
+            "abc",
+            "http://127.0.0.1:1080",
+            "socks5://[::1]",
+        ] {
+            assert!(
+                Cli::try_parse_from(["easytier-core", "--socks5", invalid]).is_err(),
+                "invalid --socks5 value {invalid:?} must be rejected"
+            );
+        }
     }
 }

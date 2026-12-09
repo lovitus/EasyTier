@@ -176,18 +176,21 @@ pub(crate) enum TransportListenerConfig {
     Ring {
         url: Url,
         must_succeed: bool,
+        wildcard_group: Option<u32>,
     },
     Tcp {
         url: Url,
         options: TcpListenOptions,
         max_pending_upgrades: Option<std::num::NonZeroUsize>,
         must_succeed: bool,
+        wildcard_group: Option<u32>,
     },
     Udp {
         url: Url,
         request: UdpSessionListenRequest,
         accept_kind: UdpSessionAcceptKind,
         must_succeed: bool,
+        wildcard_group: Option<u32>,
     },
 }
 
@@ -197,6 +200,14 @@ impl TransportListenerConfig {
             Self::Ring { must_succeed, .. }
             | Self::Tcp { must_succeed, .. }
             | Self::Udp { must_succeed, .. } => *must_succeed,
+        }
+    }
+
+    pub(crate) fn wildcard_group(&self) -> Option<u32> {
+        match self {
+            Self::Ring { wildcard_group, .. }
+            | Self::Tcp { wildcard_group, .. }
+            | Self::Udp { wildcard_group, .. } => *wildcard_group,
         }
     }
 
@@ -612,17 +623,21 @@ where
 
         for config in configs {
             let must_succeed = config.must_succeed();
+            let wildcard_group = config.wildcard_group();
             match config {
                 TransportListenerConfig::Ring { url, .. } => {
                     let ring_registry = ring_registry.clone();
-                    manager.add_listener(
-                        move || {
-                            Box::new(RingTransportListener::new(
-                                url.clone(),
-                                ring_registry.clone(),
-                            ))
-                        },
-                        must_succeed,
+                    manager.add_factory(
+                        ListenerFactory::new(
+                            move || {
+                                Box::new(RingTransportListener::new(
+                                    url.clone(),
+                                    ring_registry.clone(),
+                                ))
+                            },
+                            must_succeed,
+                        )
+                        .with_wildcard_group(wildcard_group),
                     );
                 }
                 TransportListenerConfig::Tcp {
@@ -633,17 +648,20 @@ where
                 } => {
                     let host = host.clone();
                     let dns = dns.clone();
-                    manager.add_listener(
-                        move || {
-                            Box::new(TcpTransportListener::new(
-                                url.clone(),
-                                options.clone(),
-                                max_pending_upgrades,
-                                host.clone(),
-                                dns.clone(),
-                            ))
-                        },
-                        must_succeed,
+                    manager.add_factory(
+                        ListenerFactory::new(
+                            move || {
+                                Box::new(TcpTransportListener::new(
+                                    url.clone(),
+                                    options.clone(),
+                                    max_pending_upgrades,
+                                    host.clone(),
+                                    dns.clone(),
+                                ))
+                            },
+                            must_succeed,
+                        )
+                        .with_wildcard_group(wildcard_group),
                     );
                 }
                 TransportListenerConfig::Udp {
@@ -654,17 +672,20 @@ where
                 } => {
                     let host = host.clone();
                     let dns = dns.clone();
-                    manager.add_listener(
-                        move || {
-                            Box::new(UdpTransportListener::new(
-                                url.clone(),
-                                request.clone(),
-                                accept_kind,
-                                host.clone(),
-                                dns.clone(),
-                            ))
-                        },
-                        must_succeed,
+                    manager.add_factory(
+                        ListenerFactory::new(
+                            move || {
+                                Box::new(UdpTransportListener::new(
+                                    url.clone(),
+                                    request.clone(),
+                                    accept_kind,
+                                    host.clone(),
+                                    dns.clone(),
+                                ))
+                            },
+                            must_succeed,
+                        )
+                        .with_wildcard_group(wildcard_group),
                     );
                 }
             }
@@ -1505,6 +1526,7 @@ mod tests {
                     options: TcpListenOptions::manual_connect("127.0.0.1:0".parse().unwrap()),
                     max_pending_upgrades: None,
                     must_succeed: true,
+                    wildcard_group: None,
                 },
                 TransportListenerConfig::Udp {
                     url: "udp://127.0.0.1:0".parse().unwrap(),
@@ -1513,6 +1535,7 @@ mod tests {
                     )),
                     accept_kind: UdpSessionAcceptKind::EasyTierMux,
                     must_succeed: true,
+                    wildcard_group: None,
                 },
                 TransportListenerConfig::Udp {
                     url: "wg://127.0.0.1:0".parse().unwrap(),
@@ -1521,6 +1544,7 @@ mod tests {
                     )),
                     accept_kind: UdpSessionAcceptKind::Classified(UdpSessionProtocol::WireGuard),
                     must_succeed: true,
+                    wildcard_group: None,
                 },
             ],
             Vec::new(),

@@ -15,7 +15,7 @@
 
 use std::{
     any::Any,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -456,26 +456,43 @@ where
         cidr::Ipv4Inet::new(address, prefix.prefix_len).ok()
     }
 
-    pub(crate) fn is_local_virtual_ip(&self, ip: IpAddr) -> bool {
-        Self::runtime_ipv4(&self.runtime_config)
-            .is_some_and(|inet| IpAddr::V4(inet.address()) == ip)
+    fn runtime_ipv6(runtime_config: &CoreRuntimeConfigStore) -> Option<cidr::Ipv6Inet> {
+        let prefix = runtime_config
+            .snapshot()
+            .peer
+            .runtime
+            .core
+            .routes
+            .ipv6
+            .clone()?;
+        let IpAddr::V6(address) = prefix.address else {
+            return None;
+        };
+        cidr::Ipv6Inet::new(address, prefix.prefix_len).ok()
     }
 
-    pub(crate) async fn has_overlay_udp_route(&self, dst_ip: Ipv4Addr) -> bool {
+    pub(crate) fn is_local_virtual_ip(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                Self::runtime_ipv4(&self.runtime_config).is_some_and(|inet| inet.address() == v4)
+            }
+            IpAddr::V6(v6) => {
+                Self::runtime_ipv6(&self.runtime_config).is_some_and(|inet| inet.address() == v6)
+            }
+        }
+    }
+
+    pub(crate) async fn has_overlay_udp_route(&self, dst_ip: IpAddr) -> bool {
         if self.runtime_guard.is_closed() {
             return false;
         }
-        if self.is_local_virtual_ip(IpAddr::V4(dst_ip)) {
+        if self.is_local_virtual_ip(dst_ip) {
             return true;
         }
         let Some(peer_manager) = self.peer_manager.upgrade() else {
             return false;
         };
-        !peer_manager
-            .get_msg_dst_peer(&IpAddr::V4(dst_ip))
-            .await
-            .0
-            .is_empty()
+        !peer_manager.get_msg_dst_peer(&dst_ip).await.0.is_empty()
     }
 
     async fn run_net_update_task(self: &Arc<Self>) {
@@ -683,16 +700,10 @@ where
         dst_addr: SocketAddr,
         options: DataPlaneTcpConnectOptions,
     ) -> DataPlaneResult<(DataPlaneTcpRouteInput, bool)> {
-        let IpAddr::V4(dst_ip) = dst_addr.ip() else {
-            return Err(DataPlaneError::new(
-                DataPlaneErrorKind::AddressFamilyUnsupported,
-                "the EasyTier data plane currently supports IPv4 destinations only",
-            ));
-        };
         self.runtime_guard.ensure_open()?;
-        let local_virtual_ip = Self::runtime_ipv4(&self.runtime_config).map(|inet| inet.address());
-        let local_virtual_destination = local_virtual_ip == Some(dst_ip);
-        let local_endpoint = local_virtual_destination
+        let local_virtual_destination = self.is_local_virtual_ip(dst_addr.ip());
+        let local_endpoint = dst_addr.is_ipv4()
+            && local_virtual_destination
             && self.entries.contains_key(&FlowKey {
                 src: dst_addr,
                 dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -719,7 +730,7 @@ where
 
         let prefer_wrapped = options.transport == DataPlaneTransportPreference::PreferKcp;
         let transport_proxy = self.transport_proxy.as_ref().and_then(Weak::upgrade);
-        let kcp_ready = if prefer_wrapped && overlay_destination {
+        let kcp_ready = if prefer_wrapped && overlay_destination && dst_addr.is_ipv4() {
             match &transport_proxy {
                 Some(proxy) => {
                     options
@@ -748,7 +759,11 @@ where
         } else {
             false
         };
-        let quic_ready = if prefer_wrapped && overlay_destination && !(kcp_ready && kcp_allowed) {
+        let quic_ready = if prefer_wrapped
+            && overlay_destination
+            && dst_addr.is_ipv4()
+            && !(kcp_ready && kcp_allowed)
+        {
             match &transport_proxy {
                 Some(proxy) => {
                     options
@@ -935,10 +950,17 @@ where
     ) -> DataPlaneResult<DataPlaneTcpStream> {
         self.runtime_guard.ensure_open()?;
         let remaining = options.deadline.remaining()?;
-        let allow_fast_fallback = remaining.is_none_or(|d| d > L4_MUX_FAST_FALLBACK_BUDGET);
-        let src_ip = Self::runtime_ipv4(&self.runtime_config)
-            .map(|inet| IpAddr::V4(inet.address()))
-            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let allow_fast_fallback = !self.l4_mux.is_peer_confirmed(target_peer_id)
+            && remaining.is_none_or(|d| d > L4_MUX_FAST_FALLBACK_BUDGET);
+        let src_ip = if dst_addr.is_ipv6() {
+            Self::runtime_ipv6(&self.runtime_config)
+                .map(|inet| IpAddr::V6(inet.address()))
+                .unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+        } else {
+            Self::runtime_ipv4(&self.runtime_config)
+                .map(|inet| IpAddr::V4(inet.address()))
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        };
         let src_port = options.source_hint.map(|s| s.port()).unwrap_or(0);
         let src_addr = SocketAddr::new(src_ip, src_port);
 
@@ -983,6 +1005,16 @@ where
                 reason,
                 cache_backoff,
             }) => {
+                if dst_addr.is_ipv6() {
+                    self.l4_mux
+                        .record_peer_fallback_backoff(target_peer_id, cache_backoff);
+                    return Err(DataPlaneError::new(
+                        DataPlaneErrorKind::AddressFamilyUnsupported,
+                        format!(
+                            "IPv6 data-plane TCP requires an L4Mux-capable direct peer ({reason})"
+                        ),
+                    ));
+                }
                 tracing::debug!(
                     target_peer_id,
                     ?dst_addr,
@@ -1027,6 +1059,12 @@ where
         let route = match route_input.select() {
             Ok(route) => route,
             Err(error) if error.kind() == DataPlaneErrorKind::PathNotReady => {
+                if dst_addr.is_ipv6() {
+                    return Err(DataPlaneError::new(
+                        DataPlaneErrorKind::AddressFamilyUnsupported,
+                        "IPv6 data-plane TCP requires a local virtual IP or L4Mux-capable direct peer",
+                    ));
+                }
                 let data_plane_ref = self.acquire_data_plane_ref()?;
                 let _ = self.wait_data_plane_net(options.deadline).await?;
                 route_input.smoltcp_ready = true;
@@ -1066,11 +1104,13 @@ where
                     .await
             }
             DataPlaneTcpRoute::LocalHost => {
-                self.connect_host_tcp(
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dst_addr.port()),
-                    options,
-                )
-                .await
+                let localhost = if dst_addr.is_ipv6() {
+                    IpAddr::V6(Ipv6Addr::LOCALHOST)
+                } else {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                };
+                self.connect_host_tcp(SocketAddr::new(localhost, dst_addr.port()), options)
+                    .await
             }
             DataPlaneTcpRoute::L4Mux { target_peer_id } => {
                 self.connect_l4_mux_tcp(
@@ -1229,6 +1269,56 @@ where
         deadline: DataPlaneDeadline,
     ) -> DataPlaneResult<DataPlaneUdpSocket> {
         let data_plane_ref = self.acquire_data_plane_ref()?;
+        if Self::runtime_ipv4(&self.runtime_config).is_none()
+            && let Some(ipv6_inet) = Self::runtime_ipv6(&self.runtime_config)
+        {
+            let generation = self.runtime_guard.clone();
+            let try_register = |port| {
+                let local_addr = SocketAddr::new(ipv6_inet.address().into(), port);
+                FlowLease::try_register(
+                    self.entries.clone(),
+                    FlowKey::udp_bind(local_addr),
+                    FlowData::Udp,
+                )
+                .map(|flow| (local_addr, flow))
+            };
+            let (local_addr, bind_flow) = if local_port != 0 {
+                generation.ensure_open()?;
+                deadline.remaining()?;
+                try_register(local_port).ok_or_else(|| {
+                    DataPlaneError::new(
+                        DataPlaneErrorKind::AddressInUse,
+                        format!("data-plane UDP port {local_port} is already bound"),
+                    )
+                })?
+            } else {
+                let mut binding = None;
+                for port in self.entries.ephemeral_ports() {
+                    generation.ensure_open()?;
+                    deadline.remaining()?;
+                    binding = try_register(port);
+                    if binding.is_some() {
+                        break;
+                    }
+                }
+                binding.ok_or_else(|| {
+                    DataPlaneError::new(
+                        DataPlaneErrorKind::ResourceLimit,
+                        "no free data-plane UDP ports",
+                    )
+                })?
+            };
+            let l4_mux = Some(self.l4_mux.bind_udp_socket(local_addr));
+            return Ok(DataPlaneUdpSocket {
+                socket: None,
+                l4_mux,
+                _bind_flow: bind_flow,
+                local_addr,
+                _data_plane_lease: data_plane_ref,
+                generation,
+            });
+        }
+
         let (ipv4_addr, smoltcp_net, generation) = self.wait_data_plane_net(deadline).await?;
 
         // The bound endpoint is also the port lease. Reserve it before creating
@@ -1273,7 +1363,7 @@ where
             .await?;
         generation.ensure_open()?;
         let local_addr = smol.local_addr().map_err(DataPlaneError::from)?;
-        let socket = Arc::new(DataPlaneUdpIo(smol));
+        let socket = Some(Arc::new(DataPlaneUdpIo(smol)));
         let l4_mux = Some(self.l4_mux.bind_udp_socket(local_addr));
 
         Ok(DataPlaneUdpSocket {

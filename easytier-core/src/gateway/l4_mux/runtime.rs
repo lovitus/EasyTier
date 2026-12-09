@@ -202,6 +202,7 @@ pub(crate) trait L4MuxPeerPort: L4MuxTransport {
     fn my_peer_id(&self) -> Option<PeerId>;
     fn is_exit_node_enabled(&self) -> bool;
     fn local_ipv4(&self) -> Option<cidr::Ipv4Inet>;
+    fn local_ipv6(&self) -> Option<cidr::Ipv6Inet>;
     fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool;
     fn feature_flags(&self) -> Option<PeerFeatureFlag>;
     fn peer_has_reliable_direct_conn(&self, peer_id: PeerId) -> bool;
@@ -274,6 +275,10 @@ impl L4MuxPeerPort for PeerManagerL4MuxPort {
 
     fn local_ipv4(&self) -> Option<cidr::Ipv4Inet> {
         self.peer_manager.upgrade().and_then(|pm| pm.local_ipv4())
+    }
+
+    fn local_ipv6(&self) -> Option<cidr::Ipv6Inet> {
+        self.peer_manager.upgrade().and_then(|pm| pm.local_ipv6())
     }
 
     fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool {
@@ -740,6 +745,10 @@ where
 
     pub(crate) fn is_no_tun(&self) -> bool {
         self.runtime_config.snapshot().services.proxy.no_tun
+    }
+
+    pub(crate) fn is_peer_confirmed(&self, peer_id: PeerId) -> bool {
+        self.confirmed_peers.contains(&peer_id)
     }
 
     pub(crate) fn is_peer_in_fallback_backoff(&self, peer_id: PeerId) -> bool {
@@ -2166,7 +2175,10 @@ where
                 .map(|inet| IpAddr::V4(inet.address()))
                 .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         } else {
-            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            self.peer_port
+                .local_ipv6()
+                .map(|inet| IpAddr::V6(inet.address()))
+                .unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
         };
         let my_peer_id = self.peer_port.my_peer_id();
         if !self.peer_port.check_l4_mux_acl(
@@ -2431,6 +2443,10 @@ mod tests {
 
         fn local_ipv4(&self) -> Option<cidr::Ipv4Inet> {
             cidr::Ipv4Inet::new(self.local_v4, 24).ok()
+        }
+
+        fn local_ipv6(&self) -> Option<cidr::Ipv6Inet> {
+            None
         }
 
         fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool {
@@ -3088,7 +3104,8 @@ mod tests {
         struct RoutedUdpPeerPort {
             my_id: PeerId,
             local_v4: Ipv4Addr,
-            dst_ip: Ipv4Addr,
+            local_v6: Option<Ipv6Addr>,
+            dst_ip: IpAddr,
             dst_peer: PeerId,
             tx: mpsc::UnboundedSender<(PeerId, bool, bool, ZCPacket)>,
         }
@@ -3130,8 +3147,13 @@ mod tests {
             fn local_ipv4(&self) -> Option<cidr::Ipv4Inet> {
                 cidr::Ipv4Inet::new(self.local_v4, 24).ok()
             }
+            fn local_ipv6(&self) -> Option<cidr::Ipv6Inet> {
+                self.local_v6
+                    .and_then(|v6| cidr::Ipv6Inet::new(v6, 64).ok())
+            }
             fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool {
                 *ip == IpAddr::V4(self.local_v4)
+                    || self.local_v6.is_some_and(|v6| *ip == IpAddr::V6(v6))
             }
             fn feature_flags(&self) -> Option<PeerFeatureFlag> {
                 Some(PeerFeatureFlag {
@@ -3149,7 +3171,7 @@ mod tests {
                 peer_id == self.dst_peer
             }
             async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
-                if *addr == IpAddr::V4(self.dst_ip) {
+                if *addr == self.dst_ip {
                     (vec![self.dst_peer], false)
                 } else {
                     (Vec::new(), false)
@@ -3185,14 +3207,16 @@ mod tests {
         let port_a: Arc<dyn L4MuxPeerPort> = Arc::new(RoutedUdpPeerPort {
             my_id: 1,
             local_v4: Ipv4Addr::new(10, 144, 144, 1),
-            dst_ip: Ipv4Addr::new(10, 144, 144, 2),
+            local_v6: Some("fd00::1".parse().unwrap()),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 144, 144, 2)),
             dst_peer: 2,
             tx: tx_a,
         });
         let port_b: Arc<dyn L4MuxPeerPort> = Arc::new(RoutedUdpPeerPort {
             my_id: 2,
             local_v4: Ipv4Addr::new(10, 144, 144, 2),
-            dst_ip: Ipv4Addr::new(10, 144, 144, 1),
+            local_v6: Some("fd00::2".parse().unwrap()),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 144, 144, 1)),
             dst_peer: 1,
             tx: tx_b,
         });
@@ -3265,6 +3289,66 @@ mod tests {
             assert_eq!(reply_from, "10.144.144.2:7000".parse().unwrap());
             assert_eq!(reply_bytes.as_ref(), payload.as_slice());
         }
+
+        // Verify IPv6 try_send_udp uses local_ipv6() instead of ::.
+        let (tx_v6_a, mut rx_v6_a) = mpsc::unbounded_channel();
+        let (tx_v6_b, _rx_v6_b) = mpsc::unbounded_channel();
+        let port_v6_a: Arc<dyn L4MuxPeerPort> = Arc::new(RoutedUdpPeerPort {
+            my_id: 1,
+            local_v4: Ipv4Addr::new(10, 144, 144, 1),
+            local_v6: Some("fd00::1".parse().unwrap()),
+            dst_ip: "fd00::2".parse().unwrap(),
+            dst_peer: 2,
+            tx: tx_v6_a,
+        });
+        let port_v6_b: Arc<dyn L4MuxPeerPort> = Arc::new(RoutedUdpPeerPort {
+            my_id: 2,
+            local_v4: Ipv4Addr::new(10, 144, 144, 2),
+            local_v6: Some("fd00::2".parse().unwrap()),
+            dst_ip: "fd00::1".parse().unwrap(),
+            dst_peer: 1,
+            tx: tx_v6_b,
+        });
+        let cfg_v6 = CoreRuntimeConfigStore::new(
+            CoreRuntimeConfig::default(),
+            Arc::new(PeerRuntimeSnapshot::default()),
+        );
+        let rt_v6_a = L4MuxRuntime::new_with_parts(
+            cfg_v6.clone(),
+            port_v6_a,
+            Arc::new(RecordingHost::new()),
+            SocketContext::default(),
+            Arc::new(ProxyCidrTable::default()),
+            false,
+            Arc::new(DenyPortPolicy(0)),
+            None,
+        );
+        let rt_v6_b = L4MuxRuntime::new_with_parts(
+            cfg_v6,
+            port_v6_b,
+            Arc::new(RecordingHost::new()),
+            SocketContext::default(),
+            Arc::new(ProxyCidrTable::default()),
+            false,
+            Arc::new(DenyPortPolicy(0)),
+            None,
+        );
+        let sock_v6_a = rt_v6_a.bind_udp_socket("[fd00::1]:49152".parse().unwrap());
+        let sock_v6_b = rt_v6_b.bind_udp_socket("[fd00::2]:7001".parse().unwrap());
+        assert_eq!(
+            sock_v6_a
+                .try_send_to(b"hello-v6", "[fd00::2]:7001".parse().unwrap())
+                .await
+                .unwrap(),
+            Some(8)
+        );
+        let (_, _, _, pkt_v6) = rx_v6_a.try_recv().unwrap();
+        rt_v6_b
+            .handle_udp_packet(1, false, pkt_v6.payload_bytes().freeze())
+            .await;
+        let (recv_v6, from_v6) = sock_v6_b.recv().await.unwrap();
+        assert_eq!(recv_v6.as_ref(), b"hello-v6");
+        assert_eq!(from_v6, "[fd00::1]:49152".parse().unwrap());
     }
 
     #[tokio::test]

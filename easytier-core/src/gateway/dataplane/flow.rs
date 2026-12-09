@@ -1,10 +1,10 @@
 //! Shared data-plane flow registration and ownership.
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU16, AtomicUsize, Ordering},
     },
 };
 
@@ -28,13 +28,21 @@ pub(crate) struct FlowKey {
 
 impl FlowKey {
     pub(super) fn udp_bind(local_addr: SocketAddr) -> Self {
+        let dst = if local_addr.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        };
         Self {
             src: local_addr,
-            dst: SocketAddr::from(([0, 0, 0, 0], 0)),
+            dst,
             kind: FlowKind::Udp,
         }
     }
 }
+
+const STANDALONE_EPHEMERAL_PORT_START: u16 = 49_152;
+const STANDALONE_EPHEMERAL_PORT_END: u16 = 65_535;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FlowCountChange {
@@ -64,6 +72,7 @@ pub(crate) struct FlowTable<V> {
     entries: DashMap<FlowKey, RegisteredFlow<V>>,
     count: AtomicUsize,
     next_registration: AtomicU64,
+    next_ephemeral_port: AtomicU16,
 }
 
 struct RegisteredFlow<V> {
@@ -118,11 +127,40 @@ impl<V> Default for FlowTable<V> {
             entries: DashMap::new(),
             count: AtomicUsize::new(0),
             next_registration: AtomicU64::new(1),
+            next_ephemeral_port: AtomicU16::new(STANDALONE_EPHEMERAL_PORT_START),
         }
     }
 }
 
 impl<V> FlowTable<V> {
+    fn next_ephemeral(port: u16) -> u16 {
+        if port >= STANDALONE_EPHEMERAL_PORT_END {
+            STANDALONE_EPHEMERAL_PORT_START
+        } else {
+            port + 1
+        }
+    }
+
+    pub(super) fn ephemeral_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        let start = self
+            .next_ephemeral_port
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |port| {
+                Some(Self::next_ephemeral(port))
+            })
+            .unwrap();
+        std::iter::once(start).chain(
+            (start + 1..=STANDALONE_EPHEMERAL_PORT_END)
+                .chain(STANDALONE_EPHEMERAL_PORT_START..start)
+                .inspect(|&port| {
+                    let _ = self.next_ephemeral_port.compare_exchange(
+                        port,
+                        Self::next_ephemeral(port),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }),
+        )
+    }
     pub fn count(&self) -> usize {
         self.count.load(Ordering::Relaxed)
     }

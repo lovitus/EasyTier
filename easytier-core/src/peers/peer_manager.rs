@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
@@ -110,6 +110,8 @@ pub struct NodeSnapshot {
 }
 
 const PEER_RPC_INGRESS_CAPACITY: usize = 2048;
+const MAX_CACHED_LISTENERS_PER_PEER: usize = 16;
+const MAX_LIVE_OUTBOUND_PEER_URLS: usize = 32;
 
 struct RpcTransport {
     my_peer_id: PeerId,
@@ -773,6 +775,7 @@ pub struct PeerManagerCore {
     peer_connection_admission: PeerConnectionAdmission,
     outbound_packet_router: PeerOutboundPacketRouter,
     recent_traffic: RecentTrafficTracker,
+    cached_peer_listeners: Arc<DashMap<PeerId, Vec<Url>>>,
     peer_session_store: Arc<PeerSessionStore>,
     encryptor: Arc<dyn Encryptor + 'static>,
     data_compress_algo: CompressorAlgo,
@@ -1109,6 +1112,7 @@ impl PeerManagerCore {
             peer_session_store.clone(),
         );
         let recent_traffic = RecentTrafficTracker::new(my_peer_id);
+        let cached_peer_listeners = Arc::new(DashMap::with_shard_amount(small_map_shard_amount()));
         let transport_priority = Arc::new(ArcSwap::from_pointee(
             resolve_transport_priority_from_flags(&core_context.flags()),
         ));
@@ -1163,6 +1167,7 @@ impl PeerManagerCore {
             peer_connection_admission,
             outbound_packet_router,
             recent_traffic,
+            cached_peer_listeners,
             peer_session_store,
             encryptor,
             data_compress_algo,
@@ -1682,15 +1687,162 @@ impl PeerManagerCore {
                 .has_any_live_peer()
     }
 
+    pub fn has_direct_local_peer(&self, peer_id: PeerId) -> bool {
+        self.peers
+            .get_peer_by_id(peer_id)
+            .is_some_and(|peer| peer.has_directly_connected_conn())
+    }
+
+    pub fn has_cached_peer_listeners(&self, peer_id: PeerId) -> bool {
+        self.cached_peer_listeners
+            .get(&peer_id)
+            .is_some_and(|urls| !urls.is_empty())
+    }
+
+    pub fn remove_peer_listener_urls(&self, peer_id: PeerId) {
+        if self.cached_peer_listeners.remove(&peer_id).is_some() {
+            shrink_dashmap(&self.cached_peer_listeners, None);
+        }
+    }
+
+    fn is_cacheable_peer_listener_url(&self, url: &Url, allow_loopback: bool) -> bool {
+        let scheme = url.scheme();
+        if scheme.eq_ignore_ascii_case("ring") || scheme.eq_ignore_ascii_case("unix") {
+            return false;
+        }
+        if !crate::connectivity::transport_priority::is_valid_transport_scheme(scheme) {
+            return false;
+        }
+        if url
+            .port()
+            .or_else(|| crate::connectivity::protocol::protocol_default_port(scheme))
+            .is_none()
+        {
+            return false;
+        }
+        let check_ip = |ip: IpAddr| -> bool {
+            let valid_host_ip = match ip {
+                IpAddr::V4(v4) => {
+                    !v4.is_unspecified()
+                        && !v4.is_link_local()
+                        && !v4.is_multicast()
+                        && !v4.is_broadcast()
+                        && (allow_loopback || !v4.is_loopback())
+                        && !self
+                            .context
+                            .proxy_cidrs()
+                            .iter()
+                            .any(|cidr| cidr.contains(&v4))
+                }
+                IpAddr::V6(v6) => {
+                    !v6.is_unspecified()
+                        && !v6.is_unicast_link_local()
+                        && !v6.is_multicast()
+                        && (allow_loopback || !v6.is_loopback())
+                }
+            };
+            valid_host_ip && !self.context.is_ip_in_same_network(&ip)
+        };
+        match url.host() {
+            Some(url::Host::Ipv4(v4)) => check_ip(IpAddr::V4(v4)),
+            Some(url::Host::Ipv6(v6)) => check_ip(IpAddr::V6(v6)),
+            Some(url::Host::Domain(domain)) => {
+                if let Ok(ip) = domain.parse::<IpAddr>() {
+                    check_ip(ip)
+                } else {
+                    allow_loopback || !domain.eq_ignore_ascii_case("localhost")
+                }
+            }
+            None => false,
+        }
+    }
+
+    pub fn record_peer_listener_urls(&self, peer_id: PeerId, urls: Vec<Url>) {
+        self.record_peer_listener_urls_with_loopback(peer_id, urls, false);
+    }
+
+    pub(crate) fn record_peer_listener_urls_with_loopback(
+        &self,
+        peer_id: PeerId,
+        urls: Vec<Url>,
+        allow_loopback: bool,
+    ) {
+        if peer_id == self.my_peer_id {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut filtered = Vec::new();
+        for url in urls {
+            if !self.is_cacheable_peer_listener_url(&url, allow_loopback) {
+                continue;
+            }
+            if seen.insert(url.as_str().to_owned()) {
+                filtered.push(url);
+                if filtered.len() >= MAX_CACHED_LISTENERS_PER_PEER {
+                    break;
+                }
+            }
+        }
+        if filtered.is_empty() {
+            self.remove_peer_listener_urls(peer_id);
+        } else {
+            self.cached_peer_listeners.insert(peer_id, filtered);
+        }
+    }
+
     pub fn live_outbound_peer_urls(&self) -> Vec<Url> {
-        let mut urls = self.peers.live_client_urls();
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |url: Url| {
+            if urls.len() >= MAX_LIVE_OUTBOUND_PEER_URLS {
+                return;
+            }
+            let dedup_key = if url.path().is_empty() || url.path() == "/" {
+                match (
+                    url.host_str(),
+                    url.port().or_else(|| {
+                        crate::connectivity::protocol::protocol_default_port(url.scheme())
+                    }),
+                ) {
+                    (Some(host), Some(port)) => format!(
+                        "{}://{}:{}",
+                        url.scheme().to_ascii_lowercase(),
+                        host.to_ascii_lowercase(),
+                        port
+                    ),
+                    _ => url.as_str().to_owned(),
+                }
+            } else {
+                url.as_str().to_owned()
+            };
+            if seen.insert(dedup_key) {
+                urls.push(url);
+            }
+        };
+
+        for url in self.peers.live_client_urls() {
+            push_unique(url);
+        }
         for url in self
             .foreign_network_client
             .get_peer_map()
             .live_client_urls()
         {
-            if !urls.contains(&url) {
-                urls.push(url);
+            push_unique(url);
+        }
+        if urls.len() < MAX_LIVE_OUTBOUND_PEER_URLS {
+            let mut live_peers = self.peers.list_live_peers();
+            live_peers.sort_unstable();
+            for peer_id in live_peers {
+                let Some(cached) = self.cached_peer_listeners.get(&peer_id) else {
+                    continue;
+                };
+                for url in cached.value() {
+                    push_unique(url.clone());
+                    if urls.len() >= MAX_LIVE_OUTBOUND_PEER_URLS {
+                        return urls;
+                    }
+                }
             }
         }
         urls
@@ -1921,6 +2073,10 @@ impl PeerManagerCore {
         self.context.ipv4()
     }
 
+    pub fn local_ipv6(&self) -> Option<cidr::Ipv6Inet> {
+        self.context.ipv6()
+    }
+
     pub fn is_local_ipv6(&self, ip: &Ipv6Addr) -> bool {
         self.context.is_ip_local_ipv6(ip)
     }
@@ -2004,6 +2160,7 @@ impl PeerManagerCore {
         self.stop().await;
         self.foreign_network_client.stop();
         self.peers.clear_resources().await;
+        self.cached_peer_listeners.clear();
         self.foreign_network_client
             .get_peer_map()
             .clear_resources()
@@ -2081,6 +2238,8 @@ impl PeerManagerCore {
             self.peers.clone(),
             self.relay_peer_map.clone(),
             self.recent_traffic.clone(),
+            self.cached_peer_listeners.clone(),
+            self.route.clone(),
             self.foreign_network_client.clone(),
             self.peer_session_store.clone(),
             self.context.clone(),
@@ -2525,6 +2684,8 @@ pub(crate) struct PeerMaintenanceTasks {
     peer_map: Arc<PeerMap>,
     relay_peer_map: Arc<RelayPeerMap>,
     recent_traffic: RecentTrafficTracker,
+    cached_peer_listeners: Arc<DashMap<PeerId, Vec<Url>>>,
+    route: ArcRoute,
     foreign_network_client: Arc<ForeignNetworkClient>,
     peer_session_store: Arc<PeerSessionStore>,
     context: ArcPeerContext,
@@ -2538,6 +2699,8 @@ impl PeerMaintenanceTasks {
         peer_map: Arc<PeerMap>,
         relay_peer_map: Arc<RelayPeerMap>,
         recent_traffic: RecentTrafficTracker,
+        cached_peer_listeners: Arc<DashMap<PeerId, Vec<Url>>>,
+        route: ArcRoute,
         foreign_network_client: Arc<ForeignNetworkClient>,
         peer_session_store: Arc<PeerSessionStore>,
         context: ArcPeerContext,
@@ -2550,6 +2713,8 @@ impl PeerMaintenanceTasks {
             peer_map,
             relay_peer_map,
             recent_traffic,
+            cached_peer_listeners,
+            route,
             foreign_network_client,
             peer_session_store,
             context,
@@ -2569,9 +2734,28 @@ impl PeerMaintenanceTasks {
 
     async fn spawn_clean_peer_without_conn_routine(&self, tasks: &Mutex<JoinSet<()>>) {
         let peer_map = self.peer_map.clone();
+        let cached_peer_listeners = self.cached_peer_listeners.clone();
+        let route = self.route.clone();
         tasks.lock().await.spawn(async move {
             loop {
                 peer_map.clean_peer_without_conn().await;
+                if !cached_peer_listeners.is_empty() {
+                    let live_peers: HashSet<PeerId> =
+                        peer_map.list_live_peers().into_iter().collect();
+                    let routed_peers: HashSet<PeerId> = route
+                        .list_routes()
+                        .await
+                        .into_iter()
+                        .map(|r| r.peer_id)
+                        .collect();
+                    let before = cached_peer_listeners.len();
+                    cached_peer_listeners.retain(|peer_id, _| {
+                        live_peers.contains(peer_id) || routed_peers.contains(peer_id)
+                    });
+                    if cached_peer_listeners.len() < before {
+                        shrink_dashmap(&cached_peer_listeners, None);
+                    }
+                }
                 crate::foundation::time::sleep(std::time::Duration::from_secs(3)).await;
             }
         });
@@ -2647,11 +2831,28 @@ impl PeerMaintenanceTasks {
         };
         let context = self.context.clone();
         let traffic_metrics = self.traffic_metrics.clone();
+        let cached_peer_listeners = self.cached_peer_listeners.clone();
+        let peer_map = self.peer_map.clone();
+        let route = self.route.clone();
         tasks.lock().await.spawn(async move {
             loop {
                 match event_receiver.recv().await {
                     Ok(super::context::PeerContextEvent::PeerRemoved(peer_id)) => {
                         traffic_metrics.remove_peer(peer_id);
+                        if cached_peer_listeners.remove(&peer_id).is_some() {
+                            shrink_dashmap(&cached_peer_listeners, None);
+                        }
+                    }
+                    Ok(super::context::PeerContextEvent::PeerConnRemoved) => {
+                        let before = cached_peer_listeners.len();
+                        cached_peer_listeners.retain(|peer_id, _| {
+                            peer_map
+                                .get_peer_by_id(*peer_id)
+                                .is_none_or(|peer| peer.has_live_conns())
+                        });
+                        if cached_peer_listeners.len() < before {
+                            shrink_dashmap(&cached_peer_listeners, None);
+                        }
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -2660,6 +2861,18 @@ impl PeerMaintenanceTasks {
                             "traffic metrics GC receiver lagged; clearing peer cache to avoid stale metric attribution"
                         );
                         traffic_metrics.clear_peer_cache();
+                        let live_peers: HashSet<PeerId> =
+                            peer_map.list_live_peers().into_iter().collect();
+                        let routed_peers: HashSet<PeerId> = route
+                            .list_routes()
+                            .await
+                            .into_iter()
+                            .map(|r| r.peer_id)
+                            .collect();
+                        cached_peer_listeners.retain(|peer_id, _| {
+                            live_peers.contains(peer_id) || routed_peers.contains(peer_id)
+                        });
+                        shrink_dashmap(&cached_peer_listeners, None);
                         let Some(new_receiver) = context.subscribe_peer_events() else {
                             break;
                         };
@@ -3153,21 +3366,39 @@ impl PeerOutboundPacketRouter {
         } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(ipv6_addr).await {
             dst_peers.push(peer_id);
         } else if !ipv6_addr.is_unicast_link_local()
-            && let Some(peer_id) = self.route.get_public_ipv6_gateway_peer_id().await
+            && !self
+                .context
+                .is_ip_in_same_network(&std::net::IpAddr::V6(*ipv6_addr))
         {
-            dst_peers.push(peer_id);
-        } else if !ipv6_addr.is_unicast_link_local() {
-            // NOTE: never route link local address to exit node.
-            for exit_node in self.exit_nodes.read().await.iter() {
-                let IpAddr::V6(exit_node) = exit_node else {
-                    continue;
-                };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await {
-                    dst_peers.push(peer_id);
-                    is_exit_node = true;
-                    break;
+            if let Some(peer_id) = self.route.get_public_ipv6_gateway_peer_id().await {
+                dst_peers.push(peer_id);
+            } else {
+                // NOTE: never route link local address to exit node.
+                for exit_node in self.exit_nodes.read().await.iter() {
+                    let IpAddr::V6(exit_node) = exit_node else {
+                        continue;
+                    };
+                    if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await {
+                        dst_peers.push(peer_id);
+                        is_exit_node = true;
+                        break;
+                    }
                 }
             }
+        }
+        if self.host_routing.local_exit_node_fallback
+            && dst_peers.is_empty()
+            && !ipv6_addr.is_unicast_link_local()
+            && !self
+                .context
+                .is_ip_in_same_network(&std::net::IpAddr::V6(*ipv6_addr))
+        {
+            tracing::trace!(
+                %ipv6_addr,
+                "no peer route for external IPv6; use local exit-node fallback"
+            );
+            dst_peers.push(self.my_peer_id);
+            is_exit_node = true;
         }
 
         (dst_peers, is_exit_node)
@@ -5178,19 +5409,44 @@ mod tests {
     #[tokio::test]
     async fn portable_host_policy_controls_local_exit_node_fallback() {
         let external_ipv4 = Ipv4Addr::new(203, 0, 113, 10);
+        let external_ipv6: Ipv6Addr = "2001:db8::10".parse().unwrap();
+        let link_local_ipv6: Ipv6Addr = "fe80::1".parse().unwrap();
+        let same_net_ipv6: Ipv6Addr = "fd00::99".parse().unwrap();
         let default_core =
             build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
+        assert_eq!(default_core.local_ipv6(), None);
         assert_eq!(
             default_core.get_msg_dst_peer_ipv4(&external_ipv4).await,
             (Vec::new(), false)
         );
+        assert_eq!(
+            default_core.get_msg_dst_peer_ipv6(&external_ipv6).await,
+            (Vec::new(), false)
+        );
 
         let mut runtime = portable_runtime_config("portable-net");
+        runtime.core.routes.ipv6 = Some(IpPrefix::new("fd00::1".parse().unwrap(), 64).unwrap());
         runtime.host_routing.local_exit_node_fallback = true;
         let fallback_core = build_portable_for_test(runtime).unwrap();
         assert_eq!(
+            fallback_core.local_ipv6(),
+            Some("fd00::1/64".parse().unwrap())
+        );
+        assert_eq!(
             fallback_core.get_msg_dst_peer_ipv4(&external_ipv4).await,
             (vec![fallback_core.my_peer_id()], true)
+        );
+        assert_eq!(
+            fallback_core.get_msg_dst_peer_ipv6(&external_ipv6).await,
+            (vec![fallback_core.my_peer_id()], true)
+        );
+        assert_eq!(
+            fallback_core.get_msg_dst_peer_ipv6(&same_net_ipv6).await,
+            (Vec::new(), false)
+        );
+        assert_eq!(
+            fallback_core.get_msg_dst_peer_ipv6(&link_local_ipv6).await,
+            (Vec::new(), false)
         );
     }
 
@@ -5659,5 +5915,144 @@ mod tests {
         peer_snapshot.flags.default_protocol = "udp".to_owned();
         pm.update_runtime_config(stealth_next).await.unwrap();
         assert_eq!(pm.transport_priority_spec(), "auto");
+    }
+
+    #[tokio::test]
+    async fn cached_peer_listeners_filter_merge_cap_and_evict() {
+        use crate::tunnel::{ring::create_ring_tunnel_pair, wrapper::TunnelWrapper};
+
+        let mut runtime = portable_runtime_config("cache-net");
+        runtime.core.peer_policy.encryption_required = false;
+        runtime.core.routes.ipv4 = Some(IpPrefix::new("10.144.0.1".parse().unwrap(), 24).unwrap());
+        runtime.core.routes.ipv6 = Some(IpPrefix::new("fd00::1".parse().unwrap(), 64).unwrap());
+        runtime.core.routes.proxy_networks = vec![ProxyNetworkConfig {
+            real: IpPrefix::new("172.30.0.0".parse().unwrap(), 16).unwrap(),
+            mapped: None,
+        }];
+        let acceptor = build_portable_for_test(runtime.clone()).unwrap();
+        acceptor.run().await.unwrap();
+
+        let mut initiator_rt = runtime;
+        initiator_rt.core.routes.ipv4 =
+            Some(IpPrefix::new("10.144.0.2".parse().unwrap(), 24).unwrap());
+        initiator_rt.core.routes.ipv6 =
+            Some(IpPrefix::new("fd00::2".parse().unwrap(), 64).unwrap());
+        let initiator = build_portable_for_test(initiator_rt).unwrap();
+        initiator.run().await.unwrap();
+
+        let client_url: Url =
+            "quic-hy2://198.51.100.10:11014?profile=hybrid-stream&sni=edge.example&stealth=salamander"
+                .parse()
+                .unwrap();
+        let (c_ring, s_ring) = create_ring_tunnel_pair();
+        let (c_r, c_w) = c_ring.split();
+        let (s_r, s_w) = s_ring.split();
+        let c_tun: Box<dyn crate::tunnel::Tunnel> = Box::new(TunnelWrapper::new(
+            c_r,
+            c_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: "quic-hy2".to_owned(),
+                local_addr: None,
+                remote_addr: Some(client_url.clone().into()),
+                resolved_remote_addr: None,
+            }),
+        ));
+        let s_tun: Box<dyn crate::tunnel::Tunnel> = Box::new(TunnelWrapper::new(
+            s_r,
+            s_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: "quic-hy2".to_owned(),
+                local_addr: None,
+                remote_addr: Some(
+                    "quic-hy2://198.51.100.99:55555"
+                        .parse::<Url>()
+                        .unwrap()
+                        .into(),
+                ),
+                resolved_remote_addr: None,
+            }),
+        ));
+        let (c_res, s_res) = tokio::join!(
+            initiator.add_client_tunnel(c_tun),
+            acceptor.add_tunnel_as_server_with_origin(s_tun, PeerConnectionOrigin::Listener),
+        );
+        c_res.unwrap();
+        let (initiator_peer_id, conn_id) = s_res.unwrap();
+        assert_eq!(initiator_peer_id, initiator.my_peer_id());
+
+        // Acceptor does not see initiator's dialable address in live_client_urls.
+        assert!(acceptor.live_outbound_peer_urls().is_empty());
+
+        // Filtering drops loopback, unspecified, ring, virtual overlay IPs, proxy CIDRs, link-local.
+        acceptor.record_peer_listener_urls(
+            initiator_peer_id,
+            vec![
+                "quic-hy2://127.0.0.1:11014".parse().unwrap(),
+                "quic-hy2://[::1]:11014".parse().unwrap(),
+                "quic-hy2://0.0.0.0:11014".parse().unwrap(),
+                "quic-hy2://[::]:11014".parse().unwrap(),
+                "ring://00000000-0000-0000-0000-000000000001"
+                    .parse()
+                    .unwrap(),
+                "quic-hy2://10.144.0.2:11014".parse().unwrap(),
+                "quic-hy2://[fd00::2]:11014".parse().unwrap(),
+                "quic-hy2://172.30.1.5:11014".parse().unwrap(),
+                "quic-hy2://[fe80::1]:11014".parse().unwrap(),
+                "quic-hy2://203.0.113.20:11014?stealth=salamander"
+                    .parse()
+                    .unwrap(),
+                "quic-hy2://[2001:db8::20]:11014?stealth=salamander"
+                    .parse()
+                    .unwrap(),
+            ],
+        );
+        assert!(acceptor.has_cached_peer_listeners(initiator_peer_id));
+        let merged = acceptor.live_outbound_peer_urls();
+        assert_eq!(
+            merged,
+            vec![
+                "quic-hy2://203.0.113.20:11014?stealth=salamander"
+                    .parse()
+                    .unwrap(),
+                "quic-hy2://[2001:db8::20]:11014?stealth=salamander"
+                    .parse()
+                    .unwrap(),
+            ]
+        );
+
+        // Initiator preserves richer outbound live_client_urls over cached listener on same endpoint,
+        // and caps total live_outbound_peer_urls at 32.
+        let mut many_urls = vec![
+            "quic-hy2://198.51.100.10:11014?stealth=salamander"
+                .parse()
+                .unwrap(),
+        ];
+        for port in 12000..12040u16 {
+            many_urls.push(
+                format!("quic-hy2://198.51.100.11:{port}?stealth=salamander")
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        initiator.record_peer_listener_urls(acceptor.my_peer_id(), many_urls);
+        let initiator_urls = initiator.live_outbound_peer_urls();
+        assert_eq!(initiator_urls[0], client_url);
+        assert!(initiator_urls.len() <= MAX_LIVE_OUTBOUND_PEER_URLS);
+
+        // Closing the peer connection evicts cached listeners via PeerConnRemoved / PeerRemoved.
+        acceptor
+            .close_peer_conn(initiator_peer_id, &conn_id)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while acceptor.has_cached_peer_listeners(initiator_peer_id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("disconnect must evict cached peer listeners");
+
+        acceptor.clear_resources().await;
+        initiator.clear_resources().await;
     }
 }

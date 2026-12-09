@@ -339,6 +339,16 @@ impl PeerMap {
         ret
     }
 
+    pub fn list_live_peers(&self) -> Vec<PeerId> {
+        let mut ret = Vec::new();
+        for item in self.peer_map.iter() {
+            if item.value().has_live_conns() {
+                ret.push(*item.key());
+            }
+        }
+        ret
+    }
+
     pub async fn list_peers_with_conn(&self) -> Vec<PeerId> {
         let mut ret = Vec::new();
         for item in self.peer_map.iter() {

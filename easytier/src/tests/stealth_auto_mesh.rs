@@ -1045,3 +1045,512 @@ async fn linux_three_node_auto_quic_hy2_mesh_with_overlay_ping() {
 
     drop_insts(vec![inst_a, inst_b, inst_c]).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipv6_only_bare_listener_succeeds_when_ipv4_unavailable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use easytier_core::{
+        listener::{
+            ExternalListenerFactory, ExternalListenerRequest, transport::AcceptedTransport,
+        },
+        socket::SocketListener,
+    };
+
+    use crate::{
+        instance::listeners::RuntimeExternalListenerFactory, socket::tcp::RuntimeTcpSocket,
+    };
+
+    #[derive(Debug)]
+    struct FailingFamilyListener {
+        url: url::Url,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SocketListener for FailingFamilyListener {
+        type Accepted = AcceptedTransport<RuntimeTcpSocket>;
+
+        async fn listen(&mut self) -> anyhow::Result<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "simulated EADDRNOTAVAIL on IPv6-only host",
+            )))
+        }
+
+        async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+            std::future::pending().await
+        }
+
+        fn local_url(&self) -> url::Url {
+            self.url.clone()
+        }
+    }
+
+    struct SimulatedIpv6OnlyExternalFactory {
+        inner: RuntimeExternalListenerFactory,
+        v4_attempts: Arc<AtomicUsize>,
+        fail_v6_too: bool,
+    }
+
+    impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
+        for SimulatedIpv6OnlyExternalFactory
+    {
+        fn supports_scheme(&self, scheme: &str) -> bool {
+            self.inner.supports_scheme(scheme)
+        }
+
+        fn create(
+            &self,
+            request: ExternalListenerRequest,
+        ) -> Box<dyn SocketListener<Accepted = AcceptedTransport<RuntimeTcpSocket>>> {
+            if request.url.host_str() == Some("0.0.0.0") {
+                return Box::new(FailingFamilyListener {
+                    url: request.url,
+                    attempts: self.v4_attempts.clone(),
+                });
+            }
+            if self.fail_v6_too {
+                return Box::new(FailingFamilyListener {
+                    url: request.url,
+                    attempts: Arc::new(AtomicUsize::new(0)),
+                });
+            }
+            self.inner.create(request)
+        }
+    }
+
+    crate::utils::init_crypto_provider();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let expanded =
+        try_expand_default_listeners("0.0.0.0:11010".parse().unwrap(), &TransportPriority::auto())
+            .unwrap();
+    assert_eq!(expanded, vec!["quic-hy2://0.0.0.0:11014"]);
+
+    // 1. Bare wildcard listener (`quic-hy2://0.0.0.0:0` + `enable_ipv6 = true` -> `(0.0.0.0, [::])`)
+    //    must succeed startup via `[::]` when `0.0.0.0` fails permanently, and must not spam retries.
+    let v4_attempts = Arc::new(AtomicUsize::new(0));
+    let server_toml = build_loopback_toml(
+        "v6-only-bare-srv",
+        "v6-only-bare-mesh",
+        "v6-only-bare-secret",
+        "10.144.50.1/24",
+        vec!["quic-hy2://0.0.0.0:0".parse().unwrap()],
+        |flags| {
+            flags.enable_ipv6 = true;
+        },
+    );
+    let server_ctx = Arc::new(GlobalCtx::new(server_toml));
+    let (srv_pkt_tx, srv_pkt_rx) = mpsc::channel(64);
+    let mut srv_adapters = runtime_core_host_adapters(
+        server_ctx.clone(),
+        process_runtime.clone(),
+        Arc::new(srv_pkt_tx),
+    );
+    srv_adapters.proxy_cidr_monitor_enabled = false;
+    srv_adapters.external_listener_factory = Some(Arc::new(SimulatedIpv6OnlyExternalFactory {
+        inner: RuntimeExternalListenerFactory::new(server_ctx.clone()),
+        v4_attempts: v4_attempts.clone(),
+        fail_v6_too: false,
+    }));
+
+    let mut srv_core_cfg = test_core_instance_config(&server_ctx);
+    srv_core_cfg.connectivity.startup_plan.gateway = false;
+    srv_core_cfg.connectivity.stun.udp_servers.clear();
+    srv_core_cfg.connectivity.stun.tcp_servers.clear();
+    srv_core_cfg.connectivity.stun.udp_v6_servers.clear();
+    srv_core_cfg.connectivity.direct.testing = true;
+
+    let server_inst = NativeCoreInstance::new(srv_core_cfg, srv_adapters).unwrap();
+    server_inst
+        .start()
+        .await
+        .expect("co-primary [::] listener must succeed startup when 0.0.0.0 is unavailable");
+    let mut server = LoopbackCoreNode {
+        instance: server_inst,
+        packet_rx: srv_pkt_rx,
+    };
+
+    // Wait longer than 3x `listen_retry_delay` (100ms) and verify permanent family failure did not retry.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        v4_attempts.load(Ordering::SeqCst),
+        1,
+        "permanent EADDRNOTAVAIL/EAFNOSUPPORT must not enter 100ms retry loop"
+    );
+
+    let net_listeners = server.network_listeners();
+    assert_eq!(net_listeners.len(), 1, "listeners={net_listeners:?}");
+    let bound_v6 = &net_listeners[0];
+    assert_eq!(bound_v6.scheme(), "quic-hy2");
+    assert_eq!(bound_v6.host_str(), Some("[::]"));
+    let v6_port = bound_v6.port().unwrap();
+
+    // Verify a client can dial `[::1]:<port>` and exchange overlay packets.
+    let mut client = start_loopback_node(
+        process_runtime.clone(),
+        build_loopback_toml(
+            "v6-only-bare-cli",
+            "v6-only-bare-mesh",
+            "v6-only-bare-secret",
+            "10.144.50.2/24",
+            Vec::new(),
+            |flags| {
+                flags.enable_ipv6 = true;
+            },
+        ),
+    )
+    .await;
+    client
+        .instance
+        .add_connector(format!("quic-hy2://[::1]:{v6_port}").parse().unwrap())
+        .unwrap();
+    wait_direct_quic_hy2_conn(&client, server.peer_id(), Duration::from_secs(15)).await;
+    assert_overlay_udp_exchange(
+        &client,
+        &mut server,
+        "10.144.50.2",
+        "10.144.50.1",
+        b"v6-only-bare-listener-ok",
+    )
+    .await;
+
+    client.stop().await;
+    server.stop().await;
+
+    // 2. When BOTH `0.0.0.0` and `[::]` fail, startup must still return an error.
+    let fail_all_toml = build_loopback_toml(
+        "v6-only-fail-all",
+        "v6-only-bare-mesh",
+        "v6-only-bare-secret",
+        "10.144.50.3/24",
+        vec!["quic-hy2://0.0.0.0:0".parse().unwrap()],
+        |flags| {
+            flags.enable_ipv6 = true;
+        },
+    );
+    let fail_ctx = Arc::new(GlobalCtx::new(fail_all_toml));
+    let (fail_pkt_tx, _fail_pkt_rx) = mpsc::channel(16);
+    let mut fail_adapters =
+        runtime_core_host_adapters(fail_ctx.clone(), process_runtime, Arc::new(fail_pkt_tx));
+    fail_adapters.proxy_cidr_monitor_enabled = false;
+    fail_adapters.external_listener_factory = Some(Arc::new(SimulatedIpv6OnlyExternalFactory {
+        inner: RuntimeExternalListenerFactory::new(fail_ctx.clone()),
+        v4_attempts: Arc::new(AtomicUsize::new(0)),
+        fail_v6_too: true,
+    }));
+    let mut fail_core_cfg = test_core_instance_config(&fail_ctx);
+    fail_core_cfg.connectivity.startup_plan.gateway = false;
+    fail_core_cfg.connectivity.stun.udp_servers.clear();
+    fail_core_cfg.connectivity.stun.tcp_servers.clear();
+    fail_core_cfg.connectivity.stun.udp_v6_servers.clear();
+    let fail_inst = NativeCoreInstance::new(fail_core_cfg, fail_adapters).unwrap();
+    assert!(
+        fail_inst.start().await.is_err(),
+        "startup must fail when all wildcard group members fail"
+    );
+    fail_inst.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss() {
+    use crate::instance::host::{
+        bootstrap_peers_snapshot_path, load_bootstrap_peers_snapshot,
+        persist_instance_bootstrap_peers, restore_instance_bootstrap_peers,
+        save_bootstrap_peers_snapshot,
+    };
+
+    crate::utils::init_crypto_provider();
+    let process_runtime = CoreProcessRuntime::new();
+    let state_dir_a = tempfile::tempdir().unwrap();
+    let state_dir_b = tempfile::tempdir().unwrap();
+
+    // 1. Start Seed, NodeA (IPv4 listener), and NodeB (IPv6 [::1] listener) with salamander.
+    let seed = start_loopback_node(
+        process_runtime.clone(),
+        build_loopback_toml(
+            "dr-seed",
+            "dr-recovery-mesh",
+            "dr-recovery-secret",
+            "10.144.51.1/24",
+            vec!["quic-hy2://127.0.0.1:0".parse().unwrap()],
+            |flags| {
+                flags.stealth_mode = "salamander".to_owned();
+            },
+        ),
+    )
+    .await;
+    let seed_url = seed.first_listener("quic-hy2");
+    assert!(
+        seed_url
+            .query_pairs()
+            .any(|(k, v)| k == "stealth" && v == "salamander"),
+        "seed must advertise ?stealth=salamander: {seed_url}"
+    );
+
+    let make_a_toml = || {
+        build_loopback_toml(
+            "dr-node-a",
+            "dr-recovery-mesh",
+            "dr-recovery-secret",
+            "10.144.51.2/24",
+            vec!["quic-hy2://127.0.0.1:0".parse().unwrap()],
+            |flags| {
+                flags.enable_ipv6 = true;
+                flags.stealth_mode = "salamander".to_owned();
+            },
+        )
+    };
+    let make_b_toml = || {
+        build_loopback_toml(
+            "dr-node-b",
+            "dr-recovery-mesh",
+            "dr-recovery-secret",
+            "10.144.51.3/24",
+            vec!["quic-hy2://[::1]:0".parse().unwrap()],
+            |flags| {
+                flags.enable_ipv6 = true;
+                flags.stealth_mode = "salamander".to_owned();
+            },
+        )
+    };
+
+    let node_a = start_loopback_node(process_runtime.clone(), make_a_toml()).await;
+    let mut node_b = start_loopback_node(process_runtime.clone(), make_b_toml()).await;
+    let node_a_hy2 = node_a.first_listener("quic-hy2");
+    let node_b_hy2 = node_b.first_listener("quic-hy2");
+    assert_eq!(node_b_hy2.host_str(), Some("[::1]"));
+
+    node_a.instance.add_connector(seed_url.clone()).unwrap();
+    node_b.instance.add_connector(seed_url.clone()).unwrap();
+
+    wait_direct_quic_hy2_conn(&node_a, node_b.peer_id(), Duration::from_secs(15)).await;
+    wait_direct_quic_hy2_conn(&node_b, node_a.peer_id(), Duration::from_secs(15)).await;
+
+    // Wait until BOTH NodeA and NodeB possess the other's dialable `?stealth=salamander` URL
+    // regardless of which peer initiated the direct connection (R4-B2).
+    let url_matches_endpoint = |candidate: &url::Url, target: &url::Url| -> bool {
+        candidate.scheme() == target.scheme()
+            && candidate.host_str() == target.host_str()
+            && candidate.port() == target.port()
+            && candidate
+                .query_pairs()
+                .any(|(k, v)| k == "stealth" && v == "salamander")
+    };
+    wait_for_condition_named(
+        || async {
+            let a_urls = node_a.instance.live_outbound_peer_urls();
+            let b_urls = node_b.instance.live_outbound_peer_urls();
+            a_urls.iter().any(|u| url_matches_endpoint(u, &node_b_hy2))
+                && b_urls.iter().any(|u| url_matches_endpoint(u, &node_a_hy2))
+        },
+        Duration::from_secs(15),
+        "both initiator and acceptor nodes cache dialable salamander peer URLs",
+    )
+    .await;
+
+    // 2. Persist snapshots WHILE RUNNING (before any node shuts down) and verify dirty-check.
+    persist_instance_bootstrap_peers(&node_a.instance, state_dir_a.path());
+    persist_instance_bootstrap_peers(&node_b.instance, state_dir_b.path());
+
+    let snap_a_path = bootstrap_peers_snapshot_path(state_dir_a.path(), "dr-node-a");
+    let snap_b_path = bootstrap_peers_snapshot_path(state_dir_b.path(), "dr-node-b");
+    assert!(snap_a_path.exists());
+    assert!(snap_b_path.exists());
+
+    let loaded_a = load_bootstrap_peers_snapshot(state_dir_a.path(), "dr-node-a");
+    let loaded_b = load_bootstrap_peers_snapshot(state_dir_b.path(), "dr-node-b");
+    assert!(
+        loaded_a
+            .iter()
+            .any(|u| url_matches_endpoint(u, &node_b_hy2)),
+        "NodeA snapshot must contain NodeB's [::1] salamander URL: {loaded_a:?}"
+    );
+    assert!(
+        loaded_b
+            .iter()
+            .any(|u| url_matches_endpoint(u, &node_a_hy2)),
+        "NodeB snapshot must contain NodeA's salamander URL: {loaded_b:?}"
+    );
+    assert!(
+        save_bootstrap_peers_snapshot(
+            state_dir_a.path(),
+            "dr-node-a",
+            &node_a.instance.live_outbound_peer_urls(),
+        )
+        .unwrap()
+        .is_none(),
+        "unchanged live URL set must skip redundant disk writes"
+    );
+
+    // 3. Stop Seed permanently, then drop NodeA and restart NodeA with `-p` pointing ONLY to dead Seed.
+    seed.stop().await;
+    node_a.stop().await;
+
+    let mut node_a_restarted = start_loopback_node(process_runtime.clone(), make_a_toml()).await;
+    let node_a_restarted_hy2 = node_a_restarted.first_listener("quic-hy2");
+    node_a_restarted
+        .instance
+        .add_connector(seed_url.clone())
+        .unwrap();
+    let restored_a =
+        restore_instance_bootstrap_peers(&node_a_restarted.instance, state_dir_a.path());
+    assert!(restored_a >= 1);
+
+    wait_direct_quic_hy2_conn(&node_a_restarted, node_b.peer_id(), Duration::from_secs(15)).await;
+    assert_overlay_udp_exchange(
+        &node_a_restarted,
+        &mut node_b,
+        "10.144.51.2",
+        "10.144.51.3",
+        b"dr-recover-node-a-over-v6",
+    )
+    .await;
+
+    // 4. Refresh NodeB's snapshot while running, then drop & restart NodeB with `-p` pointing ONLY to dead Seed.
+    wait_for_condition_named(
+        || async {
+            node_b
+                .instance
+                .live_outbound_peer_urls()
+                .iter()
+                .any(|u| url_matches_endpoint(u, &node_a_restarted_hy2))
+        },
+        Duration::from_secs(15),
+        "NodeB caches restarted NodeA salamander listener URL",
+    )
+    .await;
+    persist_instance_bootstrap_peers(&node_b.instance, state_dir_b.path());
+    node_b.stop().await;
+
+    let mut node_b_restarted = start_loopback_node(process_runtime, make_b_toml()).await;
+    node_b_restarted.instance.add_connector(seed_url).unwrap();
+    let restored_b =
+        restore_instance_bootstrap_peers(&node_b_restarted.instance, state_dir_b.path());
+    assert!(restored_b >= 1);
+
+    wait_direct_quic_hy2_conn(
+        &node_b_restarted,
+        node_a_restarted.peer_id(),
+        Duration::from_secs(15),
+    )
+    .await;
+    assert_overlay_udp_exchange(
+        &node_b_restarted,
+        &mut node_a_restarted,
+        "10.144.51.3",
+        "10.144.51.2",
+        b"dr-recover-node-b",
+    )
+    .await;
+
+    node_b_restarted.stop().await;
+    node_a_restarted.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_snapshot_restore_respects_stealth_first_filter() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::TcpListener;
+
+    use crate::instance::host::{
+        bootstrap_peers_snapshot_path, restore_instance_bootstrap_peers,
+        save_bootstrap_peers_snapshot,
+    };
+
+    crate::utils::init_crypto_provider();
+    let process_runtime = CoreProcessRuntime::new();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let tcp_sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp_sink.local_addr().unwrap().port();
+    let tcp_dial_attempts = Arc::new(AtomicUsize::new(0));
+    let tcp_attempts_clone = tcp_dial_attempts.clone();
+    let tcp_accept_task = tokio::spawn(async move {
+        loop {
+            let Ok((_stream, _)) = tcp_sink.accept().await else {
+                break;
+            };
+            tcp_attempts_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut node_b = start_loopback_node(
+        process_runtime.clone(),
+        build_loopback_toml(
+            "filter-target-b",
+            "dr-filter-mesh",
+            "dr-filter-secret",
+            "10.144.52.2/24",
+            vec!["quic-hy2://127.0.0.1:0".parse().unwrap()],
+            |flags| {
+                flags.stealth_mode = "salamander".to_owned();
+            },
+        ),
+    )
+    .await;
+    let hy2_url = node_b.first_listener("quic-hy2");
+    assert!(
+        hy2_url
+            .query_pairs()
+            .any(|(k, v)| k == "stealth" && v == "salamander")
+    );
+
+    let tcp_url: url::Url = format!("tcp://127.0.0.1:{tcp_port}").parse().unwrap();
+    let seeded = vec![tcp_url, hy2_url];
+    let snapshot_path = save_bootstrap_peers_snapshot(state_dir.path(), "restore-stealth", &seeded)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot_path,
+        bootstrap_peers_snapshot_path(state_dir.path(), "restore-stealth")
+    );
+    let raw_before = std::fs::read_to_string(&snapshot_path).unwrap();
+
+    // Start NodeA under default StealthFirst (`auto`) with no manual `-p` connectors.
+    let node_a = start_loopback_node(
+        process_runtime,
+        build_loopback_toml(
+            "restore-stealth",
+            "dr-filter-mesh",
+            "dr-filter-secret",
+            "10.144.52.1/24",
+            Vec::new(),
+            |flags| {
+                flags.stealth_mode = "salamander".to_owned();
+            },
+        ),
+    )
+    .await;
+    restore_instance_bootstrap_peers(&node_a.instance, state_dir.path());
+
+    wait_direct_quic_hy2_conn(&node_a, node_b.peer_id(), Duration::from_secs(15)).await;
+    assert_overlay_udp_exchange(
+        &node_a,
+        &mut node_b,
+        "10.144.52.1",
+        "10.144.52.2",
+        b"stealth-restore-filtered-ok",
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        tcp_dial_attempts.load(Ordering::SeqCst),
+        0,
+        "StealthFirst restore must NOT dial persisted tcp:// entries"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&snapshot_path).unwrap(),
+        raw_before,
+        "restore filter must preserve on-disk snapshot JSON unmodified"
+    );
+
+    tcp_accept_task.abort();
+    node_b.stop().await;
+    node_a.stop().await;
+}

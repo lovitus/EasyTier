@@ -142,10 +142,8 @@ struct RuntimeFakeTcpSocketListener {
 #[cfg(feature = "faketcp")]
 impl RuntimeFakeTcpSocketListener {
     fn new(url: url::Url, net_ns: NetNS) -> Self {
-        Self {
-            net_ns,
-            inner: crate::socket::fake_tcp::FakeTcpSocketListener::new(url),
-        }
+        let inner = crate::socket::fake_tcp::FakeTcpSocketListener::new(url, net_ns.clone());
+        Self { net_ns, inner }
     }
 }
 
@@ -155,6 +153,7 @@ impl Debug for RuntimeFakeTcpSocketListener {
         formatter
             .debug_struct("RuntimeFakeTcpSocketListener")
             .field("url", &SocketListener::local_url(&self.inner))
+            .field("net_ns", &self.net_ns)
             .finish()
     }
 }
@@ -165,7 +164,6 @@ impl SocketListener for RuntimeFakeTcpSocketListener {
     type Accepted = AcceptedTransport<RuntimeTcpSocket>;
 
     async fn listen(&mut self) -> anyhow::Result<()> {
-        let _guard = self.net_ns.guard();
         SocketListener::listen(&mut self.inner).await?;
         Ok(())
     }

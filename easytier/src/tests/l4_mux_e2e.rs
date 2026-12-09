@@ -941,3 +941,338 @@ async fn test_e2e_l4_mux_secure_mode_and_aead_skip() {
     sec_b.stop().await;
     sec_a.stop().await;
 }
+
+async fn reserve_free_ipv6_tcp_port() -> u16 {
+    TcpListener::bind("[::1]:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn reserve_free_ipv6_udp_port() -> u16 {
+    UdpSocket::bind("[::1]:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn spawn_ipv6_tcp_echo_server() -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) => {
+                            let _ = stream.shutdown().await;
+                            break;
+                        }
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+async fn spawn_ipv6_udp_echo_server() -> (u16, tokio::task::JoinHandle<()>) {
+    let sock = UdpSocket::bind("[::1]:0").await.unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_536];
+        loop {
+            let Ok((len, peer)) = sock.recv_from(&mut buf).await else {
+                break;
+            };
+            if sock.send_to(&buf[..len], peer).await.is_err() {
+                break;
+            }
+        }
+    });
+    (port, handle)
+}
+
+async fn socks5_connect_v6(
+    socks_addr: SocketAddr,
+    target: SocketAddr,
+) -> Result<(TcpStream, SocketAddr), u8> {
+    let mut stream = TcpStream::connect(socks_addr).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [0x05, 0x00]);
+
+    let IpAddr::V6(v6) = target.ip() else {
+        panic!("socks5_connect_v6 expects IPv6 target");
+    };
+    let mut req = Vec::with_capacity(22);
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
+    req.extend_from_slice(&v6.octets());
+    req.extend_from_slice(&target.port().to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+
+    let (reply_code, bind_addr) = socks5_read_reply(&mut stream).await;
+    if reply_code == 0x00 {
+        Ok((stream, bind_addr))
+    } else {
+        Err(reply_code)
+    }
+}
+
+async fn socks5_udp_associate_v6(socks_addr: SocketAddr) -> (TcpStream, SocketAddr) {
+    let mut ctrl = TcpStream::connect(socks_addr).await.unwrap();
+    ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut method = [0u8; 2];
+    ctrl.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [0x05, 0x00]);
+
+    let mut req = Vec::with_capacity(22);
+    req.extend_from_slice(&[0x05, 0x03, 0x00, 0x04]);
+    req.extend_from_slice(&Ipv6Addr::UNSPECIFIED.octets());
+    req.extend_from_slice(&0u16.to_be_bytes());
+    ctrl.write_all(&req).await.unwrap();
+
+    let (reply_code, relay_addr) = socks5_read_reply(&mut ctrl).await;
+    assert_eq!(
+        reply_code, 0x00,
+        "IPv6 UDP ASSOCIATE failed with {reply_code}"
+    );
+    (ctrl, relay_addr)
+}
+
+fn encode_socks5_udp_packet_v6(dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let IpAddr::V6(v6) = dst.ip() else {
+        panic!("encode_socks5_udp_packet_v6 expects IPv6 target");
+    };
+    let mut out = Vec::with_capacity(22 + payload.len());
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 0x04]);
+    out.extend_from_slice(&v6.octets());
+    out.extend_from_slice(&dst.port().to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_ipv6_only_no_tun_toml(
+    inst_name: &str,
+    network_name: &str,
+    network_secret: &str,
+    ipv6: &str,
+    listeners: Vec<url::Url>,
+    configure: impl FnOnce(&TomlConfig, &mut crate::proto::common::Flags),
+) -> TomlConfig {
+    let config = TomlConfig::default();
+    config.set_inst_name(inst_name.to_owned());
+    config.set_network_identity(NetworkIdentity::new(
+        network_name.to_owned(),
+        network_secret.to_owned(),
+    ));
+    config.set_ipv4(None);
+    config.set_ipv6(Some(ipv6.parse().unwrap()));
+    config.set_dhcp(false);
+    config.set_listeners(listeners);
+    config.set_stun_servers(Some(Vec::new()));
+    config.set_stun_servers_v6(Some(Vec::new()));
+    config.set_tcp_stun_servers(Some(Vec::new()));
+
+    let mut flags = config.get_flags();
+    flags.no_tun = true;
+    flags.use_smoltcp = true;
+    flags.enable_ipv6 = true;
+    flags.bind_device = false;
+    flags.disable_upnp = true;
+    flags.disable_tcp_hole_punching = true;
+    flags.disable_udp_hole_punching = true;
+    flags.disable_sym_hole_punching = true;
+    configure(&config, &mut flags);
+    config.set_flags(flags);
+    config
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l4_mux_ipv6_no_tun_socks5_and_port_forward() {
+    crate::utils::init_crypto_provider();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let socks_port = reserve_free_ipv6_tcp_port().await;
+    let socks_addr: SocketAddr = format!("[::1]:{socks_port}").parse().unwrap();
+    let pf_tcp_port = reserve_free_ipv6_tcp_port().await;
+    let pf_udp_port = reserve_free_ipv6_udp_port().await;
+
+    let (tcp_echo_port, tcp_echo_task) = spawn_ipv6_tcp_echo_server().await;
+    let (udp_echo_port, udp_echo_task) = spawn_ipv6_udp_echo_server().await;
+
+    let node_a = start_no_tun_node(
+        process_runtime.clone(),
+        build_ipv6_only_no_tun_toml(
+            "l4-v6-a",
+            "l4-mux-v6-mesh",
+            "l4-mux-v6-secret",
+            "fd00::1/64",
+            Vec::new(),
+            |cfg, _| {
+                cfg.set_socks5_portal(Some(format!("socks5://{socks_addr}").parse().unwrap()));
+                cfg.set_port_forwards(vec![
+                    PortForwardConfig {
+                        bind_addr: format!("[::1]:{pf_tcp_port}").parse().unwrap(),
+                        dst_addr: format!("[fd00::2]:{tcp_echo_port}").parse().unwrap(),
+                        proto: "tcp".to_owned(),
+                    },
+                    PortForwardConfig {
+                        bind_addr: format!("[::1]:{pf_udp_port}").parse().unwrap(),
+                        dst_addr: format!("[fd00::2]:{udp_echo_port}").parse().unwrap(),
+                        proto: "udp".to_owned(),
+                    },
+                ]);
+            },
+        ),
+        true,
+    )
+    .await;
+
+    let node_b = start_no_tun_node(
+        process_runtime,
+        build_ipv6_only_no_tun_toml(
+            "l4-v6-b",
+            "l4-mux-v6-mesh",
+            "l4-mux-v6-secret",
+            "fd00::2/64",
+            vec!["quic-hy2://[::1]:0".parse().unwrap()],
+            |_, _| {},
+        ),
+        true,
+    )
+    .await;
+
+    node_a
+        .instance
+        .add_connector(node_b.first_quic_hy2_listener())
+        .unwrap();
+
+    wait_direct_quic_hy2_route(&node_a, node_b.peer_id(), Some(true)).await;
+    wait_direct_quic_hy2_route(&node_b, node_a.peer_id(), Some(true)).await;
+
+    // 1. Multi-stream IPv6 SOCKS5 CONNECT (ATYP=0x04) over L4MuxTcp with zero IPv4 assigned.
+    let target_tcp: SocketAddr = format!("[fd00::2]:{tcp_echo_port}").parse().unwrap();
+    let mut tcp_tasks = JoinSet::new();
+    for stream_idx in 0..4usize {
+        tcp_tasks.spawn(async move {
+            let (mut stream, bind_addr) = socks5_connect_v6(socks_addr, target_tcp)
+                .await
+                .expect("IPv6 SOCKS5 CONNECT must succeed via L4Mux");
+            assert!(
+                bind_addr.is_ipv6(),
+                "IPv6 SOCKS5 CONNECT reply BND.ADDR must be IPv6, got {bind_addr}"
+            );
+            let payload: Vec<u8> = (0..(64 * 1024))
+                .map(|i| ((i + stream_idx * 23) & 0xff) as u8)
+                .collect();
+            stream.write_all(&payload).await.unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let mut received = Vec::with_capacity(payload.len());
+            stream.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(res) = tcp_tasks.join_next().await {
+            res.unwrap();
+        }
+    })
+    .await
+    .expect("IPv6 SOCKS5 CONNECT via L4Mux timed out");
+
+    // 2. IPv6 SOCKS5 UDP ASSOCIATE (ATYP=0x04) over standalone L4MuxUdp (512B + 1500B fragmented).
+    let (ctrl, udp_relay_addr) = socks5_udp_associate_v6(socks_addr).await;
+    assert!(
+        udp_relay_addr.is_ipv6(),
+        "IPv6 UDP ASSOCIATE relay address must be IPv6, got {udp_relay_addr}"
+    );
+    let udp_client = UdpSocket::bind("[::1]:0").await.unwrap();
+    let target_udp: SocketAddr = format!("[fd00::2]:{udp_echo_port}").parse().unwrap();
+
+    let mut recv_buf = vec![0u8; 65_536];
+    for (fill, size) in [(0x42u8, 512usize), (0x7au8, 1500usize)] {
+        let payload = vec![fill; size];
+        let req = encode_socks5_udp_packet_v6(target_udp, &payload);
+        udp_client.send_to(&req, udp_relay_addr).await.unwrap();
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(10), udp_client.recv_from(&mut recv_buf))
+                .await
+                .expect("IPv6 SOCKS5 L4Mux UDP echo timed out")
+                .unwrap();
+        let (from_addr, echo) = decode_socks5_udp_packet(&recv_buf[..n]);
+        assert_eq!(from_addr, target_udp);
+        assert_eq!(echo, payload.as_slice());
+    }
+    drop(ctrl);
+
+    // 3. IPv6 PortForward TCP + UDP over L4Mux with zero IPv4 assigned.
+    let mut pf_tcp = TcpStream::connect(format!("[::1]:{pf_tcp_port}"))
+        .await
+        .unwrap();
+    let pf_tcp_payload = vec![0x55u8; 64 * 1024];
+    pf_tcp.write_all(&pf_tcp_payload).await.unwrap();
+    pf_tcp.flush().await.unwrap();
+    pf_tcp.shutdown().await.unwrap();
+    let mut pf_tcp_echo = Vec::with_capacity(pf_tcp_payload.len());
+    pf_tcp.read_to_end(&mut pf_tcp_echo).await.unwrap();
+    assert_eq!(pf_tcp_echo, pf_tcp_payload);
+
+    let pf_udp_client = UdpSocket::bind("[::1]:0").await.unwrap();
+    let pf_udp_addr: SocketAddr = format!("[::1]:{pf_udp_port}").parse().unwrap();
+    pf_udp_client
+        .send_to(b"pf-ipv6-l4-mux-udp", pf_udp_addr)
+        .await
+        .unwrap();
+    let mut pf_ubuf = [0u8; 256];
+    let (ulen, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        pf_udp_client.recv_from(&mut pf_ubuf),
+    )
+    .await
+    .expect("IPv6 PortForward L4Mux UDP timed out")
+    .unwrap();
+    assert_eq!(&pf_ubuf[..ulen], b"pf-ipv6-l4-mux-udp");
+
+    wait_for_condition_named(
+        || async {
+            node_a.instance.l4_mux_metrics().active_streams == 0
+                && node_b.instance.l4_mux_metrics().active_streams == 0
+        },
+        Duration::from_secs(10),
+        "all IPv6 L4Mux active streams reclaimed",
+    )
+    .await;
+
+    let metrics_a = node_a.instance.l4_mux_metrics();
+    let metrics_b = node_b.instance.l4_mux_metrics();
+    assert!(metrics_a.streams_opened >= 5, "{metrics_a:?}");
+    assert!(metrics_b.streams_opened >= 5, "{metrics_b:?}");
+    assert!(metrics_a.udp_tx_packets >= 3, "{metrics_a:?}");
+    assert!(metrics_b.udp_rx_packets >= 3, "{metrics_b:?}");
+    assert_eq!(metrics_a.fallbacks_to_smoltcp, 0);
+    assert_eq!(metrics_a.active_streams, 0);
+    assert_eq!(metrics_b.active_streams, 0);
+
+    tcp_echo_task.abort();
+    udp_echo_task.abort();
+    node_b.stop().await;
+    node_a.stop().await;
+}

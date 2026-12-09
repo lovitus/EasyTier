@@ -1,4 +1,4 @@
-use std::{fmt::Debug, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt::Debug, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -136,6 +136,7 @@ type ListenerCreatorArc<Accepted> =
 pub(crate) struct ListenerFactory<Accepted> {
     creator: ListenerCreatorArc<Accepted>,
     must_succeed: bool,
+    wildcard_group: Option<u32>,
 }
 
 impl<Accepted> ListenerFactory<Accepted> {
@@ -146,7 +147,13 @@ impl<Accepted> ListenerFactory<Accepted> {
         Self {
             creator: Arc::new(creator),
             must_succeed,
+            wildcard_group: None,
         }
+    }
+
+    pub(crate) fn with_wildcard_group(mut self, wildcard_group: Option<u32>) -> Self {
+        self.wildcard_group = wildcard_group;
+        self
     }
 }
 
@@ -281,36 +288,103 @@ where
             .unwrap()
             .take()
             .ok_or_else(|| anyhow::anyhow!("listener manager is one-shot and already ran"))?;
-        let mut initial_listeners = Vec::with_capacity(self.factories.len());
+        enum InitialListenState<Accepted>
+        where
+            Accepted: Send + 'static,
+        {
+            Deferred,
+            Ready(RegisteredListener<Accepted>),
+            SuppressedPermanentFailure,
+        }
+
+        let mut initial_outcomes: Vec<
+            Option<Result<Box<dyn SocketListener<Accepted = Accepted>>, (Url, anyhow::Error)>>,
+        > = Vec::with_capacity(self.factories.len());
+        let mut wildcard_group_succeeded: HashMap<u32, bool> = HashMap::new();
+
         for factory in &self.factories {
-            initial_listeners.push(if factory.must_succeed {
-                let listener = tokio::select! {
+            if factory.wildcard_group.is_some() || factory.must_succeed {
+                let result = tokio::select! {
                     _ = self.cancel.cancelled() => {
                         anyhow::bail!("listener manager stopped during startup")
                     }
-                    result = listen_once(factory.creator.clone()) => {
-                        result.with_context(|| "required listener failed to start")?
-                    }
+                    result = listen_once_with_url(factory.creator.clone()) => result,
                 };
-                Some(listener)
+                match (factory.wildcard_group, result) {
+                    (None, Err((_, err))) => {
+                        return Err(err.context("required listener failed to start"));
+                    }
+                    (Some(group_id), Ok(listener)) => {
+                        wildcard_group_succeeded.insert(group_id, true);
+                        initial_outcomes.push(Some(Ok(listener)));
+                    }
+                    (Some(group_id), Err((url, err))) => {
+                        wildcard_group_succeeded.entry(group_id).or_insert(false);
+                        initial_outcomes.push(Some(Err((url, err))));
+                    }
+                    (None, Ok(listener)) => {
+                        initial_outcomes.push(Some(Ok(listener)));
+                    }
+                }
             } else {
-                None
-            });
+                initial_outcomes.push(None);
+            }
         }
         if self.cancel.is_cancelled() {
             anyhow::bail!("listener manager stopped during startup");
         }
-        let initial_listeners = initial_listeners
-            .into_iter()
-            .map(|listener| {
-                listener.map(|listener| {
-                    RegisteredListener::new(
-                        listener,
-                        self.events.clone(),
-                        self.registry.clone(),
-                        self.port_mapping.clone(),
-                    )
-                })
+        for (group_id, any_succeeded) in &wildcard_group_succeeded {
+            if !any_succeeded {
+                let first_error = self
+                    .factories
+                    .iter()
+                    .zip(initial_outcomes.iter_mut())
+                    .find_map(|(factory, outcome)| {
+                        if factory.wildcard_group == Some(*group_id)
+                            && let Some(Err((_, err))) = outcome.take()
+                        {
+                            Some(err)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        anyhow::anyhow!("all wildcard group {group_id} listeners failed")
+                    });
+                return Err(first_error.context("required wildcard listener group failed to start"));
+            }
+        }
+        let initial_states = self
+            .factories
+            .iter()
+            .zip(initial_outcomes)
+            .map(|(factory, outcome)| match outcome {
+                None => InitialListenState::Deferred,
+                Some(Ok(listener)) => InitialListenState::Ready(RegisteredListener::new(
+                    listener,
+                    self.events.clone(),
+                    self.registry.clone(),
+                    self.port_mapping.clone(),
+                )),
+                Some(Err((url, err))) => {
+                    if is_permanent_address_family_error(&err) {
+                        tracing::warn!(
+                            ?err,
+                            %url,
+                            wildcard_group = ?factory.wildcard_group,
+                            "wildcard listener address family unavailable; suppressing retry"
+                        );
+                        self.events.emit(CoreEvent::ListenerAddFailed {
+                            url,
+                            error: format!("{err:?}"),
+                            retry_count: 1,
+                            will_retry: false,
+                        });
+                        InitialListenState::SuppressedPermanentFailure
+                    } else {
+                        InitialListenState::Deferred
+                    }
+                }
             })
             .collect::<Vec<_>>();
 
@@ -321,7 +395,12 @@ where
             self.cancel.clone(),
         ));
 
-        for (factory, initial_listener) in self.factories.iter().zip(initial_listeners) {
+        for (factory, initial_state) in self.factories.iter().zip(initial_states) {
+            let initial_listener = match initial_state {
+                InitialListenState::Deferred => None,
+                InitialListenState::Ready(registered) => Some(registered),
+                InitialListenState::SuppressedPermanentFailure => continue,
+            };
             let cancel = self.cancel.clone();
             let listener = run_listener(
                 factory.creator.clone(),
@@ -358,18 +437,85 @@ where
     }
 }
 
-async fn listen_once<Accepted>(
+async fn listen_once_with_url<Accepted>(
     creator: ListenerCreatorArc<Accepted>,
-) -> anyhow::Result<Box<dyn SocketListener<Accepted = Accepted>>>
+) -> Result<Box<dyn SocketListener<Accepted = Accepted>>, (Url, anyhow::Error)>
 where
     Accepted: Send + 'static,
 {
     let mut listener = creator();
-    listener
-        .listen()
-        .await
-        .with_context(|| format!("failed to listen on {}", listener.local_url()))?;
-    Ok(listener)
+    let local_url = listener.local_url();
+    match listener.listen().await {
+        Ok(()) => Ok(listener),
+        Err(err) => Err((
+            local_url.clone(),
+            err.context(format!("failed to listen on {local_url}")),
+        )),
+    }
+}
+
+fn is_permanent_address_family_io_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    let Some(raw) = error.raw_os_error() else {
+        return false;
+    };
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        // EPROTONOSUPPORT (120), EAFNOSUPPORT (124), EADDRNOTAVAIL (126)
+        matches!(raw, 120 | 124 | 126)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "mips", target_arch = "mips64"))
+    ))]
+    {
+        // EPROTONOSUPPORT (93), EAFNOSUPPORT (97), EADDRNOTAVAIL (99)
+        matches!(raw, 93 | 97 | 99)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // EPROTONOSUPPORT (43), EAFNOSUPPORT (47), EADDRNOTAVAIL (49)
+        matches!(raw, 43 | 47 | 49)
+    }
+    #[cfg(windows)]
+    {
+        // WSAEPROTONOSUPPORT (10043), WSAEAFNOSUPPORT (10047), WSAEADDRNOTAVAIL (10049)
+        matches!(raw, 10043 | 10047 | 10049)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        windows
+    )))]
+    {
+        let _ = raw;
+        false
+    }
+}
+
+fn is_permanent_address_family_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(is_permanent_address_family_io_error)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1401,5 +1547,223 @@ mod tests {
         let _ = task.await;
         tokio::task::yield_now().await;
         assert_eq!(removals.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn wildcard_group_succeeds_when_sibling_binds_and_suppresses_permanent_family_retry() {
+        let handler = Arc::new(MockHandler::default());
+        let events = Arc::new(Events::default());
+        let registry = Arc::new(RunningListenerRegistry::default());
+        let v4_listen_count = Arc::new(AtomicUsize::new(0));
+        let v6_listen_count = Arc::new(AtomicUsize::new(0));
+        let mut manager = ListenerManager::new_with_registry(
+            handler.clone(),
+            events.clone(),
+            registry.clone(),
+            ListenerManagerOptions {
+                accept_retry_delay: Duration::from_millis(1),
+                listen_retry_delay: Duration::from_millis(2),
+            },
+        );
+
+        let v4_count = v4_listen_count.clone();
+        manager.add_factory(
+            ListenerFactory::new(
+                move || {
+                    Box::new(MockListener {
+                        url: "quic-hy2://0.0.0.0:11014".parse().unwrap(),
+                        listen_results: Arc::new(Mutex::new(VecDeque::from([Err(
+                            anyhow::Error::new(std::io::Error::new(
+                                std::io::ErrorKind::Unsupported,
+                                "EAFNOSUPPORT",
+                            )),
+                        )]))),
+                        accepts: Arc::new(Mutex::new(VecDeque::new())),
+                        listen_count: v4_count.clone(),
+                        drop_count: Arc::new(AtomicUsize::new(0)),
+                    })
+                },
+                true,
+            )
+            .with_wildcard_group(Some(1)),
+        );
+
+        let v6_count = v6_listen_count.clone();
+        manager.add_factory(
+            ListenerFactory::new(
+                move || {
+                    Box::new(MockListener {
+                        url: "quic-hy2://[::]:11014".parse().unwrap(),
+                        listen_results: Arc::new(Mutex::new(VecDeque::from([Ok(())]))),
+                        accepts: Arc::new(Mutex::new(VecDeque::from([Ok::<_, anyhow::Error>(42)]))),
+                        listen_count: v6_count.clone(),
+                        drop_count: Arc::new(AtomicUsize::new(0)),
+                    })
+                },
+                false,
+            )
+            .with_wildcard_group(Some(1)),
+        );
+
+        manager.run().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handler.accepted_notify.notified())
+            .await
+            .expect("v6 wildcard listener should handle accepted socket");
+        // Allow enough time for multiple 2ms retry intervals if a loop had spawned.
+        crate::foundation::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(v4_listen_count.load(Ordering::Relaxed), 1);
+        assert_eq!(v6_listen_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            registry.running_listeners(),
+            vec!["quic-hy2://[::]:11014".parse::<Url>().unwrap()]
+        );
+
+        let recorded_events = events.events.lock().unwrap();
+        let failed_events: Vec<_> = recorded_events
+            .iter()
+            .filter(|event| matches!(event, CoreEvent::ListenerAddFailed { .. }))
+            .collect();
+        assert_eq!(failed_events.len(), 1);
+        assert!(matches!(
+            failed_events[0],
+            CoreEvent::ListenerAddFailed {
+                url,
+                retry_count: 1,
+                will_retry: false,
+                ..
+            } if url.as_str() == "quic-hy2://0.0.0.0:11014"
+        ));
+    }
+
+    #[tokio::test]
+    async fn wildcard_group_fails_startup_when_all_members_fail() {
+        let handler = Arc::new(MockHandler::default());
+        let events = Arc::new(Events::default());
+        let mut manager = ListenerManager::new_with_events(handler, events.clone());
+
+        manager.add_factory(
+            ListenerFactory::new(
+                || {
+                    Box::new(MockListener {
+                        url: "quic-hy2://0.0.0.0:11014".parse().unwrap(),
+                        listen_results: Arc::new(Mutex::new(VecDeque::from([Err(
+                            anyhow::Error::new(std::io::Error::new(
+                                std::io::ErrorKind::AddrNotAvailable,
+                                "no ipv4",
+                            )),
+                        )]))),
+                        accepts: Arc::new(Mutex::new(VecDeque::new())),
+                        listen_count: Arc::new(AtomicUsize::new(0)),
+                        drop_count: Arc::new(AtomicUsize::new(0)),
+                    })
+                },
+                true,
+            )
+            .with_wildcard_group(Some(1)),
+        );
+        manager.add_factory(
+            ListenerFactory::new(
+                || {
+                    Box::new(MockListener {
+                        url: "quic-hy2://[::]:11014".parse().unwrap(),
+                        listen_results: Arc::new(Mutex::new(VecDeque::from([Err(
+                            anyhow::Error::new(std::io::Error::new(
+                                std::io::ErrorKind::AddrInUse,
+                                "port busy",
+                            )),
+                        )]))),
+                        accepts: Arc::new(Mutex::new(VecDeque::new())),
+                        listen_count: Arc::new(AtomicUsize::new(0)),
+                        drop_count: Arc::new(AtomicUsize::new(0)),
+                    })
+                },
+                false,
+            )
+            .with_wildcard_group(Some(1)),
+        );
+
+        let err = manager.run().await.unwrap_err();
+        assert!(format!("{err:#}").contains("wildcard listener group failed to start"));
+        assert!(events.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wildcard_group_retries_transient_error_when_sibling_succeeds() {
+        let handler = Arc::new(MockHandler::default());
+        let events = Arc::new(Events::default());
+        let v4_results = Arc::new(Mutex::new(VecDeque::from([
+            Err(anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "transient busy",
+            ))),
+            Err(anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "still busy",
+            ))),
+            Ok(()),
+        ])));
+        let v4_listen_count = Arc::new(AtomicUsize::new(0));
+        let mut manager = ListenerManager::new_with_options(
+            handler,
+            events.clone(),
+            ListenerManagerOptions {
+                accept_retry_delay: Duration::from_millis(1),
+                listen_retry_delay: Duration::from_millis(2),
+            },
+        );
+
+        let v4_results_clone = v4_results.clone();
+        let v4_count_clone = v4_listen_count.clone();
+        manager.add_factory(
+            ListenerFactory::new(
+                move || {
+                    Box::new(MockListener {
+                        url: "quic-hy2://0.0.0.0:11014".parse().unwrap(),
+                        listen_results: v4_results_clone.clone(),
+                        accepts: Arc::new(Mutex::new(VecDeque::new())),
+                        listen_count: v4_count_clone.clone(),
+                        drop_count: Arc::new(AtomicUsize::new(0)),
+                    })
+                },
+                true,
+            )
+            .with_wildcard_group(Some(1)),
+        );
+        manager.add_factory(
+            ListenerFactory::new(
+                || {
+                    Box::new(MockListener {
+                        url: "quic-hy2://[::]:11014".parse().unwrap(),
+                        listen_results: Arc::new(Mutex::new(VecDeque::from([Ok(())]))),
+                        accepts: Arc::new(Mutex::new(VecDeque::new())),
+                        listen_count: Arc::new(AtomicUsize::new(0)),
+                        drop_count: Arc::new(AtomicUsize::new(0)),
+                    })
+                },
+                false,
+            )
+            .with_wildcard_group(Some(1)),
+        );
+
+        manager.run().await.unwrap();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let added_count = events
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| matches!(event, CoreEvent::ListenerAdded { .. }))
+                    .count();
+                if added_count == 2 {
+                    break;
+                }
+                crate::foundation::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("transiently failing wildcard sibling should retry and recover");
+        assert!(v4_listen_count.load(Ordering::Relaxed) >= 3);
     }
 }

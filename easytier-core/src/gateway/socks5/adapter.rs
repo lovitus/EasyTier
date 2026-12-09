@@ -1,7 +1,7 @@
 //! Host-listener adapter that translates SOCKS5 sessions into data-plane calls.
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -54,7 +54,7 @@ impl<H> Socks5OverlayUdpRouter for DataPlaneRuntime<H>
 where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
 {
-    async fn has_overlay_route(&self, dst_ip: std::net::Ipv4Addr) -> bool {
+    async fn has_overlay_route(&self, dst_ip: IpAddr) -> bool {
         self.has_overlay_udp_route(dst_ip).await
     }
 

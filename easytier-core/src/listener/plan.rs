@@ -44,6 +44,7 @@ pub(crate) struct PlannedListener {
     pub url: Url,
     pub kind: ListenerKind,
     pub must_succeed: bool,
+    pub wildcard_group: Option<u32>,
     pub source: ListenerPlanSource,
 }
 
@@ -211,10 +212,12 @@ where
     let mut external = Vec::new();
     for listener in plan.listeners {
         let must_succeed = listener.must_succeed;
+        let wildcard_group = listener.wildcard_group;
         match listener.kind {
             ListenerKind::Ring => transports.push(TransportListenerConfig::Ring {
                 url: listener.url,
                 must_succeed,
+                wildcard_group,
             }),
             ListenerKind::TcpStream => {
                 let max_pending_upgrades = server_protocol
@@ -224,6 +227,7 @@ where
                     options: unresolved_tcp_listener_options(config.socket_context.clone()),
                     max_pending_upgrades,
                     must_succeed,
+                    wildcard_group,
                 });
             }
             ListenerKind::UdpSession => {
@@ -254,6 +258,7 @@ where
                     request,
                     accept_kind,
                     must_succeed,
+                    wildcard_group,
                 });
             }
             ListenerKind::External => external.push((listener, config.socket_context.clone())),
@@ -306,28 +311,42 @@ pub(crate) fn plan_listeners(
         url: ring_listener_url(request.self_id),
         kind: ListenerKind::Ring,
         must_succeed: true,
+        wildcard_group: None,
         source: ListenerPlanSource::Ring,
     });
 
+    let mut next_wildcard_group: u32 = 1;
     for url in request.listeners {
         let Some(kind) = registry.classify(&url) else {
             plan.failures.push(unsupported_listener(&url));
             continue;
         };
 
+        let ipv6_shadow = should_add_ipv6_shadow_listener(&url, request.enable_ipv6, registry)
+            .then(|| ipv6_shadow_listener(&url));
+        let wildcard_group = if matches!(ipv6_shadow, Some(Ok(_))) {
+            let group_id = next_wildcard_group;
+            next_wildcard_group = next_wildcard_group.wrapping_add(1).max(1);
+            Some(group_id)
+        } else {
+            None
+        };
+
         plan.listeners.push(PlannedListener {
             url: url.clone(),
             kind,
             must_succeed: true,
+            wildcard_group,
             source: ListenerPlanSource::Configured,
         });
 
-        if should_add_ipv6_shadow_listener(&url, request.enable_ipv6, registry) {
-            match ipv6_shadow_listener(&url) {
+        if let Some(shadow_result) = ipv6_shadow {
+            match shadow_result {
                 Ok(ipv6_url) => plan.listeners.push(PlannedListener {
                     url: ipv6_url,
                     kind,
                     must_succeed: false,
+                    wildcard_group,
                     source: ListenerPlanSource::Ipv6Shadow { original: url },
                 }),
                 Err(message) => plan.failures.push(ListenerPlanFailure { url, message }),
@@ -481,10 +500,26 @@ mod tests {
         assert_eq!(plan.listeners.len(), 3);
         assert_eq!(plan.listeners[2].url, "tcp://[::]:11010".parse().unwrap());
         assert!(!plan.listeners[2].must_succeed);
+        assert!(plan.listeners[1].wildcard_group.is_some());
+        assert_eq!(
+            plan.listeners[1].wildcard_group,
+            plan.listeners[2].wildcard_group
+        );
         assert!(matches!(
             plan.listeners[2].source,
             ListenerPlanSource::Ipv6Shadow { .. }
         ));
+
+        let explicit_v6 = plan_listeners(
+            ListenerPlanRequest::new(
+                uuid::Uuid::new_v4(),
+                vec!["tcp://[::]:11010".parse().unwrap()],
+                true,
+            ),
+            &registry(),
+        );
+        assert_eq!(explicit_v6.listeners.len(), 2);
+        assert_eq!(explicit_v6.listeners[1].wildcard_group, None);
     }
 
     #[test]

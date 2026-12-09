@@ -800,11 +800,15 @@ where
 {
     async fn open(&self, dst_addr: SocketAddr) -> anyhow::Result<Arc<PortForwardUdpFlow<H>>> {
         if self.data_plane.is_local_virtual_ip(dst_addr.ip()) {
+            let bind_addr: SocketAddr = if dst_addr.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
             let socket = self
                 .host
                 .bind_udp(
-                    UdpBindOptions::port_lease("0.0.0.0:0".parse().unwrap())
-                        .with_context(self.socket_context.clone()),
+                    UdpBindOptions::port_lease(bind_addr).with_context(self.socket_context.clone()),
                 )
                 .await?;
             Ok(Arc::new(PortForwardUdpFlow::Host(socket)))
@@ -1124,5 +1128,106 @@ mod tests {
         drop(second_slot);
         tokio::task::yield_now().await;
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn udp_flow_factory_matches_local_virtual_bind_family() {
+        use crate::{
+            config::{IpPrefix, peers::PeerRuntimeSnapshot, runtime::CoreRuntimeConfig},
+            host::packet::host_packet_channel,
+            peers::peer_manager::{PeerManagerCore, PortablePeerManagerConfig},
+        };
+        use std::net::IpAddr;
+
+        struct RecordingUdpHost {
+            bound_addrs: std::sync::Mutex<Vec<Option<SocketAddr>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VirtualTcpSocketFactory for RecordingUdpHost {
+            type Socket = TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                let (sock, _) = tokio::io::duplex(64);
+                Ok(TestTcpSocket(sock))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl VirtualTcpListenerFactory for RecordingUdpHost {
+            type Listener = RecoveringTcpListener;
+
+            async fn bind_tcp(
+                &self,
+                options: TcpListenOptions,
+            ) -> anyhow::Result<Arc<Self::Listener>> {
+                Ok(Arc::new(RecoveringTcpListener {
+                    accept_error: false,
+                    active: Arc::new(AtomicUsize::new(0)),
+                    address: options.bind.local_addr.unwrap(),
+                }))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl VirtualUdpSocketFactory for RecordingUdpHost {
+            type Socket = TestUdpSocket;
+
+            async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                self.bound_addrs.lock().unwrap().push(options.local_addr);
+                Ok(Arc::new(TestUdpSocket(
+                    options
+                        .local_addr
+                        .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap()),
+                )))
+            }
+        }
+
+        let mut snapshot = PeerRuntimeSnapshot::default();
+        snapshot.runtime.core.routes.ipv4 =
+            Some(IpPrefix::new("10.144.144.1".parse::<IpAddr>().unwrap(), 24).unwrap());
+        snapshot.runtime.core.routes.ipv6 =
+            Some(IpPrefix::new("fd00::1".parse::<IpAddr>().unwrap(), 64).unwrap());
+        let peer_config = PortablePeerManagerConfig::new(snapshot.runtime.clone());
+        let runtime_config =
+            CoreRuntimeConfigStore::new(CoreRuntimeConfig::default(), Arc::new(snapshot));
+        let (tx, _rx) = host_packet_channel();
+        let peer_manager =
+            Arc::new(PeerManagerCore::new_portable_for_test(peer_config, tx).unwrap());
+        let host = Arc::new(RecordingUdpHost {
+            bound_addrs: std::sync::Mutex::new(Vec::new()),
+        });
+        let data_plane = DataPlaneRuntime::new(
+            runtime_config,
+            peer_manager,
+            None,
+            host.clone(),
+            SocketContext::default(),
+        );
+        let factory = UdpFlowFactory {
+            data_plane,
+            host: host.clone(),
+            socket_context: SocketContext::default(),
+        };
+
+        factory
+            .open("[fd00::1]:5353".parse().unwrap())
+            .await
+            .unwrap();
+        factory
+            .open("10.144.144.1:5353".parse().unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *host.bound_addrs.lock().unwrap(),
+            vec![
+                Some("[::]:0".parse().unwrap()),
+                Some("0.0.0.0:0".parse().unwrap()),
+            ]
+        );
     }
 }

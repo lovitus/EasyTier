@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::{Arc, Mutex},
 };
 
@@ -35,29 +35,29 @@ pub(crate) trait Socks5OverlayUdpSocket: Send + Sync {
 
 #[async_trait::async_trait]
 pub(crate) trait Socks5OverlayUdpRouter: Send + Sync {
-    async fn has_overlay_route(&self, dst_ip: Ipv4Addr) -> bool;
+    async fn has_overlay_route(&self, dst_ip: IpAddr) -> bool;
     async fn bind_overlay_udp(&self) -> anyhow::Result<Arc<dyn Socks5OverlayUdpSocket>>;
 }
 
 #[derive(Default)]
 struct BoundedDnsCache {
-    entries: Mutex<HashMap<String, (IpAddr, Instant)>>,
+    entries: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
 }
 
 impl BoundedDnsCache {
-    fn get(&self, domain: &str) -> Option<IpAddr> {
+    fn get(&self, domain: &str) -> Option<Vec<IpAddr>> {
         let now = Instant::now();
         let mut guard = self.entries.lock().unwrap();
-        if let Some(&(ip, expires_at)) = guard.get(domain) {
-            if expires_at > now {
-                return Some(ip);
+        if let Some((ips, expires_at)) = guard.get(domain) {
+            if *expires_at > now {
+                return Some(ips.clone());
             }
             guard.remove(domain);
         }
         None
     }
 
-    fn insert(&self, domain: String, ip: IpAddr) {
+    fn insert(&self, domain: String, ips: Vec<IpAddr>) {
         let now = Instant::now();
         let mut guard = self.entries.lock().unwrap();
         guard.retain(|_, (_, expires_at)| *expires_at > now);
@@ -69,8 +69,37 @@ impl BoundedDnsCache {
         {
             guard.remove(&oldest_key);
         }
-        guard.insert(domain, (ip, now + UDP_DNS_CACHE_TTL));
+        guard.insert(domain, (ips, now + UDP_DNS_CACHE_TTL));
     }
+}
+
+async fn prioritize_dns_candidates(
+    overlay_router: Option<&Arc<dyn Socks5OverlayUdpRouter>>,
+    ips: Vec<IpAddr>,
+) -> Vec<IpAddr> {
+    let mut unique = Vec::with_capacity(ips.len());
+    for ip in ips {
+        if !unique.contains(&ip) {
+            unique.push(ip);
+        }
+    }
+    let Some(router) = overlay_router else {
+        unique.sort_by_key(IpAddr::is_ipv6);
+        return unique;
+    };
+    let mut overlay = Vec::new();
+    let mut non_overlay = Vec::new();
+    for ip in unique {
+        if router.has_overlay_route(ip).await {
+            overlay.push(ip);
+        } else {
+            non_overlay.push(ip);
+        }
+    }
+    overlay.sort_by_key(IpAddr::is_ipv6);
+    non_overlay.sort_by_key(IpAddr::is_ipv6);
+    overlay.extend(non_overlay);
+    overlay
 }
 
 /// Portable SOCKS command runtime backed exclusively by host capabilities.
@@ -104,33 +133,42 @@ where
         self
     }
 
-    async fn resolve_target(&self, target: TargetAddr) -> Result<SocketAddr> {
+    async fn resolve_target_candidates(&self, target: TargetAddr) -> Result<Vec<SocketAddr>> {
         match target {
-            TargetAddr::Ip(address) => Ok(address),
+            TargetAddr::Ip(address) => Ok(vec![address]),
             TargetAddr::Domain(domain, port) => {
-                if let Some(cached_ip) = self.dns_cache.get(&domain) {
-                    return Ok(SocketAddr::new(cached_ip, port));
+                let raw_ips = if let Some(cached_ips) = self.dns_cache.get(&domain) {
+                    cached_ips
+                } else {
+                    tracing::debug!(%domain, "attempting SOCKS DNS resolution");
+                    let resolved = self
+                        .dns
+                        .resolve(DnsQuery::new(domain.clone(), self.socket_context.clone()))
+                        .await
+                        .map_err(|error| {
+                            SocksError::Other(error.context(AddrError::DNSResolutionFailed))
+                        })?;
+                    if resolved.is_empty() {
+                        return Err(SocksError::Other(anyhow::Error::new(AddrError::Custom(
+                            format!("cannot resolve SOCKS domain {domain}"),
+                        ))));
+                    }
+                    self.dns_cache.insert(domain.clone(), resolved.clone());
+                    resolved
+                };
+                let ordered =
+                    prioritize_dns_candidates(self.overlay_router.as_ref(), raw_ips).await;
+                if ordered.is_empty() {
+                    return Err(SocksError::Other(anyhow::Error::new(AddrError::Custom(
+                        format!("cannot resolve SOCKS domain {domain}"),
+                    ))));
                 }
-                tracing::debug!(%domain, "attempting SOCKS DNS resolution");
-                let address = self
-                    .dns
-                    .resolve(DnsQuery::new(domain.clone(), self.socket_context.clone()))
-                    .await
-                    .map_err(|error| {
-                        SocksError::Other(error.context(AddrError::DNSResolutionFailed))
-                    })?
+                let addrs: Vec<SocketAddr> = ordered
                     .into_iter()
-                    // The TCP data plane only routes IPv4. Preserve its reply for IPv6-only targets.
-                    .min_by_key(IpAddr::is_ipv6)
-                    .ok_or_else(|| {
-                        SocksError::Other(anyhow::Error::new(AddrError::Custom(format!(
-                            "cannot resolve SOCKS domain {domain}"
-                        ))))
-                    })?;
-                self.dns_cache.insert(domain, address);
-                let address = SocketAddr::new(address, port);
-                tracing::debug!(%address, "SOCKS domain resolved");
-                Ok(address)
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect();
+                tracing::debug!(?addrs, "SOCKS domain resolved");
+                Ok(addrs)
             }
         }
     }
@@ -154,7 +192,12 @@ where
     H: VirtualUdpSocketFactory,
 {
     async fn resolve_dns(&self, target_addr: TargetAddr) -> Result<TargetAddr> {
-        self.resolve_target(target_addr).await.map(TargetAddr::Ip)
+        let addrs = self.resolve_target_candidates(target_addr).await?;
+        Ok(TargetAddr::Ip(addrs[0]))
+    }
+
+    async fn resolve_dns_candidates(&self, target_addr: TargetAddr) -> Result<Vec<SocketAddr>> {
+        self.resolve_target_candidates(target_addr).await
     }
 
     async fn bind_udp_association(&self) -> Result<Box<dyn Socks5UdpAssociation>> {
@@ -196,27 +239,35 @@ impl<H> HostSocks5UdpAssociation<H>
 where
     H: VirtualUdpSocketFactory,
 {
-    async fn resolve_udp_domain(&self, domain: &str, port: u16) -> Option<SocketAddr> {
-        if let Some(ip) = self.dns_cache.get(domain) {
-            return Some(SocketAddr::new(ip, port));
-        }
-        let ips = match self
-            .dns
-            .resolve(DnsQuery::new(
-                domain.to_owned(),
-                self.socket_context.clone(),
-            ))
-            .await
-        {
-            Ok(ips) => ips,
-            Err(error) => {
-                tracing::debug!(%domain, ?error, "SOCKS UDP DNS resolution failed; dropping datagram");
-                return None;
+    async fn resolve_udp_domain(&self, domain: &str, port: u16) -> Vec<SocketAddr> {
+        let raw_ips = if let Some(ips) = self.dns_cache.get(domain) {
+            ips
+        } else {
+            let ips = match self
+                .dns
+                .resolve(DnsQuery::new(
+                    domain.to_owned(),
+                    self.socket_context.clone(),
+                ))
+                .await
+            {
+                Ok(ips) => ips,
+                Err(error) => {
+                    tracing::debug!(%domain, ?error, "SOCKS UDP DNS resolution failed; dropping datagram");
+                    return Vec::new();
+                }
+            };
+            if ips.is_empty() {
+                return Vec::new();
             }
+            self.dns_cache.insert(domain.to_owned(), ips.clone());
+            ips
         };
-        let ip = ips.into_iter().min_by_key(IpAddr::is_ipv6)?;
-        self.dns_cache.insert(domain.to_owned(), ip);
-        Some(SocketAddr::new(ip, port))
+        prioritize_dns_candidates(self.overlay_router.as_ref(), raw_ips)
+            .await
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
     }
 
     async fn get_or_bind_overlay_udp(&self) -> Option<Arc<dyn Socks5OverlayUdpSocket>> {
@@ -302,29 +353,57 @@ where
             continue;
         }
 
-        let target = match target {
-            TargetAddr::Ip(address) => address,
+        let targets = match target {
+            TargetAddr::Ip(address) => vec![address],
             TargetAddr::Domain(domain, port) => {
-                let Some(resolved) = association.resolve_udp_domain(&domain, port).await else {
+                let resolved = association.resolve_udp_domain(&domain, port).await;
+                if resolved.is_empty() {
                     continue;
-                };
+                }
                 resolved
             }
         };
 
-        if let IpAddr::V4(dst_ipv4) = target.ip()
-            && let Some(router) = &association.overlay_router
-            && router.has_overlay_route(dst_ipv4).await
-        {
-            if let Some(overlay_sock) = association.get_or_bind_overlay_udp().await
-                && let Err(error) = overlay_sock.send_to(data, target).await
-            {
-                tracing::debug!(?error, %target, "overlay SOCKS UDP send failed");
+        let mut sent_overlay = false;
+        if let Some(router) = &association.overlay_router {
+            for &candidate in &targets {
+                if router.has_overlay_route(candidate.ip()).await {
+                    if let Some(overlay_sock) = association.get_or_bind_overlay_udp().await
+                        && let Err(error) = overlay_sock.send_to(data, candidate).await
+                    {
+                        tracing::debug!(?error, %candidate, "overlay SOCKS UDP send failed");
+                    }
+                    sent_overlay = true;
+                    break;
+                }
             }
+        }
+        if sent_overlay {
             continue;
         }
 
-        outbound.send_to(data, ipv4_mapped_addr(target)).await?;
+        let mut last_err = None;
+        for (idx, candidate) in targets.iter().copied().enumerate() {
+            match outbound.send_to(data, ipv4_mapped_addr(candidate)).await {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    if idx + 1 < targets.len() {
+                        tracing::debug!(
+                            %candidate,
+                            ?err,
+                            "SOCKS UDP outbound send failed; trying next resolved address"
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err.into());
+        }
     }
 }
 
@@ -466,14 +545,14 @@ mod tests {
     }
 
     struct MockOverlayRouter {
-        overlay_ip: Ipv4Addr,
+        overlay_ips: Vec<IpAddr>,
         socket: Arc<MockOverlayUdpSocket>,
     }
 
     #[async_trait::async_trait]
     impl Socks5OverlayUdpRouter for MockOverlayRouter {
-        async fn has_overlay_route(&self, dst_ip: Ipv4Addr) -> bool {
-            dst_ip == self.overlay_ip
+        async fn has_overlay_route(&self, dst_ip: IpAddr) -> bool {
+            self.overlay_ips.contains(&dst_ip)
         }
 
         async fn bind_overlay_udp(&self) -> anyhow::Result<Arc<dyn Socks5OverlayUdpSocket>> {
@@ -600,7 +679,7 @@ mod tests {
         let outbound = MockSocket::default();
         let overlay_socket = Arc::new(MockOverlayUdpSocket::default());
         let router = Arc::new(MockOverlayRouter {
-            overlay_ip: "198.51.100.44".parse().unwrap(),
+            overlay_ips: vec!["198.51.100.44".parse().unwrap()],
             socket: overlay_socket.clone(),
         });
 
@@ -644,5 +723,133 @@ mod tests {
             header[3],
             crate::gateway::socks5::codec::consts::SOCKS5_ADDR_TYPE_IPV6
         );
+    }
+
+    #[tokio::test]
+    async fn resolves_overlay_ipv6_before_non_overlay_ipv4_and_routes_ipv6_overlay_udp() {
+        struct MixedDns;
+
+        #[async_trait::async_trait]
+        impl DnsResolver for MixedDns {
+            async fn resolve(&self, query: DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
+                match query.host.as_str() {
+                    "mixed-overlay.example" => Ok(vec![
+                        "192.0.2.8".parse().unwrap(),
+                        "fd00::2".parse().unwrap(),
+                    ]),
+                    "dual.example" => Ok(vec![
+                        "192.0.2.9".parse().unwrap(),
+                        "2001:db8::9".parse().unwrap(),
+                    ]),
+                    host => anyhow::bail!("unexpected host {host}"),
+                }
+            }
+        }
+
+        struct FailIpv4UdpSocket {
+            sends: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VirtualUdpSocket for FailIpv4UdpSocket {
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok("[::]:42001".parse().unwrap())
+            }
+
+            async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+                if let IpAddr::V6(v6) = addr.ip()
+                    && v6.to_ipv4_mapped().is_some()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NetworkUnreachable,
+                        "ipv4 unreachable",
+                    ));
+                }
+                self.sends.lock().unwrap().push((data.to_vec(), addr));
+                Ok(data.len())
+            }
+
+            async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))
+            }
+        }
+
+        let overlay_socket = Arc::new(MockOverlayUdpSocket::default());
+        let router: Arc<dyn Socks5OverlayUdpRouter> = Arc::new(MockOverlayRouter {
+            overlay_ips: vec!["fd00::2".parse().unwrap()],
+            socket: overlay_socket.clone(),
+        });
+
+        let host = Arc::new(MockHost::default());
+        let runtime =
+            HostSocks5ServerRuntime::new(host, Arc::new(MixedDns), SocketContext::default())
+                .with_overlay_router(router.clone());
+        let candidates = runtime
+            .resolve_dns_candidates(TargetAddr::Domain("mixed-overlay.example".into(), 443))
+            .await
+            .unwrap();
+        assert_eq!(
+            candidates,
+            vec![
+                "[fd00::2]:443".parse::<SocketAddr>().unwrap(),
+                "192.0.2.8:443".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        let dual = runtime
+            .resolve_dns_candidates(TargetAddr::Domain("dual.example".into(), 443))
+            .await
+            .unwrap();
+        assert_eq!(
+            dual,
+            vec![
+                "192.0.2.9:443".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::9]:443".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        let client: SocketAddr = "[::1]:1000".parse().unwrap();
+        let inbound = Arc::new(MockSocket::default());
+        let mut overlay_req = new_udp_header(("mixed-overlay.example", 5353)).unwrap();
+        overlay_req.extend_from_slice(b"v6-overlay");
+        let mut fallback_req = new_udp_header(("dual.example", 53)).unwrap();
+        fallback_req.extend_from_slice(b"v6-fallback");
+        inbound
+            .receives
+            .lock()
+            .unwrap()
+            .extend([(overlay_req, client), (fallback_req, client)]);
+
+        let association = HostSocks5UdpAssociation {
+            inbound,
+            host: Arc::new(MockHost::default()),
+            dns: Arc::new(MixedDns),
+            dns_cache: Arc::new(BoundedDnsCache::default()),
+            socket_context: SocketContext::default(),
+            overlay_router: Some(router),
+            overlay_outbound: AsyncMutex::new(None),
+            overlay_bound: Notify::new(),
+            client: Mutex::new(None),
+        };
+        let outbound = FailIpv4UdpSocket {
+            sends: Mutex::new(Vec::new()),
+        };
+        let err = transfer_requests(&association, &outbound)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SocksError::Io(ref io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof
+        ));
+
+        let overlay_sends = overlay_socket.sends.lock().unwrap();
+        assert_eq!(overlay_sends.len(), 1);
+        assert_eq!(overlay_sends[0].0, b"v6-overlay");
+        assert_eq!(overlay_sends[0].1, "[fd00::2]:5353".parse().unwrap());
+
+        let direct_sends = outbound.sends.lock().unwrap();
+        assert_eq!(direct_sends.len(), 1);
+        assert_eq!(direct_sends[0].0, b"v6-fallback");
+        assert_eq!(direct_sends[0].1, "[2001:db8::9]:53".parse().unwrap());
     }
 }

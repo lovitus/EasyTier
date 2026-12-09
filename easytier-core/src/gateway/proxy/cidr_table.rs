@@ -27,16 +27,23 @@ impl ProxyCidrSnapshot {
 
 fn ipv4_cidr(prefix: &IpPrefix) -> Option<cidr::Ipv4Cidr> {
     let IpAddr::V4(address) = prefix.address else {
+        tracing::warn!(
+            address = %prefix.address,
+            prefix_len = prefix.prefix_len,
+            "ignoring IPv6 proxy-networks CIDR; subnet proxy CIDR translation supports IPv4 only"
+        );
         return None;
     };
     cidr::Ipv4Cidr::new(address, prefix.prefix_len).ok()
 }
 
 fn proxy_cidr_rule(config: &ProxyNetworkConfig) -> Option<ProxyCidrRule> {
-    Some(ProxyCidrRule {
-        cidr: ipv4_cidr(&config.real)?,
-        mapped_cidr: config.mapped.as_ref().and_then(ipv4_cidr),
-    })
+    let cidr = ipv4_cidr(&config.real)?;
+    let mapped_cidr = match config.mapped.as_ref() {
+        Some(mapped) => Some(ipv4_cidr(mapped)?),
+        None => None,
+    };
+    Some(ProxyCidrRule { cidr, mapped_cidr })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

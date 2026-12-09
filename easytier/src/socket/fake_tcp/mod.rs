@@ -100,6 +100,7 @@ async fn create_tun_off_runtime(
 
 pub(crate) struct FakeTcpSocketListener {
     addr: url::Url,
+    net_ns: NetNS,
     os_listener: Option<tokio::net::TcpListener>,
     // interface_name -> fake tcp stack
     stack_map: DashMap<String, Arc<stack::Stack>>,
@@ -112,15 +113,17 @@ impl std::fmt::Debug for FakeTcpSocketListener {
         formatter
             .debug_struct("FakeTcpSocketListener")
             .field("addr", &self.addr)
+            .field("net_ns", &self.net_ns)
             .field("listening", &self.os_listener.is_some())
             .finish()
     }
 }
 
 impl FakeTcpSocketListener {
-    pub(crate) fn new(addr: url::Url) -> Self {
+    pub(crate) fn new(addr: url::Url, net_ns: NetNS) -> Self {
         FakeTcpSocketListener {
             addr,
+            net_ns,
             os_listener: None,
             stack_map: DashMap::new(),
             ip_to_ifname: IpToIfNameCache::new(),
@@ -135,8 +138,9 @@ impl FakeTcpSocketListener {
                         tracing::warn!("accept fail with local_addr error");
                         continue;
                     };
-                    let Some((interface_name, mac)) =
-                        self.ip_to_ifname.get_ifname(&local_addr.ip())
+                    let Some((interface_name, mac)) = self
+                        .net_ns
+                        .run(|| self.ip_to_ifname.get_ifname(&local_addr.ip()))
                     else {
                         tracing::warn!("accept fail with interface_name error");
                         continue;
@@ -192,7 +196,7 @@ impl FakeTcpSocketListener {
             interface_name.to_string(),
             None,
             local_socket_addr,
-            NetNS::new(None),
+            self.net_ns.clone(),
         )
         .await?;
         tracing::info!(
@@ -381,10 +385,26 @@ impl FakeTcpSocketListener {
     }
 
     async fn listen_socket(&mut self) -> Result<(), TunnelError> {
-        let port = self.addr.port().unwrap_or(0);
-        let bind_addr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
-        let os_listener = tokio::net::TcpListener::bind(bind_addr).await?;
-        tracing::info!(port, "FakeTcpSocketListener listening");
+        let bind_addr = self
+            .net_ns
+            .run_async(|| SocketAddr::from_url(self.addr.clone(), IpVersion::Both))
+            .await?;
+        let os_listener = self.net_ns.run(|| {
+            let socket = if bind_addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                let socket = tokio::net::TcpSocket::new_v6()?;
+                socket2::SockRef::from(&socket).set_only_v6(true)?;
+                socket
+            };
+            #[cfg(not(target_os = "windows"))]
+            socket.set_reuseaddr(true)?;
+            socket.bind(bind_addr)?;
+            socket.listen(1024)
+        })?;
+        let actual_addr = os_listener.local_addr()?;
+        let _ = self.addr.set_port(Some(actual_addr.port()));
+        tracing::info!(port = actual_addr.port(), %actual_addr, "FakeTcpSocketListener listening");
         self.os_listener = Some(os_listener);
         Ok(())
     }
@@ -436,14 +456,24 @@ async fn connect_socket_with_cache(
         let local_ip = get_local_ip_for_destination(remote_addr.ip())
             .ok_or(TunnelError::InternalError("Failed to get local ip".into()))?;
 
-        let os_socket = tokio::net::TcpSocket::new_v4()?;
+        let (os_socket, bind_addr) = if remote_addr.is_ipv4() {
+            (
+                tokio::net::TcpSocket::new_v4()?,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            )
+        } else {
+            (
+                tokio::net::TcpSocket::new_v6()?,
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+            )
+        };
         // SO_MARK applies only to the kernel-visible "decoy" socket below.
         // The actual FakeTCP payload travels via crafted segments written
         // straight to the TUN device, which the kernel doesn't tag with
         // SO_MARK. Operators relying on fwmark for FakeTCP must mark the
         // TUN device's traffic with a separate nftables/iptables rule.
         crate::tunnel::common::apply_socket_mark(&socket2::SockRef::from(&os_socket), socket_mark)?;
-        os_socket.bind("0.0.0.0:0".parse().unwrap())?;
+        os_socket.bind(bind_addr)?;
         let local_addr = SocketAddr::new(local_ip, os_socket.local_addr()?.port());
 
         let (interface_name, mac) =
@@ -511,8 +541,10 @@ mod tests {
                 }
             }
 
-            let mut listener =
-                FakeTcpSocketListener::new("faketcp://0.0.0.0:31011".parse().unwrap());
+            let mut listener = FakeTcpSocketListener::new(
+                "faketcp://0.0.0.0:31011".parse().unwrap(),
+                NetNS::new(None),
+            );
             listener.listen().await.unwrap();
             let (server_ready_tx, server_ready_rx) = tokio::sync::oneshot::channel();
 
@@ -539,5 +571,61 @@ mod tests {
         })
         .await
         .expect("FakeTCP socket ping-pong timed out");
+    }
+
+    #[test]
+    fn faketcp_listener_retains_configured_netns() {
+        let listener = FakeTcpSocketListener::new(
+            "faketcp://[::]:11013".parse().unwrap(),
+            NetNS::new(Some("isolated-ns".to_owned())),
+        );
+        assert_eq!(listener.net_ns.name().as_deref(), Some("isolated-ns"));
+    }
+
+    #[tokio::test]
+    async fn faketcp_socket_ipv6_pingpong() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            #[cfg(target_family = "unix")]
+            {
+                if unsafe { nix::libc::geteuid() } != 0 {
+                    return;
+                }
+            }
+            if get_local_ip_for_destination(std::net::Ipv6Addr::LOCALHOST.into()).is_none() {
+                return;
+            }
+
+            let mut listener =
+                FakeTcpSocketListener::new("faketcp://[::1]:0".parse().unwrap(), NetNS::new(None));
+            listener.listen().await.unwrap();
+            let port = listener.local_url().port().unwrap();
+            let (server_ready_tx, server_ready_rx) = tokio::sync::oneshot::channel();
+
+            let server = tokio::spawn(async move {
+                let mut socket = listener.accept().await.unwrap();
+                server_ready_tx.send(()).unwrap();
+                let mut request = [0; 4];
+                socket.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"ping");
+                socket.write_all(b"pong").await.unwrap();
+            });
+
+            let mut socket = connect_socket(
+                SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
+                None,
+                NetNS::new(None),
+            )
+            .await
+            .unwrap();
+            server_ready_rx.await.unwrap();
+            socket.write_all(b"ping").await.unwrap();
+            let mut response = [0; 4];
+            socket.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"pong");
+
+            server.await.unwrap();
+        })
+        .await
+        .expect("FakeTCP IPv6 socket ping-pong timed out");
     }
 }

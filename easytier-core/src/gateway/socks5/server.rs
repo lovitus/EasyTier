@@ -2,11 +2,10 @@ use super::codec::{
     AuthenticationMethod, ReplyError, Result, Socks5Command, SocksError, TargetAddr, consts,
     read_address,
 };
+use crate::foundation::time::{Duration, Instant};
 use anyhow::Context;
 use std::io;
-use std::net::IpAddr;
-use std::net::Ipv4Addr;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -133,7 +132,11 @@ pub(crate) fn resolve_udp_reply_ip(
     if !bind_ip.is_unspecified() {
         return bind_ip;
     }
-    IpAddr::V4(Ipv4Addr::LOCALHOST)
+    if bind_addr.is_ipv6() || local_stream_addr.is_some_and(|addr| addr.is_ipv6()) {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
 }
 
 impl<A: Authentication> Config<A> {
@@ -197,6 +200,16 @@ pub(crate) trait Socks5UdpAssociation: Send {
 pub(crate) trait Socks5ServerRuntime: Send + Sync {
     async fn resolve_dns(&self, target_addr: TargetAddr) -> Result<TargetAddr>;
 
+    async fn resolve_dns_candidates(&self, target_addr: TargetAddr) -> Result<Vec<SocketAddr>> {
+        match self.resolve_dns(target_addr).await? {
+            TargetAddr::Ip(addr) => Ok(vec![addr]),
+            TargetAddr::Domain(_, _) => Err(io::Error::other(
+                "domain must be resolved when SOCKS DNS resolution is enabled",
+            )
+            .into()),
+        }
+    }
+
     async fn bind_udp_association(&self) -> Result<Box<dyn Socks5UdpAssociation>>;
 }
 
@@ -209,6 +222,7 @@ pub(crate) struct Socks5Socket<
     inner: T,
     config: Arc<Config<A>>,
     target_addr: Option<TargetAddr>,
+    resolved_addrs: Vec<SocketAddr>,
     cmd: Option<Socks5Command>,
     /// Socket address which will be used in the reply message.
     reply_ip: Option<IpAddr>,
@@ -229,6 +243,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             inner: socket,
             config,
             target_addr: None,
+            resolved_addrs: Vec::new(),
             cmd: None,
             reply_ip: None,
             tcp_connector,
@@ -499,7 +514,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
 
     /// Reply error to the client with the reply code according to the RFC.
     async fn reply_error(&mut self, error: &ReplyError) -> Result<()> {
-        let reply = new_reply(error, "0.0.0.0:0".parse().unwrap());
+        let bind_addr = match self.reply_ip {
+            Some(IpAddr::V6(_)) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            Some(IpAddr::V4(_)) | None => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        };
+        let reply = new_reply(error, bind_addr);
         debug!("reply error to be written: {:?}", &reply);
 
         self.inner
@@ -582,11 +601,20 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
     /// if config flag has been turned off: `Config::dns_resolve == false`.
     pub async fn resolve_dns(&mut self) -> Result<()> {
         trace!("resolving dns");
+        self.resolved_addrs.clear();
         if let Some(target_addr) = self.target_addr.take() {
             // decide whether we have to resolve DNS or not
             self.target_addr = match target_addr {
-                TargetAddr::Domain(_, _) => Some(self.runtime.resolve_dns(target_addr).await?),
-                TargetAddr::Ip(_) => Some(target_addr),
+                TargetAddr::Domain(_, _) => {
+                    let addrs = self.runtime.resolve_dns_candidates(target_addr).await?;
+                    let primary = *addrs.first().context("resolved address list is empty")?;
+                    self.resolved_addrs = addrs;
+                    Some(TargetAddr::Ip(primary))
+                }
+                TargetAddr::Ip(addr) => {
+                    self.resolved_addrs.push(addr);
+                    Some(TargetAddr::Ip(addr))
+                }
             };
         }
 
@@ -614,28 +642,71 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
     /// Connect to the target address that the client wants,
     /// then forward the data between them (client <=> target address).
     async fn execute_command_connect(&mut self) -> Result<()> {
-        let addr = match self.target_addr.as_ref().context("target_addr empty")? {
-            TargetAddr::Ip(addr) => *addr,
-            TargetAddr::Domain(_, _) => {
-                return Err(io::Error::other(
-                    "domain must be resolved when SOCKS DNS resolution is enabled",
-                )
-                .into());
+        let addrs: Vec<SocketAddr> = if !self.resolved_addrs.is_empty() {
+            self.resolved_addrs.clone()
+        } else {
+            match self.target_addr.as_ref().context("target_addr empty")? {
+                TargetAddr::Ip(addr) => vec![*addr],
+                TargetAddr::Domain(_, _) => {
+                    return Err(io::Error::other(
+                        "domain must be resolved when SOCKS DNS resolution is enabled",
+                    )
+                    .into());
+                }
             }
         };
 
-        // TCP connect with timeout, to avoid memory leak for connection that takes forever
-        let outbound = self
-            .tcp_connector
-            .tcp_connect(addr, self.config.request_timeout)
-            .await?;
+        // TCP connect with timeout, trying resolved candidates sequentially on failure.
+        let mut last_err = None;
+        let mut outbound = None;
+        let start = Instant::now();
+        let total_timeout = Duration::from_secs(self.config.request_timeout);
+        for (idx, addr) in addrs.iter().copied().enumerate() {
+            let remaining_secs = if idx == 0 {
+                self.config.request_timeout
+            } else {
+                let elapsed = start.elapsed();
+                if elapsed >= total_timeout {
+                    break;
+                }
+                total_timeout.saturating_sub(elapsed).as_secs().max(1)
+            };
+            match self.tcp_connector.tcp_connect(addr, remaining_secs).await {
+                Ok(stream) => {
+                    outbound = Some(stream);
+                    break;
+                }
+                Err(err) => {
+                    if idx + 1 < addrs.len() {
+                        debug!(
+                            %addr,
+                            ?err,
+                            attempt = idx + 1,
+                            total = addrs.len(),
+                            "SOCKS5 TCP connect candidate failed; trying next address"
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+        let outbound = match outbound {
+            Some(stream) => stream,
+            None => {
+                return Err(last_err.unwrap_or_else(|| ReplyError::ConnectionTimeout.into()));
+            }
+        };
 
         debug!("Connected to remote destination");
 
+        let bind_ip = match self.reply_ip {
+            Some(IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            Some(IpAddr::V4(_)) | None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
         self.inner
             .write(&new_reply(
                 &ReplyError::Succeeded,
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0),
+                SocketAddr::new(bind_ip, 0),
             ))
             .await
             .context("Can't write successful reply")?;
@@ -1098,6 +1169,7 @@ mod tests {
                 "0.0.0.0:1080".parse().unwrap(),
                 "127.0.0.1".parse().unwrap(),
             ),
+            (None, "[::]:1080".parse().unwrap(), "::1".parse().unwrap()),
         ] {
             assert_eq!(resolve_udp_reply_ip(stream_local, bind_addr), expected);
         }
@@ -1251,5 +1323,116 @@ mod tests {
             .unwrap();
         assert!(result.is_ok());
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn ipv6_session_connect_replies_ipv6_bnd_addr_and_falls_back_across_dns_candidates() {
+        struct MultiCandidateRuntime;
+
+        #[async_trait::async_trait]
+        impl Socks5ServerRuntime for MultiCandidateRuntime {
+            async fn resolve_dns(&self, target_addr: TargetAddr) -> Result<TargetAddr> {
+                match target_addr {
+                    TargetAddr::Domain(_, port) => Ok(TargetAddr::Ip(SocketAddr::new(
+                        "192.0.2.8".parse().unwrap(),
+                        port,
+                    ))),
+                    TargetAddr::Ip(addr) => Ok(TargetAddr::Ip(addr)),
+                }
+            }
+
+            async fn resolve_dns_candidates(
+                &self,
+                target_addr: TargetAddr,
+            ) -> Result<Vec<SocketAddr>> {
+                match target_addr {
+                    TargetAddr::Domain(_, port) => Ok(vec![
+                        SocketAddr::new("192.0.2.8".parse().unwrap(), port),
+                        SocketAddr::new("2001:db8::8".parse().unwrap(), port),
+                    ]),
+                    TargetAddr::Ip(addr) => Ok(vec![addr]),
+                }
+            }
+
+            async fn bind_udp_association(&self) -> Result<Box<dyn Socks5UdpAssociation>> {
+                Err(SocksError::Io(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unused",
+                )))
+            }
+        }
+
+        struct FallbackConnector {
+            attempts: Mutex<Vec<SocketAddr>>,
+            outbound: Mutex<Option<DuplexStream>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncTcpConnector for FallbackConnector {
+            type S = DuplexStream;
+
+            async fn tcp_connect(&self, addr: SocketAddr, _timeout_s: u64) -> Result<Self::S> {
+                self.attempts.lock().unwrap().push(addr);
+                if addr.is_ipv4() {
+                    return Err(ReplyError::NetworkUnreachable.into());
+                }
+                self.outbound
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .context("outbound missing")
+                    .map_err(Into::into)
+            }
+        }
+
+        let (server_stream, mut client_stream) = tokio::io::duplex(1024);
+        let (outbound, mut destination_stream) = tokio::io::duplex(1024);
+        let mut config = Config::<AcceptAuthentication>::default();
+        config.set_allow_no_auth(true);
+        let connector = FallbackConnector {
+            attempts: Mutex::new(Vec::new()),
+            outbound: Mutex::new(Some(outbound)),
+        };
+        let socket = Socks5Socket::new(
+            server_stream,
+            Arc::new(config),
+            connector,
+            Arc::new(MultiCandidateRuntime),
+        )
+        .with_reply_ip(Some("::1".parse().unwrap()));
+        let task = tokio::spawn(socket.upgrade_to_socks5());
+
+        client_stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method_reply = [0u8; 2];
+        client_stream.read_exact(&mut method_reply).await.unwrap();
+        assert_eq!(method_reply, [5, 0]);
+
+        let domain = b"dual.example";
+        let mut req = vec![5, 1, 0, 3, domain.len() as u8];
+        req.extend_from_slice(domain);
+        req.extend_from_slice(&443u16.to_be_bytes());
+        client_stream.write_all(&req).await.unwrap();
+
+        let mut reply = [0u8; 22];
+        client_stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0..4], [5, 0, 0, consts::SOCKS5_ADDR_TYPE_IPV6]);
+        assert_eq!(&reply[4..20], &Ipv6Addr::LOCALHOST.octets());
+        assert_eq!(&reply[20..22], &[0, 0]);
+
+        client_stream.write_all(b"ok").await.unwrap();
+        let mut buf = [0u8; 2];
+        destination_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+
+        drop(client_stream);
+        drop(destination_stream);
+        let upgraded = task.await.unwrap().unwrap();
+        assert_eq!(
+            *upgraded.tcp_connector.attempts.lock().unwrap(),
+            vec![
+                "192.0.2.8:443".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::8]:443".parse::<SocketAddr>().unwrap(),
+            ]
+        );
     }
 }

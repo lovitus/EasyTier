@@ -218,34 +218,62 @@ where
         }
 
         let transport = ManualTransport::from_url(&endpoint.url)?;
-        let connected = if transport == ManualTransport::ByteStream {
-            ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
+        let tunnel = if transport == ManualTransport::ByteStream {
+            let connected =
+                ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?);
+            self.protocol
+                .upgrade_client(connected, endpoint.url)
+                .await?
         } else {
-            let remote_addr = resolve_url_addrs(
+            let raw_addrs = resolve_url_addrs(
                 &endpoint.url,
                 manual_default_port(&endpoint.url),
                 self.options.socket_context(transport, ip_version),
                 self.dns.as_ref(),
             )
-            .await?
-            .choose(&mut rand::thread_rng())
-            .copied()
-            .ok_or(TunnelError::NoDnsRecordFound(ip_version))?;
-            connect_resolved(
-                self.host.clone(),
-                transport,
-                remote_addr,
-                Vec::new(),
-                self.options.tcp_bind.clone(),
-                self.options.udp_bind.clone(),
-            )
-            .await?
-        };
-
-        let tunnel = self
-            .protocol
-            .upgrade_client(connected, endpoint.url)
             .await?;
+            let mut candidates = Vec::with_capacity(raw_addrs.len());
+            for addr in raw_addrs {
+                if !candidates.contains(&addr) {
+                    candidates.push(addr);
+                }
+            }
+            if candidates.is_empty() {
+                return Err(TunnelError::NoDnsRecordFound(ip_version).into());
+            }
+            let mut last_error = None;
+            let mut connected_tunnel = None;
+            for remote_addr in candidates {
+                match connect_resolved(
+                    self.host.clone(),
+                    transport,
+                    remote_addr,
+                    Vec::new(),
+                    self.options.tcp_bind.clone(),
+                    self.options.udp_bind.clone(),
+                )
+                .await
+                {
+                    Ok(connected) => {
+                        match self
+                            .protocol
+                            .upgrade_client(connected, endpoint.url.clone())
+                            .await
+                        {
+                            Ok(tunnel) => {
+                                connected_tunnel = Some(tunnel);
+                                break;
+                            }
+                            Err(error) => last_error = Some(error),
+                        }
+                    }
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            connected_tunnel.ok_or_else(|| {
+                last_error.unwrap_or_else(|| TunnelError::NoDnsRecordFound(ip_version).into())
+            })?
+        };
         Ok(apply_resolved_endpoint_info(
             tunnel,
             requested_url,
@@ -905,7 +933,7 @@ where
                 let peer_manager = data.peer_manager.upgrade().ok_or_else(|| {
                     anyhow::anyhow!("peer manager is gone, cannot resolve connector")
                 })?;
-                let remote_addr = resolve_remote_addr(
+                let remote_addrs = resolve_remote_addrs(
                     peer_manager.as_ref(),
                     data.host.as_ref(),
                     data.dns.as_ref(),
@@ -914,21 +942,25 @@ where
                     data.options.socket_context(transport, ip_version),
                 )
                 .await?;
-                let bind_addrs = if data.options.bind_device
-                    && data.options.allow_interface_bind
-                    && transport.supports_interface_bind()
-                {
-                    collect_bind_addrs(
-                        peer_manager.as_ref(),
-                        data.host.as_ref(),
-                        transport.is_udp(),
-                        remote_addr,
-                    )
-                    .await?
-                } else {
-                    Vec::new()
-                };
-                Ok((remote_addr, bind_addrs))
+                let mut candidates = Vec::with_capacity(remote_addrs.len());
+                for remote_addr in remote_addrs {
+                    let bind_addrs = if data.options.bind_device
+                        && data.options.allow_interface_bind
+                        && transport.supports_interface_bind()
+                    {
+                        collect_bind_addrs(
+                            peer_manager.as_ref(),
+                            data.host.as_ref(),
+                            transport.is_udp(),
+                            remote_addr,
+                        )
+                        .await?
+                    } else {
+                        Vec::new()
+                    };
+                    candidates.push((remote_addr, bind_addrs));
+                }
+                Ok(candidates)
             })
             .await?,
         ),
@@ -952,26 +984,65 @@ where
                 });
         }
         let transport = transport.expect("non-Ring endpoint should have a transport");
-        let connected = match resolved {
-            Some((remote_addr, bind_addrs)) => {
-                interface_connect_pending = !bind_addrs.is_empty();
-                let result = connect_resolved(
-                    data.host.clone(),
-                    transport,
-                    remote_addr,
-                    bind_addrs,
-                    data.options.tcp_bind.clone(),
-                    data.options.udp_bind.clone(),
-                )
-                .await;
-                interface_connect_pending = false;
-                result?
+        match resolved {
+            Some(candidates) => {
+                let total = candidates.len();
+                let mut last_error = None;
+                for (idx, (remote_addr, bind_addrs)) in candidates.into_iter().enumerate() {
+                    let remaining = connect_timeout
+                        .checked_sub(started_at.elapsed())
+                        .filter(|remaining| !remaining.is_zero())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("connect timeout after {:?}", started_at.elapsed())
+                        })?;
+                    let remaining_count = (total - idx) as u32;
+                    let attempt_timeout = if remaining_count <= 1 {
+                        remaining
+                    } else {
+                        (remaining / remaining_count).max(Duration::from_millis(250).min(remaining))
+                    };
+                    interface_connect_pending = !bind_addrs.is_empty();
+                    let attempt = async {
+                        let connected = connect_resolved(
+                            data.host.clone(),
+                            transport,
+                            remote_addr,
+                            bind_addrs,
+                            data.options.tcp_bind.clone(),
+                            data.options.udp_bind.clone(),
+                        )
+                        .await?;
+                        data.protocol
+                            .upgrade_client(connected, endpoint.url.clone())
+                            .await
+                    };
+                    match crate::foundation::time::timeout(attempt_timeout, attempt).await {
+                        Ok(Ok(tunnel)) => {
+                            interface_connect_pending = false;
+                            return Ok(tunnel);
+                        }
+                        Ok(Err(error)) => {
+                            interface_connect_pending = false;
+                            last_error = Some(error);
+                        }
+                        Err(_) => {
+                            interface_connect_pending = false;
+                            last_error =
+                                Some(anyhow::anyhow!("connect timeout after {attempt_timeout:?}"));
+                        }
+                    }
+                }
+                Err(last_error.unwrap_or_else(|| {
+                    anyhow::anyhow!("no candidate addresses for {}", endpoint.url)
+                }))
             }
             None => {
-                ConnectedTransport::ByteStream(data.host.connect_byte_stream(&endpoint.url).await?)
+                let connected = ConnectedTransport::ByteStream(
+                    data.host.connect_byte_stream(&endpoint.url).await?,
+                );
+                data.protocol.upgrade_client(connected, endpoint.url).await
             }
-        };
-        data.protocol.upgrade_client(connected, endpoint.url).await
+        }
     })
     .await
     .map_err(|error| {
@@ -1032,22 +1103,29 @@ where
     }
 }
 
-pub(crate) async fn resolve_remote_addr<H>(
+pub(crate) async fn resolve_remote_addrs<H>(
     peer_manager: &PeerManagerCore,
     host: &H,
     dns: &dyn DnsResolver,
     url: &Url,
     default_port: u16,
     context: SocketContext,
-) -> anyhow::Result<SocketAddr>
+) -> anyhow::Result<Vec<SocketAddr>>
 where
     H: ManualConnectorHost,
 {
     let ip_version = context.ip_version;
     let addrs = resolve_url_addrs(url, default_port, context.clone(), dns).await?;
+    let mut deduped = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        if !deduped.contains(&addr) {
+            deduped.push(addr);
+        }
+    }
     let mut usable = Vec::new();
     let mut rejected_reason = None;
-    for addr in addrs {
+    let mut route_error = None;
+    for addr in deduped {
         let SocketAddr::V6(v6_addr) = addr else {
             usable.push(addr);
             continue;
@@ -1069,7 +1147,9 @@ where
                 ));
             }
             Ok(_) => usable.push(addr),
-            Err(error) => return Err(error),
+            Err(error) => {
+                route_error = Some(error);
+            }
         }
     }
 
@@ -1077,9 +1157,28 @@ where
         if let Some(reason) = rejected_reason {
             anyhow::bail!("{reason}, refusing overlay-backed underlay connection");
         }
+        if let Some(error) = route_error {
+            return Err(error);
+        }
         return Err(TunnelError::NoDnsRecordFound(ip_version).into());
     }
-    usable
+    Ok(usable)
+}
+
+pub(crate) async fn resolve_remote_addr<H>(
+    peer_manager: &PeerManagerCore,
+    host: &H,
+    dns: &dyn DnsResolver,
+    url: &Url,
+    default_port: u16,
+    context: SocketContext,
+) -> anyhow::Result<SocketAddr>
+where
+    H: ManualConnectorHost,
+{
+    let ip_version = context.ip_version;
+    resolve_remote_addrs(peer_manager, host, dns, url, default_port, context)
+        .await?
         .choose(&mut rand::thread_rng())
         .copied()
         .ok_or_else(|| TunnelError::NoDnsRecordFound(ip_version).into())
@@ -1749,5 +1848,176 @@ mod tests {
             BTreeSet::from([quic_hy2_helper.clone(), permanent_peer])
         );
         assert!(state.reconnecting.contains(&quic_hy2_helper));
+    }
+
+    #[tokio::test]
+    async fn manual_tunnel_connector_tries_all_candidate_addrs_on_mixed_dns_response() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+        struct DummyTcp(DuplexStream, SocketAddr, SocketAddr);
+
+        impl AsyncRead for DummyTcp {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for DummyTcp {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+        impl crate::socket::tcp::VirtualTcpSocket for DummyTcp {
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(self.1)
+            }
+            fn peer_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(self.2)
+            }
+        }
+
+        struct DualStackFallbackHost {
+            attempted: Mutex<Vec<SocketAddr>>,
+            _server_stream: Mutex<Option<DuplexStream>>,
+        }
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for DualStackFallbackHost {
+            type Socket = DummyTcp;
+            async fn connect_tcp(
+                &self,
+                options: TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                self.attempted.lock().unwrap().push(options.remote_addr);
+                if options.remote_addr.is_ipv4() {
+                    anyhow::bail!("simulated ipv4 unreachable");
+                }
+                let (client, server) = tokio::io::duplex(64);
+                *self._server_stream.lock().unwrap() = Some(server);
+                Ok(DummyTcp(
+                    client,
+                    "[::1]:40000".parse().unwrap(),
+                    options.remote_addr,
+                ))
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for DualStackFallbackHost {
+            type Socket = crate::host::testkit::TestUdpSocket;
+            async fn bind_udp(
+                &self,
+                _options: UdpBindOptions,
+            ) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for DualStackFallbackHost {
+            async fn local_addr_for_remote(
+                &self,
+                remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                Ok(remote_addr)
+            }
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                Ok(ManualInterfaceAddrs {
+                    interface_ipv4s: Vec::new(),
+                    interface_ipv6s: vec![Ipv6Addr::LOCALHOST],
+                    public_ipv6: None,
+                })
+            }
+        }
+
+        struct PassThroughEndpointResolver;
+        #[async_trait]
+        impl ManualEndpointResolver for PassThroughEndpointResolver {
+            async fn resolve_endpoint(&self, url: &Url) -> anyhow::Result<Url> {
+                Ok(url.clone())
+            }
+        }
+
+        struct OkProtocol;
+        #[async_trait]
+        impl ClientProtocolUpgrader<DummyTcp> for OkProtocol {
+            fn supports_scheme(&self, scheme: &str) -> bool {
+                scheme == "tcp"
+            }
+            fn connect_timeout(&self, _scheme: &str) -> Option<Duration> {
+                Some(Duration::from_secs(2))
+            }
+            async fn upgrade_client(
+                &self,
+                connected: ConnectedTransport<DummyTcp>,
+                requested_url: Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                let ConnectedTransport::Tcp(sock) = connected else {
+                    unreachable!();
+                };
+                Ok(crate::connectivity::protocol::raw::upgrade_connected_tcp(
+                    sock,
+                    requested_url,
+                )?)
+            }
+        }
+
+        let host = Arc::new(DualStackFallbackHost {
+            attempted: Mutex::new(Vec::new()),
+            _server_stream: Mutex::new(None),
+        });
+        let dns = Arc::new(StaticDnsResolver {
+            ips: vec![
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ],
+            queries: Mutex::new(Vec::new()),
+        });
+        let connector = ManualTunnelConnector::new(
+            host.clone(),
+            dns,
+            Arc::new(PassThroughEndpointResolver),
+            Arc::new(OkProtocol),
+            ManualConnectorOptions::default(),
+        );
+
+        let tunnel = connector
+            .connect("tcp://dual.example:11010".parse().unwrap(), IpVersion::Both)
+            .await
+            .unwrap();
+        assert_eq!(
+            tunnel.info().unwrap().resolved_remote_addr,
+            Some("tcp://[::1]:11010".parse::<Url>().unwrap().into())
+        );
+        let attempted = host.attempted.lock().unwrap().clone();
+        assert_eq!(
+            attempted,
+            vec![
+                "192.0.2.99:11010".parse::<SocketAddr>().unwrap(),
+                "[::1]:11010".parse::<SocketAddr>().unwrap()
+            ]
+        );
     }
 }

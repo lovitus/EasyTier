@@ -30,8 +30,21 @@ impl Default for ManualEndpointDiscoveryConfig {
             http_ip_version: IpVersion::Both,
             http_tcp_bind: TcpBindOptions::default(),
             dns_record_context: SocketContext::default(),
-            srv_protocols: vec!["tcp".to_owned(), "udp".to_owned()],
+            srv_protocols: vec!["quic-hy2".to_owned(), "tcp".to_owned(), "udp".to_owned()],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_srv_protocols_include_quic_hy2() {
+        let cfg = ManualEndpointDiscoveryConfig::default();
+        assert!(cfg.srv_protocols.iter().any(|p| p == "quic-hy2"));
+        assert!(cfg.srv_protocols.iter().any(|p| p == "tcp"));
+        assert!(cfg.srv_protocols.iter().any(|p| p == "udp"));
     }
 }
 
@@ -58,6 +71,15 @@ where
         Self {
             _host: std::marker::PhantomData,
         }
+    }
+
+    pub(crate) fn with_transport_priority(
+        self,
+        _transport_priority: std::sync::Arc<
+            arc_swap::ArcSwap<crate::connectivity::transport_priority::TransportPriority>,
+        >,
+    ) -> Self {
+        self
     }
 }
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     io::Write as _,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -8,7 +8,10 @@ use std::{
 
 use anyhow::Context as _;
 use easytier_core::{
-    connectivity::composite::{ConnectorEnvironment, ConnectorHostAdapter},
+    connectivity::{
+        composite::{ConnectorEnvironment, ConnectorHostAdapter},
+        transport_priority::TransportPriority,
+    },
     instance::CoreInstance,
     socket::{NetNamespace, SocketContext},
     tunnel::Tunnel,
@@ -97,7 +100,8 @@ pub fn normalize_bootstrap_peer_urls(urls: &[url::Url]) -> Vec<url::Url> {
 }
 
 /// Atomically persists live outbound peer URLs to `<state_dir>/bootstrap_peers_<instance>.json`.
-/// Does not overwrite an existing non-empty snapshot when `urls` is empty.
+/// Does not overwrite an existing non-empty snapshot when `urls` is empty, and skips writing
+/// when the normalized URL set matches the already-persisted v1 snapshot on disk.
 pub fn save_bootstrap_peers_snapshot(
     state_dir: &Path,
     instance_key: &str,
@@ -108,10 +112,24 @@ pub fn save_bootstrap_peers_snapshot(
         return Ok(None);
     }
 
+    let target = bootstrap_peers_snapshot_path(state_dir, instance_key);
+    if let Ok(raw) = std::fs::read_to_string(&target)
+        && let Ok(PersistedBootstrapPeersCompat::Versioned(existing)) =
+            serde_json::from_str::<PersistedBootstrapPeersCompat>(&raw)
+        && existing.version == 1
+    {
+        let existing_normalized = normalize_bootstrap_peer_urls(&existing.urls);
+        let existing_set: BTreeSet<&str> =
+            existing_normalized.iter().map(url::Url::as_str).collect();
+        let next_set: BTreeSet<&str> = normalized.iter().map(url::Url::as_str).collect();
+        if existing_set == next_set {
+            return Ok(None);
+        }
+    }
+
     std::fs::create_dir_all(state_dir)
         .with_context(|| format!("failed to create state_dir {}", state_dir.display()))?;
 
-    let target = bootstrap_peers_snapshot_path(state_dir, instance_key);
     let sanitized = sanitize_instance_key(instance_key);
     let tmp_path = state_dir.join(format!(
         ".bootstrap_peers_{sanitized}.tmp-{}-{}",
@@ -180,15 +198,36 @@ pub fn load_bootstrap_peers_snapshot(state_dir: &Path, instance_key: &str) -> Ve
     }
 }
 
+pub fn filter_bootstrap_peer_urls_for_priority(
+    urls: Vec<url::Url>,
+    priority: &TransportPriority,
+) -> Vec<url::Url> {
+    urls.into_iter()
+        .filter(|url| priority.allows_auto_dial(url.scheme()))
+        .collect()
+}
+
 /// Feeds persisted bootstrap peer URLs from `state_dir` into `add_runtime_bootstrap_helper`
-/// when starting an instance.
+/// when starting an instance, filtering against the active `TransportPriority` without
+/// modifying the saved snapshot on disk.
 pub fn restore_instance_bootstrap_peers(
     instance: &CoreInstance<NativeInstanceHost>,
     state_dir: &Path,
 ) -> usize {
     let urls = load_bootstrap_peers_snapshot(state_dir, instance.instance_name());
+    let priority = instance.peer_manager().transport_priority();
     let mut loaded = 0usize;
+    let mut skipped_by_priority = 0usize;
     for url in urls {
+        if !priority.allows_auto_dial(url.scheme()) {
+            skipped_by_priority += 1;
+            tracing::debug!(
+                instance = instance.instance_name(),
+                %url,
+                "skipping persisted bootstrap helper url disallowed by transport priority"
+            );
+            continue;
+        }
         match instance.add_runtime_bootstrap_helper(url.clone()) {
             Ok(()) => loaded += 1,
             Err(err) => {
@@ -201,10 +240,11 @@ pub fn restore_instance_bootstrap_peers(
             }
         }
     }
-    if loaded > 0 {
+    if loaded > 0 || skipped_by_priority > 0 {
         tracing::info!(
             instance = instance.instance_name(),
             loaded,
+            skipped_by_priority,
             "restored persisted bootstrap peer helpers"
         );
     }
@@ -353,6 +393,64 @@ mod tests {
             load_bootstrap_peers_snapshot(dir.path(), "prod/mesh:1"),
             loaded
         );
+
+        // Unchanged normalized URL set (even reordered or with non-persistable schemes) skips write.
+        let reordered = vec![urls[1].clone(), urls[0].clone(), urls[3].clone()];
+        assert!(
+            save_bootstrap_peers_snapshot(dir.path(), "prod/mesh:1", &reordered)
+                .unwrap()
+                .is_none()
+        );
+
+        // Changed normalized URL set triggers atomic write.
+        let updated = vec![
+            urls[0].clone(),
+            "quic-hy2://[2001:db8::1]:11014?stealth=salamander"
+                .parse()
+                .unwrap(),
+        ];
+        assert!(
+            save_bootstrap_peers_snapshot(dir.path(), "prod/mesh:1", &updated)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            load_bootstrap_peers_snapshot(dir.path(), "prod/mesh:1"),
+            updated
+        );
+    }
+
+    #[test]
+    fn bootstrap_restore_filter_respects_stealth_first_without_mutating_disk_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mixed: Vec<url::Url> = vec![
+            "tcp://203.0.113.20:11010".parse().unwrap(),
+            "quic-hy2://198.51.100.10:11014?stealth=salamander"
+                .parse()
+                .unwrap(),
+            "udp://203.0.113.21:11010".parse().unwrap(),
+            "quic-hy2://[2001:db8::10]:11014".parse().unwrap(),
+        ];
+        let path = save_bootstrap_peers_snapshot(dir.path(), "filter-inst", &mixed)
+            .unwrap()
+            .unwrap();
+        let raw_before = std::fs::read_to_string(&path).unwrap();
+
+        let loaded = load_bootstrap_peers_snapshot(dir.path(), "filter-inst");
+        let stealth_filtered =
+            filter_bootstrap_peer_urls_for_priority(loaded.clone(), &TransportPriority::auto());
+        assert_eq!(
+            stealth_filtered,
+            vec![mixed[1].clone(), mixed[3].clone()],
+            "StealthFirst restore must skip unmasked tcp/udp schemes"
+        );
+
+        let compat_filtered = filter_bootstrap_peer_urls_for_priority(
+            loaded,
+            &TransportPriority::compatibility_first(),
+        );
+        assert_eq!(compat_filtered, mixed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw_before);
     }
 
     #[test]

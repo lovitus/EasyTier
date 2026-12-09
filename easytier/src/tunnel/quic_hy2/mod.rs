@@ -1004,6 +1004,33 @@ impl fmt::Debug for QuicHy2TunnelConnector {
     }
 }
 
+fn can_route_udp(target: SocketAddr) -> bool {
+    let bind_addr: SocketAddr = if target.is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    };
+    let Ok(socket) = std::net::UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    socket.connect(target).is_ok()
+}
+
+fn order_candidate_addrs(addrs: Vec<SocketAddr>, net_ns: &NetNS) -> Vec<SocketAddr> {
+    let mut deduped = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        if !deduped.contains(&addr) {
+            deduped.push(addr);
+        }
+    }
+    let (mut routable, unroutable): (Vec<SocketAddr>, Vec<SocketAddr>) =
+        net_ns.run(|| deduped.into_iter().partition(|addr| can_route_udp(*addr)));
+    let mut rng = rand::thread_rng();
+    routable.shuffle(&mut rng);
+    routable.extend(unroutable);
+    routable
+}
+
 impl QuicHy2TunnelConnector {
     pub fn new(remote_url: url::Url, options: QuicHy2Options) -> Self {
         let active_conns = options
@@ -1017,7 +1044,7 @@ impl QuicHy2TunnelConnector {
         }
     }
 
-    async fn resolve_remote_addr(&self) -> Result<SocketAddr, TunnelError> {
+    async fn resolve_remote_addrs(&self) -> Result<Vec<SocketAddr>, TunnelError> {
         let net_ns = NetNS::from_socket_context(&self.options.socket_context);
         let addrs = net_ns
             .run_async(|| socket_addrs(&self.remote_url, || Some(QUIC_HY2_DEFAULT_PORT)))
@@ -1030,29 +1057,26 @@ impl QuicHy2TunnelConnector {
             })?;
 
         let explicit_ipv6 = matches!(self.remote_url.host(), Some(url::Host::Ipv6(_)));
-        let candidates: Vec<SocketAddr> = addrs
+        let filtered: Vec<SocketAddr> = addrs
             .into_iter()
             .filter(|addr| self.options.enable_ipv6 || explicit_ipv6 || addr.is_ipv4())
             .collect();
-
-        candidates
-            .choose(&mut rand::thread_rng())
-            .copied()
-            .ok_or(TunnelError::NoDnsRecordFound(
+        let candidates = order_candidate_addrs(filtered, &net_ns);
+        if candidates.is_empty() {
+            return Err(TunnelError::NoDnsRecordFound(
                 easytier_core::tunnel::IpVersion::Both,
-            ))
-    }
-
-    pub async fn connect_tunnel(&self) -> Result<Box<dyn Tunnel>, TunnelError> {
-        if self.remote_url.scheme() != QUIC_HY2_SCHEME {
-            return Err(TunnelError::InvalidProtocol(
-                self.remote_url.scheme().to_owned(),
             ));
         }
+        Ok(candidates)
+    }
 
-        let profile = QuicHy2Profile::resolve(&self.remote_url, &self.options.quic_hy2_profile)?;
-
-        let remote_addr = self.resolve_remote_addr().await?;
+    async fn connect_to_addr(
+        &self,
+        remote_addr: SocketAddr,
+        profile: QuicHy2Profile,
+        attempt_timeout: Duration,
+    ) -> Result<Box<dyn Tunnel>, TunnelError> {
+        let attempt_deadline = tokio::time::Instant::now() + attempt_timeout;
         let bind_addr = match remote_addr {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -1122,27 +1146,34 @@ impl QuicHy2TunnelConnector {
             .connect_with(client_cfg, remote_addr, &sni)
             .with_context(|| format!("quic-hy2 failed to initiate connect to {remote_addr}"))?;
 
-        let conn = tokio::time::timeout(QUIC_HY2_CONNECT_TIMEOUT, connecting)
+        let remaining = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let conn = tokio::time::timeout(remaining, connecting)
             .await
             .map_err(TunnelError::Timeout)?
             .with_context(|| format!("quic-hy2 TLS connect to {remote_addr} failed"))?;
         cleanup.conn = Some(conn.clone());
 
-        let (mut send, mut recv) = tokio::time::timeout(QUIC_HY2_CONNECT_TIMEOUT, conn.open_bi())
+        let remaining = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (mut send, mut recv) = tokio::time::timeout(remaining, conn.open_bi())
             .await
             .map_err(TunnelError::Timeout)?
             .context("quic-hy2 open_bi Control Stream 0 failed")?;
 
         let auth_secret =
             derive_auth_secret_key(&self.options.network_name, &self.options.network_secret);
-        let (ctrl_send, outcome) = client_authenticate_stream0(
-            &conn,
-            &mut send,
-            &mut recv,
-            &auth_secret,
-            mbps_to_bytes_per_sec(rx_mbps),
+        let remaining = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (ctrl_send, outcome) = tokio::time::timeout(
+            remaining,
+            client_authenticate_stream0(
+                &conn,
+                &mut send,
+                &mut recv,
+                &auth_secret,
+                mbps_to_bytes_per_sec(rx_mbps),
+            ),
         )
-        .await?;
+        .await
+        .map_err(TunnelError::Timeout)??;
 
         if let Some(brutal) = &brutal_state {
             brutal.set_negotiated_peer_rx_bps(outcome.peer_rx_bps);
@@ -1174,6 +1205,64 @@ impl QuicHy2TunnelConnector {
             profile,
             info,
         ))
+    }
+
+    async fn connect_candidates(
+        &self,
+        candidates: Vec<SocketAddr>,
+        profile: QuicHy2Profile,
+    ) -> Result<Box<dyn Tunnel>, TunnelError> {
+        let deadline = tokio::time::Instant::now() + QUIC_HY2_CONNECT_TIMEOUT;
+        let total = candidates.len();
+        let mut last_err: Option<TunnelError> = None;
+
+        for (idx, remote_addr) in candidates.into_iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let remaining_count = (total - idx) as u32;
+            let attempt_timeout = if remaining_count <= 1 {
+                remaining
+            } else {
+                (remaining / remaining_count).max(Duration::from_millis(500).min(remaining))
+            };
+            match self
+                .connect_to_addr(remote_addr, profile, attempt_timeout)
+                .await
+            {
+                Ok(tunnel) => return Ok(tunnel),
+                Err(err) => {
+                    tracing::debug!(
+                        ?err,
+                        %remote_addr,
+                        url = %self.remote_url,
+                        "quic-hy2 candidate dial failed"
+                    );
+                    if matches!(err, TunnelError::ProtocolError(_))
+                        || !matches!(last_err, Some(TunnelError::ProtocolError(_)))
+                    {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(TunnelError::NoDnsRecordFound(
+            easytier_core::tunnel::IpVersion::Both,
+        )))
+    }
+
+    pub async fn connect_tunnel(&self) -> Result<Box<dyn Tunnel>, TunnelError> {
+        if self.remote_url.scheme() != QUIC_HY2_SCHEME {
+            return Err(TunnelError::InvalidProtocol(
+                self.remote_url.scheme().to_owned(),
+            ));
+        }
+
+        let profile = QuicHy2Profile::resolve(&self.remote_url, &self.options.quic_hy2_profile)?;
+        let candidates = self.resolve_remote_addrs().await?;
+        self.connect_candidates(candidates, profile).await
     }
 }
 
@@ -2226,6 +2315,52 @@ mod tests {
 
             tx.close().await.unwrap();
             server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn order_candidate_addrs_deduplicates_and_retains_all_candidates() {
+        let a1: SocketAddr = "192.0.2.99:11014".parse().unwrap();
+        let a2: SocketAddr = "[2001:db8::1]:11014".parse().unwrap();
+        let ordered = order_candidate_addrs(vec![a1, a2, a1, a2], &NetNS::new(None));
+        assert_eq!(ordered.len(), 2);
+        assert!(ordered.contains(&a1));
+        assert!(ordered.contains(&a2));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_hy2_connector_falls_through_unreachable_candidate_to_reachable_listener() {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let mut server_opts = QuicHy2Options::new("mesh-multi-cand", "secret-multi-cand");
+            server_opts.bind_device = false;
+            let mut listener =
+                QuicHy2TunnelListener::new("quic-hy2://127.0.0.1:0".parse().unwrap(), server_opts);
+            listener.listen().await.unwrap();
+            let bound_addr: SocketAddr =
+                format!("127.0.0.1:{}", listener.local_url().port().unwrap())
+                    .parse()
+                    .unwrap();
+
+            let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+            let mut client_opts = QuicHy2Options::new("mesh-multi-cand", "secret-multi-cand");
+            client_opts.bind_device = false;
+            let connector = QuicHy2TunnelConnector::new(
+                "quic-hy2://dual.example:11014".parse().unwrap(),
+                client_opts,
+            );
+            let unreachable: SocketAddr = "192.0.2.99:11014".parse().unwrap();
+            let tunnel = connector
+                .connect_candidates(vec![unreachable, bound_addr], QuicHy2Profile::Baseline)
+                .await
+                .unwrap();
+            assert_eq!(
+                tunnel.info().unwrap().resolved_remote_addr,
+                Some(format!("quic-hy2://{bound_addr}").into())
+            );
+            let _accepted = accept_task.await.unwrap();
         })
         .await
         .unwrap();

@@ -37,37 +37,115 @@ use crate::{
 use easytier_core::socket::{NetNamespace, tcp::TcpBindOptions, udp::UdpBindOptions};
 
 #[cfg(feature = "dns-resolver")]
-pub fn get_default_resolver_config() -> ResolverConfig {
+fn can_route_udp(target: SocketAddr) -> bool {
+    let bind_addr: SocketAddr = if target.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    let Ok(socket) = std::net::UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    socket.connect(target).is_ok()
+}
+
+#[cfg(feature = "dns-resolver")]
+fn family_route_availability() -> (bool, bool) {
+    let has_v4 = can_route_udp("223.5.5.5:53".parse().unwrap());
+    let has_v6 = can_route_udp("[2606:4700:4700::1111]:53".parse().unwrap());
+    (has_v4, has_v6)
+}
+
+#[cfg(feature = "dns-resolver")]
+pub(crate) fn default_resolver_config_for_families(has_v4: bool, has_v6: bool) -> ResolverConfig {
     let mut default_resolve_config = ResolverConfig::new();
-    default_resolve_config.add_name_server(NameServerConfig::new(
-        "223.5.5.5:53".parse().unwrap(),
-        Protocol::Udp,
-    ));
-    default_resolve_config.add_name_server(NameServerConfig::new(
-        "180.184.1.1:53".parse().unwrap(),
-        Protocol::Udp,
-    ));
+    if has_v4 {
+        default_resolve_config.add_name_server(NameServerConfig::new(
+            "223.5.5.5:53".parse().unwrap(),
+            Protocol::Udp,
+        ));
+        default_resolve_config.add_name_server(NameServerConfig::new(
+            "180.184.1.1:53".parse().unwrap(),
+            Protocol::Udp,
+        ));
+    }
+    if has_v6 {
+        default_resolve_config.add_name_server(NameServerConfig::new(
+            "[2400:3200::1]:53".parse().unwrap(),
+            Protocol::Udp,
+        ));
+        default_resolve_config.add_name_server(NameServerConfig::new(
+            "[2606:4700:4700::1111]:53".parse().unwrap(),
+            Protocol::Udp,
+        ));
+    }
     default_resolve_config
 }
 
 #[cfg(feature = "dns-resolver")]
-fn resolver_config() -> (ResolverConfig, ResolverOpts) {
-    let system_cfg = read_system_conf();
-    let mut config = get_default_resolver_config();
-    let mut options = ResolverOpts::default();
-    if let Ok(system) = system_cfg {
-        for name_server in system.0.name_servers() {
-            config.add_name_server(name_server.clone());
+pub fn get_default_resolver_config() -> ResolverConfig {
+    let (has_v4, has_v6) = family_route_availability();
+    default_resolver_config_for_families(has_v4, has_v6)
+}
+
+#[cfg(feature = "dns-resolver")]
+fn read_system_conf_for_netns(netns: Option<&NetNS>) -> Option<(ResolverConfig, ResolverOpts)> {
+    #[cfg(target_os = "linux")]
+    if let Some(ns_name) = netns.and_then(NetNS::name)
+        && ns_name != crate::common::netns::ROOT_NETNS_NAME
+    {
+        let path = format!("/etc/netns/{ns_name}/resolv.conf");
+        if let Ok(contents) = std::fs::read(&path)
+            && let Ok(parsed) = hickory_resolver::system_conf::parse_resolv_conf(contents)
+        {
+            return Some(parsed);
         }
-        options = system.1;
+    }
+    let _ = netns;
+    read_system_conf().ok()
+}
+
+#[cfg(feature = "dns-resolver")]
+fn build_resolver_config(
+    system_cfg: Option<(ResolverConfig, ResolverOpts)>,
+    has_v4: bool,
+    has_v6: bool,
+) -> (ResolverConfig, ResolverOpts) {
+    let (config, mut options) = match system_cfg {
+        Some((system_config, system_options)) if !system_config.name_servers().is_empty() => {
+            (system_config, system_options)
+        }
+        Some((_, system_options)) => (
+            default_resolver_config_for_families(has_v4, has_v6),
+            system_options,
+        ),
+        None => (
+            default_resolver_config_for_families(has_v4, has_v6),
+            ResolverOpts::default(),
+        ),
+    };
+    if config.name_servers().is_empty() {
+        tracing::debug!(
+            "system dns config missing/empty and no public v4/v6 default route detected"
+        );
     }
     options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
     (config, options)
 }
 
 #[cfg(feature = "dns-resolver")]
+fn resolver_config_for_netns(netns: Option<&NetNS>) -> (ResolverConfig, ResolverOpts) {
+    let system_cfg = read_system_conf_for_netns(netns);
+    let (has_v4, has_v6) = match netns {
+        Some(ns) => ns.run(family_route_availability),
+        None => family_route_availability(),
+    };
+    build_resolver_config(system_cfg, has_v4, has_v6)
+}
+
+#[cfg(feature = "dns-resolver")]
 static RESOLVER: Lazy<Arc<Resolver<GenericConnector<TokioRuntimeProvider>>>> = Lazy::new(|| {
-    let (config, options) = resolver_config();
+    let (config, options) = resolver_config_for_netns(None);
     let builder = TokioResolver::builder_with_config(config, TokioConnectionProvider::default())
         .with_options(options);
     Arc::new(builder.build())
@@ -269,7 +347,8 @@ impl RuntimeDnsResolver {
     // request-scoped so pooled DNS sockets cannot outlive that namespace.
     #[cfg(feature = "dns-resolver")]
     fn contextual_resolver(context: RuntimeDnsIoContext) -> ContextualResolver {
-        let (config, options) = resolver_config();
+        let netns = context.netns();
+        let (config, options) = resolver_config_for_netns(Some(&netns));
         let provider = GenericConnector::new(RuntimeDnsIoProvider::new(context));
         Resolver::builder_with_config(config, provider)
             .with_options(options)
@@ -644,5 +723,64 @@ mod tests {
                 vec![SocketAddr::from(([127, 0, 0, 1], expected_port))]
             );
         }
+    }
+
+    #[cfg(feature = "dns-resolver")]
+    #[test]
+    fn resolver_config_guards_ipv4_fallbacks_when_system_conf_succeeds_or_ipv6_only() {
+        let mut sys = ResolverConfig::new();
+        sys.add_name_server(NameServerConfig::new(
+            "[2001:db8::53]:53".parse().unwrap(),
+            Protocol::Udp,
+        ));
+
+        // 1. Valid system conf preserves only explicit nameservers (even if IPv4 route exists).
+        let (cfg, opts) = build_resolver_config(Some((sys, ResolverOpts::default())), true, true);
+        let addrs: Vec<SocketAddr> = cfg.name_servers().iter().map(|ns| ns.socket_addr).collect();
+        assert_eq!(
+            addrs,
+            vec!["[2001:db8::53]:53".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(opts.ip_strategy, LookupIpStrategy::Ipv4AndIpv6);
+
+        // 2. Missing/empty system conf on IPv6-only host uses only IPv6 fallbacks.
+        let (v6_only_cfg, _) = build_resolver_config(None, false, true);
+        let v6_addrs: Vec<SocketAddr> = v6_only_cfg
+            .name_servers()
+            .iter()
+            .map(|ns| ns.socket_addr)
+            .collect();
+        assert!(!v6_addrs.is_empty());
+        assert!(v6_addrs.iter().all(SocketAddr::is_ipv6));
+
+        let empty_sys = ResolverConfig::new();
+        let (empty_v6_cfg, _) =
+            build_resolver_config(Some((empty_sys, ResolverOpts::default())), false, true);
+        let empty_v6_addrs: Vec<SocketAddr> = empty_v6_cfg
+            .name_servers()
+            .iter()
+            .map(|ns| ns.socket_addr)
+            .collect();
+        assert_eq!(empty_v6_addrs, v6_addrs);
+
+        // 3. Missing system conf on IPv4-only host uses only IPv4 fallbacks.
+        let (v4_only_cfg, _) = build_resolver_config(None, true, false);
+        let v4_addrs: Vec<SocketAddr> = v4_only_cfg
+            .name_servers()
+            .iter()
+            .map(|ns| ns.socket_addr)
+            .collect();
+        assert!(!v4_addrs.is_empty());
+        assert!(v4_addrs.iter().all(SocketAddr::is_ipv4));
+
+        // 4. Dual-stack fallback includes both families.
+        let (dual_cfg, _) = build_resolver_config(None, true, true);
+        let dual_addrs: Vec<SocketAddr> = dual_cfg
+            .name_servers()
+            .iter()
+            .map(|ns| ns.socket_addr)
+            .collect();
+        assert!(dual_addrs.iter().any(SocketAddr::is_ipv4));
+        assert!(dual_addrs.iter().any(SocketAddr::is_ipv6));
     }
 }

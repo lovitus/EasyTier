@@ -692,10 +692,13 @@ where
                 url: listener.url,
                 socket_context,
             };
-            external_factories.push(ListenerFactory::new(
-                move || factory.create(request.clone()),
-                listener.must_succeed,
-            ));
+            external_factories.push(
+                ListenerFactory::new(
+                    move || factory.create(request.clone()),
+                    listener.must_succeed,
+                )
+                .with_wildcard_group(listener.wildcard_group),
+            );
         }
         for request in host_listener_registrations {
             let factory = external_listener_factory.clone().unwrap();
@@ -745,12 +748,15 @@ where
             })
         });
         let manual = if let Some(protocol) = &protocol {
-            let endpoint_resolver = Arc::new(CoreManualEndpointResolver::new(
-                host.clone(),
-                dns.clone(),
-                dns_records,
-                endpoint_discovery,
-            ));
+            let endpoint_resolver = Arc::new(
+                CoreManualEndpointResolver::new(
+                    host.clone(),
+                    dns.clone(),
+                    dns_records,
+                    endpoint_discovery,
+                )
+                .with_transport_priority(peer_manager.transport_priority_handle()),
+            );
             let manual = ManualConnectorManager::new(
                 peer_manager.clone(),
                 host.clone(),

@@ -1,6 +1,7 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Empty};
 use hyper::{Request, header};
@@ -15,7 +16,7 @@ use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
 use crate::{
-    connectivity::transport,
+    connectivity::{transport, transport_priority::TransportPriority},
     host::dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord},
     socket::{
         IpVersion, SocketContext,
@@ -47,6 +48,7 @@ where
     dns: Arc<dyn DnsResolver>,
     dns_records: Arc<dyn DnsRecordResolver>,
     config: ManualEndpointDiscoveryConfig,
+    transport_priority: Arc<ArcSwap<TransportPriority>>,
 }
 
 impl<H> CoreManualEndpointResolver<H>
@@ -64,7 +66,16 @@ where
             dns,
             dns_records,
             config,
+            transport_priority: Arc::new(ArcSwap::from_pointee(TransportPriority::auto())),
         }
+    }
+
+    pub(crate) fn with_transport_priority(
+        mut self,
+        transport_priority: Arc<ArcSwap<TransportPriority>>,
+    ) -> Self {
+        self.transport_priority = transport_priority;
+        self
     }
 }
 
@@ -95,20 +106,24 @@ where
             }
             "txt" => {
                 let host = endpoint_host(url)?;
+                let priority = self.transport_priority.load();
                 resolve_txt_endpoint(
                     self.dns_records.as_ref(),
                     host,
                     self.config.dns_record_context.clone(),
+                    &priority,
                 )
                 .await
             }
             "srv" => {
                 let host = endpoint_host(url)?;
+                let priority = self.transport_priority.load();
                 resolve_srv_endpoint(
                     self.dns_records.as_ref(),
                     host,
                     &self.config.srv_protocols,
                     self.config.dns_record_context.clone(),
+                    &priority,
                 )
                 .await
             }
@@ -403,8 +418,14 @@ pub(crate) fn resolve_http_endpoint(
 }
 
 fn choose_weighted<T>(options: &[(T, u64)]) -> Option<&T> {
-    let total_weight = options.iter().map(|(_, weight)| *weight).sum();
+    if options.is_empty() {
+        return None;
+    }
+    let total_weight: u64 = options.iter().map(|(_, weight)| *weight).sum();
     let mut rng = rand::thread_rng();
+    if total_weight == 0 {
+        return options.choose(&mut rng).map(|(item, _)| item);
+    }
     let selected = rng.gen_range(0..total_weight);
     let mut accumulated = 0;
 
@@ -421,16 +442,26 @@ pub(crate) async fn resolve_txt_endpoint(
     resolver: &dyn DnsRecordResolver,
     domain_name: &str,
     context: SocketContext,
+    priority: &TransportPriority,
 ) -> anyhow::Result<Url> {
     let txt_data = resolver
         .resolve_txt(DnsQuery::new(domain_name, context))
         .await
         .with_context(|| format!("resolve TXT record failed for {domain_name}"))?;
     let candidates = txt_data
-        .split(' ')
+        .split_whitespace()
         .filter_map(|candidate| Url::parse(candidate).ok())
         .collect::<Vec<_>>();
-    candidates
+    let min_rank = candidates
+        .iter()
+        .map(|url| priority.effective_rank(url.scheme()))
+        .min()
+        .unwrap_or(usize::MAX);
+    let top_tier = candidates
+        .into_iter()
+        .filter(|url| priority.effective_rank(url.scheme()) == min_rank)
+        .collect::<Vec<_>>();
+    top_tier
         .choose(&mut rand::thread_rng())
         .cloned()
         .ok_or_else(|| {
@@ -444,7 +475,13 @@ fn srv_record_url(protocol: &str, record: DnsSrvRecord) -> anyhow::Result<(Url, 
     if record.port == 0 {
         anyhow::bail!("SRV port must be non-zero");
     }
-    let url = format!("{protocol}://{}:{}", record.target, record.port);
+    let trimmed_target = record.target.trim_end_matches('.');
+    let host = if trimmed_target.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{trimmed_target}]")
+    } else {
+        record.target
+    };
+    let url = format!("{protocol}://{host}:{}", record.port);
     // Preserve the existing EasyTier selection rule, which treats SRV priority
     // as the candidate weight.
     Ok((Url::parse(&url)?, u64::from(record.priority)))
@@ -463,6 +500,7 @@ pub(crate) async fn resolve_srv_endpoint(
     domain_name: &str,
     supported_protocols: &[String],
     context: SocketContext,
+    priority: &TransportPriority,
 ) -> anyhow::Result<Url> {
     let lookups = supported_protocols.iter().map(|protocol| {
         let protocol = protocol.clone();
@@ -496,8 +534,17 @@ pub(crate) async fn resolve_srv_endpoint(
         anyhow::bail!("no SRV endpoint found for {domain_name}");
     }
     let candidates = deduplicate_srv_candidates(candidates);
+    let min_rank = candidates
+        .iter()
+        .map(|(url, _)| priority.effective_rank(url.scheme()))
+        .min()
+        .unwrap_or(usize::MAX);
+    let top_tier = candidates
+        .into_iter()
+        .filter(|(url, _)| priority.effective_rank(url.scheme()) == min_rank)
+        .collect::<Vec<_>>();
 
-    choose_weighted(&candidates)
+    choose_weighted(&top_tier)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("failed to choose an SRV endpoint for {domain_name}"))
 }
@@ -1194,10 +1241,14 @@ mod tests {
             queries: Mutex::new(Vec::new()),
         };
 
-        let endpoint =
-            resolve_txt_endpoint(&resolver, "discovery.example", SocketContext::default())
-                .await
-                .unwrap();
+        let endpoint = resolve_txt_endpoint(
+            &resolver,
+            "discovery.example",
+            SocketContext::default(),
+            &TransportPriority::auto(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(endpoint.as_str(), "tcp://127.0.0.1:11010");
         assert_eq!(
@@ -1224,6 +1275,7 @@ mod tests {
             "discovery.example",
             &["quic".to_owned()],
             SocketContext::default(),
+            &TransportPriority::auto(),
         )
         .await
         .unwrap();
@@ -1250,5 +1302,128 @@ mod tests {
         assert_eq!(candidates.len(), 2);
         assert!(candidates.contains(&(endpoint.clone(), 10)));
         assert!(candidates.contains(&(endpoint, 20)));
+    }
+
+    #[tokio::test]
+    async fn txt_discovery_ranks_by_transport_priority_and_falls_back_when_absent() {
+        let mixed = TestResolver {
+            txt: "tcp://192.0.2.10:11010 quic-hy2://192.0.2.10:11014?stealth=salamander udp://192.0.2.10:11010".to_owned(),
+            srv: Vec::new(),
+            queries: Mutex::new(Vec::new()),
+        };
+        for _ in 0..10 {
+            let selected = resolve_txt_endpoint(
+                &mixed,
+                "mixed.example",
+                SocketContext::default(),
+                &TransportPriority::auto(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(selected.scheme(), "quic-hy2");
+        }
+
+        let compat_selected = resolve_txt_endpoint(
+            &mixed,
+            "mixed.example",
+            SocketContext::default(),
+            &TransportPriority::compatibility_first(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(compat_selected.scheme(), "tcp");
+
+        // Operator publishing only vanilla tcp:// still works when zero higher-tier records exist.
+        let vanilla_only = TestResolver {
+            txt: "tcp://192.0.2.20:11010".to_owned(),
+            srv: Vec::new(),
+            queries: Mutex::new(Vec::new()),
+        };
+        let fallback = resolve_txt_endpoint(
+            &vanilla_only,
+            "vanilla.example",
+            SocketContext::default(),
+            &TransportPriority::auto(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback.as_str(), "tcp://192.0.2.20:11010");
+    }
+
+    #[tokio::test]
+    async fn srv_discovery_ranks_by_transport_priority_and_brackets_ipv6_targets() {
+        struct PerProtocolSrvResolver {
+            records: std::collections::HashMap<String, Vec<DnsSrvRecord>>,
+        }
+
+        #[async_trait]
+        impl DnsRecordResolver for PerProtocolSrvResolver {
+            async fn resolve_txt(&self, _query: DnsQuery) -> anyhow::Result<String> {
+                unreachable!()
+            }
+
+            async fn resolve_srv(&self, query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>> {
+                Ok(self.records.get(&query.host).cloned().unwrap_or_default())
+            }
+        }
+
+        let mut records = std::collections::HashMap::new();
+        records.insert(
+            "_easytier._tcp.dual.example".to_owned(),
+            vec![DnsSrvRecord {
+                priority: 1000,
+                weight: 10,
+                port: 11010,
+                target: "192.0.2.10".to_owned(),
+            }],
+        );
+        records.insert(
+            "_easytier._quic-hy2.dual.example".to_owned(),
+            vec![DnsSrvRecord {
+                priority: 1,
+                weight: 10,
+                port: 11014,
+                target: "2001:db8::10".to_owned(),
+            }],
+        );
+
+        let resolver = PerProtocolSrvResolver { records };
+        let protocols = vec!["quic-hy2".to_owned(), "tcp".to_owned(), "udp".to_owned()];
+
+        for _ in 0..10 {
+            let selected = resolve_srv_endpoint(
+                &resolver,
+                "dual.example",
+                &protocols,
+                SocketContext::default(),
+                &TransportPriority::auto(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(selected.as_str(), "quic-hy2://[2001:db8::10]:11014");
+        }
+
+        let compat = resolve_srv_endpoint(
+            &resolver,
+            "dual.example",
+            &protocols,
+            SocketContext::default(),
+            &TransportPriority::compatibility_first(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(compat.as_str(), "tcp://192.0.2.10:11010");
+
+        let (ipv6_url, _) = srv_record_url(
+            "quic-hy2",
+            DnsSrvRecord {
+                priority: 1,
+                weight: 1,
+                port: 11014,
+                target: "::1.".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(ipv6_url.as_str(), "quic-hy2://[::1]:11014");
     }
 }

@@ -363,7 +363,11 @@ where
                 if !data.peer_manager.has_directly_connected_conn(route.peer_id) {
                     return static_allowed || dynamic_allowed;
                 }
-                p2p_allowed
+                let in_holdoff = data
+                    .upgrade_cooldowns
+                    .lock()
+                    .is_peer_in_holdoff(route.peer_id, time_now);
+                let upgrade_needed = p2p_allowed
                     && !priority.ordered_ranks().is_empty()
                     && data
                         .peer_manager
@@ -371,10 +375,12 @@ where
                     && data
                         .peer_manager
                         .has_recent_upgrade_traffic(route.peer_id, now)
-                    && !data
-                        .upgrade_cooldowns
-                        .lock()
-                        .is_peer_in_holdoff(route.peer_id, time_now)
+                    && !in_holdoff;
+                let cache_warm_needed = !policy.disable_p2p
+                    && data.peer_manager.has_direct_local_peer(route.peer_id)
+                    && !data.peer_manager.has_cached_peer_listeners(route.peer_id)
+                    && !in_holdoff;
+                upgrade_needed || cache_warm_needed
             })
             .map(|route| route.peer_id)
             .collect()
@@ -475,7 +481,9 @@ where
         let current_rank = self
             .peer_manager
             .peer_best_direct_priority_rank(dst_peer_id, &priority);
-        if priority.ordered_ranks().is_empty() || current_rank == 0 {
+        let needs_upgrade = !priority.ordered_ranks().is_empty() && current_rank > 0;
+        let needs_cache_warm = !self.peer_manager.has_cached_peer_listeners(dst_peer_id);
+        if !needs_upgrade && !needs_cache_warm {
             return Ok(());
         }
 
@@ -506,8 +514,112 @@ where
             }
         };
 
+        if !needs_upgrade {
+            self.record_peer_listeners_from_ip_list(dst_peer_id, &ip_list)
+                .await;
+            if !self.peer_manager.has_cached_peer_listeners(dst_peer_id) {
+                let now = crate::foundation::time::Instant::now();
+                let mut cooldowns = self.upgrade_cooldowns.lock();
+                cooldowns.record_failure(dst_peer_id, "__no_cacheable_listener__", now);
+                cooldowns.refresh_peer_holdoff_from_candidates(dst_peer_id, now);
+            }
+            return Ok(());
+        }
+
         self.try_upgrade_direct_connect_with_ip_list(dst_peer_id, ip_list, &priority, current_rank)
             .await
+    }
+
+    async fn record_peer_listeners_from_ip_list(
+        &self,
+        dst_peer_id: PeerId,
+        ip_list: &GetIpListResponse,
+    ) {
+        let collected = self.collect_cacheable_listeners(ip_list).await;
+        self.peer_manager.record_peer_listener_urls_with_loopback(
+            dst_peer_id,
+            collected,
+            self.options.testing,
+        );
+    }
+
+    async fn collect_cacheable_listeners(&self, ip_list: &GetIpListResponse) -> Vec<Url> {
+        let priority = self.peer_manager.transport_priority();
+        let mut collected = Vec::new();
+        for raw in &ip_list.listeners {
+            let listener: Url = raw.clone().into();
+            if listener.scheme() == "ring" || listener.scheme() == "unix" {
+                continue;
+            }
+            if !priority.allows_auto_dial(listener.scheme()) {
+                continue;
+            }
+            if mapped_listener_port(&listener).is_none() || listener.host().is_none() {
+                continue;
+            }
+            if !self.options.enable_ipv6 && matches!(listener.host(), Some(Host::Ipv6(_))) {
+                continue;
+            }
+            match listener.host() {
+                Some(Host::Ipv4(ip)) if ip.is_unspecified() => {
+                    for candidate_ip in ip_list
+                        .public_ipv4
+                        .iter()
+                        .chain(ip_list.interface_ipv4s.iter())
+                        .map(|addr| Ipv4Addr::from(addr.addr))
+                    {
+                        if candidate_ip.is_unspecified()
+                            || candidate_ip.is_link_local()
+                            || candidate_ip.is_multicast()
+                            || candidate_ip.is_broadcast()
+                            || (candidate_ip.is_loopback() && !self.options.testing)
+                        {
+                            continue;
+                        }
+                        let mut url = listener.clone();
+                        if url.set_ip_host(IpAddr::V4(candidate_ip)).is_ok() {
+                            collected.push(url);
+                        }
+                    }
+                }
+                Some(Host::Ipv6(ip)) if ip.is_unspecified() => {
+                    for candidate_ip in ip_list
+                        .public_ipv6
+                        .iter()
+                        .chain(ip_list.interface_ipv6s.iter())
+                        .map(|addr| Ipv6Addr::from(*addr))
+                    {
+                        if !self.options.enable_ipv6
+                            || candidate_ip.is_unspecified()
+                            || candidate_ip.is_unicast_link_local()
+                            || candidate_ip.is_multicast()
+                            || (candidate_ip.is_loopback() && !self.options.testing)
+                            || self
+                                .peer_manager
+                                .is_easytier_managed_ipv6(&candidate_ip)
+                                .await
+                        {
+                            continue;
+                        }
+                        let mut url = listener.clone();
+                        if url.set_ip_host(IpAddr::V6(candidate_ip)).is_ok() {
+                            collected.push(url);
+                        }
+                    }
+                }
+                Some(Host::Ipv6(ip)) => {
+                    if self.peer_manager.is_easytier_managed_ipv6(&ip).await {
+                        continue;
+                    }
+                    collected.push(listener);
+                }
+                Some(Host::Ipv4(_)) | Some(Host::Domain(_)) => {
+                    collected.push(listener);
+                }
+                None => {}
+            }
+        }
+        collected
     }
 
     async fn try_upgrade_direct_connect_with_ip_list(
@@ -517,6 +629,8 @@ where
         priority: &TransportPriority,
         current_rank: usize,
     ) -> anyhow::Result<()> {
+        self.record_peer_listeners_from_ip_list(dst_peer_id, &ip_list)
+            .await;
         let listeners = ip_list
             .listeners
             .clone()
@@ -626,6 +740,8 @@ where
         dst_peer_id: PeerId,
         ip_list: GetIpListResponse,
     ) -> anyhow::Result<()> {
+        self.record_peer_listeners_from_ip_list(dst_peer_id, &ip_list)
+            .await;
         let priority = self.peer_manager.transport_priority();
         let mut available_listeners = ip_list
             .listeners
@@ -1925,5 +2041,159 @@ mod tests {
             captured[1].as_str(),
             "quic-hy2://198.51.100.5:11014?sni=xn--bcher-kva.example"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_connector_caches_expanded_listeners_and_schedules_one_shot_warm_for_rank0() {
+        use crate::{
+            peers::PeerConnectionOrigin,
+            tunnel::{ring::create_ring_tunnel_pair, wrapper::TunnelWrapper},
+        };
+
+        let mut runtime = PeerRuntimeSnapshot::default().runtime;
+        runtime.core.peer_policy.encryption_required = false;
+        let mut cfg = PortablePeerManagerConfig::new(runtime);
+        cfg.snapshot.flags.transport_priority = "auto".to_owned();
+        let (packet_tx, _packet_rx) = host_packet_channel();
+        let local_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(cfg.clone(), packet_tx).unwrap());
+        local_pm.run().await.unwrap();
+
+        let (r_tx, _r_rx) = host_packet_channel();
+        let remote_pm = Arc::new(PeerManagerCore::new_portable_for_test(cfg, r_tx).unwrap());
+        remote_pm.run().await.unwrap();
+
+        let (c_ring, s_ring) = create_ring_tunnel_pair();
+        let (c_r, c_w) = c_ring.split();
+        let (s_r, s_w) = s_ring.split();
+        let c_tun: Box<dyn Tunnel> = Box::new(TunnelWrapper::new(
+            c_r,
+            c_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: "quic-hy2".to_owned(),
+                local_addr: None,
+                remote_addr: Some(
+                    "quic-hy2://198.51.100.50:11014?stealth=salamander"
+                        .parse::<Url>()
+                        .unwrap()
+                        .into(),
+                ),
+                resolved_remote_addr: None,
+            }),
+        ));
+        let s_tun: Box<dyn Tunnel> = Box::new(TunnelWrapper::new(
+            s_r,
+            s_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: "quic-hy2".to_owned(),
+                local_addr: None,
+                remote_addr: Some(
+                    "quic-hy2://198.51.100.99:55555"
+                        .parse::<Url>()
+                        .unwrap()
+                        .into(),
+                ),
+                resolved_remote_addr: None,
+            }),
+        ));
+        let (c_res, s_res) = tokio::join!(
+            remote_pm.add_client_tunnel(c_tun),
+            local_pm.add_tunnel_as_server_with_origin(s_tun, PeerConnectionOrigin::Listener),
+        );
+        c_res.unwrap();
+        let (remote_peer_id, _) = s_res.unwrap();
+
+        // Wait until OSPF route converges so collect_peers_need_task sees remote_peer_id.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if local_pm
+                    .get_route()
+                    .list_routes()
+                    .await
+                    .iter()
+                    .any(|r| r.peer_id == remote_peer_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("route must include directly connected peer");
+
+        let host = Arc::new(TestHost::default());
+        let unused = Arc::new(UnusedStunAndProtocol);
+        let data = Arc::new(DirectConnectorData {
+            peer_manager: local_pm.clone(),
+            host,
+            protected_tcp_ports: Arc::default(),
+            stun: unused.clone(),
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(TestDns),
+            protocol: unused,
+            options: DirectConnectorOptions::default(),
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+            upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
+        });
+        let launcher = DirectConnectorLauncher(data.clone());
+        let priority = local_pm.transport_priority();
+        assert_eq!(
+            local_pm.peer_best_direct_priority_rank(remote_peer_id, &priority),
+            0
+        );
+        assert!(
+            launcher
+                .collect_peers_need_task()
+                .await
+                .contains(&remote_peer_id)
+        );
+
+        // Recording GetIpListResponse expands 0.0.0.0 / [::] and stops further cache-warm scheduling.
+        let response = GetIpListResponse {
+            public_ipv4: Some(Ipv4Addr::new(203, 0, 113, 30).into()),
+            interface_ipv4s: vec![Ipv4Addr::new(192, 0, 2, 30).into()],
+            public_ipv6: Some("2001:db8::30".parse::<Ipv6Addr>().unwrap().into()),
+            listeners: vec![
+                Url::parse("quic-hy2://0.0.0.0:11014?stealth=salamander")
+                    .unwrap()
+                    .into(),
+                Url::parse("quic-hy2://[::]:11014?stealth=salamander")
+                    .unwrap()
+                    .into(),
+                Url::parse("tcp://0.0.0.0:11010").unwrap().into(),
+                Url::parse("ring://00000000-0000-0000-0000-000000000001")
+                    .unwrap()
+                    .into(),
+            ],
+            ..Default::default()
+        };
+        data.record_peer_listeners_from_ip_list(remote_peer_id, &response)
+            .await;
+
+        assert!(local_pm.has_cached_peer_listeners(remote_peer_id));
+        assert!(
+            !launcher
+                .collect_peers_need_task()
+                .await
+                .contains(&remote_peer_id)
+        );
+        assert_eq!(
+            local_pm.live_outbound_peer_urls(),
+            vec![
+                "quic-hy2://203.0.113.30:11014?stealth=salamander"
+                    .parse()
+                    .unwrap(),
+                "quic-hy2://192.0.2.30:11014?stealth=salamander"
+                    .parse()
+                    .unwrap(),
+                "quic-hy2://[2001:db8::30]:11014?stealth=salamander"
+                    .parse()
+                    .unwrap(),
+            ]
+        );
+
+        local_pm.clear_resources().await;
+        remote_pm.clear_resources().await;
     }
 }
