@@ -35,6 +35,8 @@ Core 二进制、GUI 安装包、APK 和 Magisk 产物仅在全量模式上传�
 
 - 默认执行 `fmt`、`Cargo.lock` 校验、核心包（`easytier-proto`/`easytier-core`/`easytier`）Linux `clippy` + WASI 检查、macOS 原生 `cargo check` 以及 4 分片 Linux `nextest`，并开启失败保留缓存与基于 SHA-256 校验的工作区 crate 缓存。
 - `workflow_dispatch` 支持四个调试参数：`mode`（`fast-test` 或 `check-only`）、`test_filter`（单机直跑目标用例，跳过归档传输）、`build_profile`（`fast`、`full-debug`、`release-perf`）与 `run_macos_tests`（在 macOS runner 上原生运行跨平台单测）。
+- 覆盖边界：`fast.yml` 测试阶段仅运行 `-p easytier -p easytier-core --lib`，在 `fast`/`full-debug` 下通过 `EASYTIER_CI_FIXED_VERSION=1` 将 `EASYTIER_VERSION` 固定为 `<pkg_version>-ci`，且 macOS `cargo check` 使用默认特性。修改 `--bin` CLI 目标、`easytier-proto` 自身单测、`easytier-web`、`easytier/tests/*.rs`、macOS 非默认特性或全特性矩阵时，须以第二阶段 `test.yml` / `core.yml` 为准。
+- 分支保护边界：`fast-result` 仅用于开发分支与 Draft PR 快速反馈，**严禁**加入 `main`/`develop`/`releases/**` 的 Required Status Checks（`fast.yml` 在 Ready PR 与受保护分支 push 上主动跳过）；受保护分支必选检查仍只保留 `test`、`core-result`、`gui-result` 和 `mobile-result`。
 
 ## 每日构建
 

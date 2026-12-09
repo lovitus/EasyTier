@@ -47,6 +47,17 @@ commits), on draft PRs from other branches, and via `workflow_dispatch`.
   `test_filter` (single-runner direct targeted Linux test run without archive
   round-trip), `build_profile` (`fast`, `full-debug`, `release-perf`), and
   `run_macos_tests` (native macOS portable unit tests).
+- Scope boundaries: `fast.yml` tests `-p easytier -p easytier-core --lib` only,
+  fixes `EASYTIER_VERSION` to `<pkg_version>-ci` under `fast`/`full-debug`
+  (`EASYTIER_CI_FIXED_VERSION=1`), and checks macOS with default features.
+  CLI `--bin` targets, `easytier-proto` / `easytier-web`, `easytier/tests/*.rs`,
+  non-default macOS features, and feature-matrix sweeps remain covered by
+  `test.yml` and `core.yml`.
+- Branch protection boundary: `fast-result` is for development branches and
+  draft PRs only and must **not** be added as a required status check on
+  `main`, `develop`, or `releases/**` (where `fast.yml` skips Ready PRs and
+  protected-branch pushes; keep `test`, `core-result`, `gui-result`, and
+  `mobile-result` as the required checks).
 
 ## Nightly
 
