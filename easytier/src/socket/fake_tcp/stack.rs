@@ -633,37 +633,56 @@ impl Stack {
                                 // path below
                             } else {
                                 trace!("Cache miss, checking the shared tuples table for connection");
-                                let mut state = shared.state.write().unwrap();
-                                if let Some(c) = state.tuples.get(&tuple).cloned() {
-                                    drop(state);
-                                    trace!("Storing connection information into local tuples");
-                                    tuples.insert(tuple, c.clone());
-                                    if let Err(e) = c.send_async(buf).await {
-                                        trace!("Error sending packet to connection: {:?}", e);
-                                    }
-                                    continue;
+                                enum SlowPathAction {
+                                    Forward(flume::Sender<Bytes>, Bytes),
+                                    Buffered,
+                                    Ignore,
                                 }
-
-                                if !tcp_packet.syn()
+                                let is_early_payload = !tcp_packet.syn()
                                     && !tcp_packet.rst()
                                     && !tcp_packet.fin()
-                                    && !tcp_packet.payload().is_empty()
-                                {
-                                    trace!(
-                                        ?tuple,
-                                        "Buffering early fake_tcp payload before socket allocation"
-                                    );
-                                    state.buffer_early_packet(tuple, buf);
-                                    continue;
+                                    && !tcp_packet.payload().is_empty();
+                                let is_rst = tcp_packet.rst();
+                                let action = {
+                                    let mut state = shared.state.write().unwrap();
+                                    if let Some(c) = state.tuples.get(&tuple).cloned() {
+                                        SlowPathAction::Forward(c, buf)
+                                    } else if is_early_payload {
+                                        trace!(
+                                            ?tuple,
+                                            "Buffering early fake_tcp payload before socket allocation"
+                                        );
+                                        state.buffer_early_packet(tuple, buf);
+                                        SlowPathAction::Buffered
+                                    } else {
+                                        SlowPathAction::Ignore
+                                    }
+                                };
+                                match action {
+                                    SlowPathAction::Forward(c, buf) => {
+                                        trace!("Storing connection information into local tuples");
+                                        tuples.insert(tuple, c.clone());
+                                        if let Err(e) = c.send_async(buf).await {
+                                            trace!("Error sending packet to connection: {:?}", e);
+                                        }
+                                        continue;
+                                    }
+                                    SlowPathAction::Buffered => continue,
+                                    SlowPathAction::Ignore => {
+                                        if is_rst {
+                                            info!(
+                                                "Unknown RST TCP packet from {}, ignoring",
+                                                remote_addr
+                                            );
+                                        } else {
+                                            trace!(
+                                                "Unknown TCP packet from {}, ignoring",
+                                                remote_addr
+                                            );
+                                        }
+                                        continue;
+                                    }
                                 }
-                            }
-
-                            if tcp_packet.rst() {
-                                info!("Unknown RST TCP packet from {}, ignoring", remote_addr);
-                                continue;
-                            } else {
-                                trace!("Unknown TCP packet from {}, ignoring", remote_addr);
-                                continue;
                             }
                         }
                         None => {
