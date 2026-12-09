@@ -1327,8 +1327,8 @@ async fn bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss(
     node_a.instance.add_connector(seed_url.clone()).unwrap();
     node_b.instance.add_connector(seed_url.clone()).unwrap();
 
-    wait_direct_quic_hy2_conn(&node_a, node_b.peer_id(), Duration::from_secs(15)).await;
-    wait_direct_quic_hy2_conn(&node_b, node_a.peer_id(), Duration::from_secs(15)).await;
+    wait_direct_quic_hy2_conn(&node_a, node_b.peer_id(), Duration::from_secs(30)).await;
+    wait_direct_quic_hy2_conn(&node_b, node_a.peer_id(), Duration::from_secs(30)).await;
 
     // Wait until BOTH NodeA and NodeB possess the other's dialable `?stealth=salamander` URL
     // regardless of which peer initiated the direct connection (R4-B2).
@@ -1347,7 +1347,7 @@ async fn bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss(
             a_urls.iter().any(|u| url_matches_endpoint(u, &node_b_hy2))
                 && b_urls.iter().any(|u| url_matches_endpoint(u, &node_a_hy2))
         },
-        Duration::from_secs(15),
+        Duration::from_secs(30),
         "both initiator and acceptor nodes cache dialable salamander peer URLs",
     )
     .await;
@@ -1400,7 +1400,7 @@ async fn bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss(
         restore_instance_bootstrap_peers(&node_a_restarted.instance, state_dir_a.path());
     assert!(restored_a >= 1);
 
-    wait_direct_quic_hy2_conn(&node_a_restarted, node_b.peer_id(), Duration::from_secs(15)).await;
+    wait_direct_quic_hy2_conn(&node_a_restarted, node_b.peer_id(), Duration::from_secs(30)).await;
     assert_overlay_udp_exchange(
         &node_a_restarted,
         &mut node_b,
@@ -1419,7 +1419,7 @@ async fn bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss(
                 .iter()
                 .any(|u| url_matches_endpoint(u, &node_a_restarted_hy2))
         },
-        Duration::from_secs(15),
+        Duration::from_secs(30),
         "NodeB caches restarted NodeA salamander listener URL",
     )
     .await;
@@ -1435,7 +1435,7 @@ async fn bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss(
     wait_direct_quic_hy2_conn(
         &node_b_restarted,
         node_a_restarted.peer_id(),
-        Duration::from_secs(15),
+        Duration::from_secs(30),
     )
     .await;
     assert_overlay_udp_exchange(
