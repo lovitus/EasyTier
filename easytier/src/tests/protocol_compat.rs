@@ -400,14 +400,14 @@ async fn faketcp_ipv6_and_netns_listener_test() {
         wait_direct_scheme_conn(
             &client,
             server.peer_id(),
-            "faketcp",
+            "faketcp_linux_bpf",
             Duration::from_secs(15),
         )
         .await;
         wait_direct_scheme_conn(
             &server,
             client.peer_id(),
-            "faketcp",
+            "faketcp_linux_bpf",
             Duration::from_secs(15),
         )
         .await;
@@ -477,14 +477,14 @@ async fn faketcp_ipv6_and_netns_listener_test() {
         wait_direct_scheme_conn(
             &client,
             server.peer_id(),
-            "faketcp",
+            "faketcp_linux_bpf",
             Duration::from_secs(15),
         )
         .await;
         wait_direct_scheme_conn(
             &server,
             client.peer_id(),
-            "faketcp",
+            "faketcp_linux_bpf",
             Duration::from_secs(15),
         )
         .await;
