@@ -121,12 +121,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: fast-linux-check-${{ inputs.build_profile || 'fast' }}
+          shared-key: fast-linux-check-${{ inputs.build_profile || 'fast' }}-v2
           cache-workspace-crates: "true"
           cache-on-failure: "true"
-          cache-directories: ~/.cache/easytier-ci-meta
+          cache-directories: ${{ runner.temp }}/easytier-ci-meta
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          key: ws-${{ hashFiles('easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
 
       - name: Restore verified workspace crate timestamps
         env:
@@ -134,16 +133,32 @@ jobs:
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
         run: |
-          meta_dir="$HOME/.cache/easytier-ci-meta"
+          meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
+          profile_dir="debug"
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_dir="release-test"
+          fi
           mkdir -p "$meta_dir"
+          if [[ -d "$meta_dir/deps-stash" && -d "target/${profile_dir}/deps" ]]; then
+            restored=0
+            for f in "$meta_dir/deps-stash/"*.rmeta "$meta_dir/deps-stash/"*.d; do
+              [[ -f "$f" ]] || continue
+              cp -p "$f" "target/${profile_dir}/deps/"
+              restored=$((restored + 1))
+            done
+            echo "Restored ${restored} stashed check metadata files into target/${profile_dir}/deps"
+          fi
           if [[ -f "$meta_dir/proto.sha256" && "$(cat "$meta_dir/proto.sha256")" == "$PROTO_HASH" ]]; then
             find easytier-proto -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier-proto"
           fi
           if [[ -f "$meta_dir/core.sha256" && "$(cat "$meta_dir/core.sha256")" == "$CORE_HASH" ]]; then
             find easytier-core -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier-core"
           fi
           if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" && -f "$meta_dir/host.sha256" && "$(cat "$meta_dir/host.sha256")" == "$HOST_HASH" ]]; then
             find easytier -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier"
           fi
 
       - name: Check formatting
@@ -173,8 +188,32 @@ jobs:
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
         run: |
-          meta_dir="$HOME/.cache/easytier-ci-meta"
-          mkdir -p "$meta_dir"
+          meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
+          profile_dir="debug"
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_dir="release-test"
+          fi
+          rm -rf "$meta_dir/deps-stash"
+          mkdir -p "$meta_dir/deps-stash"
+          if [[ -d "target/${profile_dir}/deps" ]]; then
+            stashed=0
+            for pattern in \
+              "build_script_main-*" \
+              "libbuild_script_main-*" \
+              "build_script_build-*" \
+              "easytier_cli-*" \
+              "config_logging-*" \
+              "feature_profiles-*"; do
+              for ext in rmeta d; do
+                for f in "target/${profile_dir}/deps/"${pattern}."${ext}"; do
+                  [[ -f "$f" ]] || continue
+                  cp -p "$f" "$meta_dir/deps-stash/"
+                  stashed=$((stashed + 1))
+                done
+              done
+            done
+            echo "Stashed ${stashed} check metadata files from target/${profile_dir}/deps"
+          fi
           printf '%s' "$PROTO_HASH" > "$meta_dir/proto.sha256"
           printf '%s' "$CORE_HASH" > "$meta_dir/core.sha256"
           if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" ]]; then
@@ -241,12 +280,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: fast-macos-${{ inputs.build_profile || 'fast' }}-${{ (github.event_name == 'workflow_dispatch' && inputs.run_macos_tests) && 'test' || 'check' }}
+          shared-key: fast-macos-${{ inputs.build_profile || 'fast' }}-${{ (github.event_name == 'workflow_dispatch' && inputs.run_macos_tests) && 'test' || 'check' }}-v2
           cache-workspace-crates: "true"
           cache-on-failure: "true"
-          cache-directories: ~/.cache/easytier-ci-meta
+          cache-directories: ${{ runner.temp }}/easytier-ci-meta
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          key: ws-${{ hashFiles('easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
 
       - name: Restore verified workspace crate timestamps
         env:
@@ -254,16 +292,32 @@ jobs:
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
         run: |
-          meta_dir="$HOME/.cache/easytier-ci-meta"
+          meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
+          profile_dir="debug"
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_dir="release-test"
+          fi
           mkdir -p "$meta_dir"
+          if [[ -d "$meta_dir/deps-stash" && -d "target/${profile_dir}/deps" ]]; then
+            restored=0
+            for f in "$meta_dir/deps-stash/"*.rmeta "$meta_dir/deps-stash/"*.d; do
+              [[ -f "$f" ]] || continue
+              cp -p "$f" "target/${profile_dir}/deps/"
+              restored=$((restored + 1))
+            done
+            echo "Restored ${restored} stashed check metadata files into target/${profile_dir}/deps"
+          fi
           if [[ -f "$meta_dir/proto.sha256" && "$(cat "$meta_dir/proto.sha256")" == "$PROTO_HASH" ]]; then
             find easytier-proto -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier-proto"
           fi
           if [[ -f "$meta_dir/core.sha256" && "$(cat "$meta_dir/core.sha256")" == "$CORE_HASH" ]]; then
             find easytier-core -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier-core"
           fi
           if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" && -f "$meta_dir/host.sha256" && "$(cat "$meta_dir/host.sha256")" == "$HOST_HASH" ]]; then
             find easytier -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier"
           fi
 
       - name: Check (macOS native)
@@ -310,8 +364,32 @@ jobs:
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
         run: |
-          meta_dir="$HOME/.cache/easytier-ci-meta"
-          mkdir -p "$meta_dir"
+          meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
+          profile_dir="debug"
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_dir="release-test"
+          fi
+          rm -rf "$meta_dir/deps-stash"
+          mkdir -p "$meta_dir/deps-stash"
+          if [[ -d "target/${profile_dir}/deps" ]]; then
+            stashed=0
+            for pattern in \
+              "build_script_main-*" \
+              "libbuild_script_main-*" \
+              "build_script_build-*" \
+              "easytier_cli-*" \
+              "config_logging-*" \
+              "feature_profiles-*"; do
+              for ext in rmeta d; do
+                for f in "target/${profile_dir}/deps/"${pattern}."${ext}"; do
+                  [[ -f "$f" ]] || continue
+                  cp -p "$f" "$meta_dir/deps-stash/"
+                  stashed=$((stashed + 1))
+                done
+              done
+            done
+            echo "Stashed ${stashed} check metadata files from target/${profile_dir}/deps"
+          fi
           printf '%s' "$PROTO_HASH" > "$meta_dir/proto.sha256"
           printf '%s' "$CORE_HASH" > "$meta_dir/core.sha256"
           if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" ]]; then
@@ -382,12 +460,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: fast-linux-test-${{ inputs.build_profile || 'fast' }}
+          shared-key: fast-linux-test-${{ inputs.build_profile || 'fast' }}-v2
           cache-workspace-crates: "true"
           cache-on-failure: "true"
-          cache-directories: ~/.cache/easytier-ci-meta
+          cache-directories: ${{ runner.temp }}/easytier-ci-meta
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          key: ws-${{ hashFiles('easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
 
       - name: Restore verified workspace crate timestamps
         env:
@@ -395,16 +472,30 @@ jobs:
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
         run: |
-          meta_dir="$HOME/.cache/easytier-ci-meta"
+          meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
+          profile_dir="debug"
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_dir="release-test"
+          fi
           mkdir -p "$meta_dir"
           if [[ -f "$meta_dir/proto.sha256" && "$(cat "$meta_dir/proto.sha256")" == "$PROTO_HASH" ]]; then
             find easytier-proto -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier-proto"
           fi
           if [[ -f "$meta_dir/core.sha256" && "$(cat "$meta_dir/core.sha256")" == "$CORE_HASH" ]]; then
             find easytier-core -exec touch -t 202001010000 {} +
+            so_matches=()
+            for f in "target/${profile_dir}/deps/"libeasytier_core-*.so; do
+              [[ -f "$f" ]] && so_matches+=("$f")
+            done
+            if [[ ${#so_matches[@]} -eq 1 ]]; then
+              ln -f "${so_matches[0]}" "target/${profile_dir}/libeasytier_core.so"
+            fi
+            echo "Restored cached timestamp for easytier-core"
           fi
           if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" && -f "$meta_dir/host.sha256" && "$(cat "$meta_dir/host.sha256")" == "$HOST_HASH" ]]; then
             find easytier -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier"
           fi
 
       - name: Build test binaries (unprivileged)
@@ -422,7 +513,7 @@ jobs:
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
         run: |
-          meta_dir="$HOME/.cache/easytier-ci-meta"
+          meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
           mkdir -p "$meta_dir"
           printf '%s' "$PROTO_HASH" > "$meta_dir/proto.sha256"
           printf '%s' "$CORE_HASH" > "$meta_dir/core.sha256"
@@ -523,12 +614,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: fast-linux-test-${{ inputs.build_profile || 'fast' }}
+          shared-key: fast-linux-test-${{ inputs.build_profile || 'fast' }}-v2
           cache-workspace-crates: "true"
           cache-on-failure: "true"
-          cache-directories: ~/.cache/easytier-ci-meta
+          cache-directories: ${{ runner.temp }}/easytier-ci-meta
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          key: ws-${{ hashFiles('easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
 
       - name: Restore verified workspace crate timestamps
         env:
@@ -536,16 +626,30 @@ jobs:
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
         run: |
-          meta_dir="$HOME/.cache/easytier-ci-meta"
+          meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
+          profile_dir="debug"
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_dir="release-test"
+          fi
           mkdir -p "$meta_dir"
           if [[ -f "$meta_dir/proto.sha256" && "$(cat "$meta_dir/proto.sha256")" == "$PROTO_HASH" ]]; then
             find easytier-proto -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier-proto"
           fi
           if [[ -f "$meta_dir/core.sha256" && "$(cat "$meta_dir/core.sha256")" == "$CORE_HASH" ]]; then
             find easytier-core -exec touch -t 202001010000 {} +
+            so_matches=()
+            for f in "target/${profile_dir}/deps/"libeasytier_core-*.so; do
+              [[ -f "$f" ]] && so_matches+=("$f")
+            done
+            if [[ ${#so_matches[@]} -eq 1 ]]; then
+              ln -f "${so_matches[0]}" "target/${profile_dir}/libeasytier_core.so"
+            fi
+            echo "Restored cached timestamp for easytier-core"
           fi
           if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" && -f "$meta_dir/host.sha256" && "$(cat "$meta_dir/host.sha256")" == "$HOST_HASH" ]]; then
             find easytier -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier"
           fi
 
       - name: Archive tests
@@ -564,7 +668,7 @@ jobs:
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
         run: |
-          meta_dir="$HOME/.cache/easytier-ci-meta"
+          meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
           mkdir -p "$meta_dir"
           printf '%s' "$PROTO_HASH" > "$meta_dir/proto.sha256"
           printf '%s' "$CORE_HASH" > "$meta_dir/core.sha256"
