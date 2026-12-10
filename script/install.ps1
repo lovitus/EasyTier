@@ -30,7 +30,10 @@ param(
     [string]$Version = 'latest',
 
     [Parameter(Position = 1)]
-    [string]$InstallDir = "$env:ProgramFiles\EasyTier"
+    [string]$InstallDir = "$env:ProgramFiles\EasyTier",
+
+    [Parameter(Position = 2)]
+    [string]$Repo = 'lovitus/EasyTier'
 )
 
 Set-StrictMode -Version Latest
@@ -43,7 +46,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-$GITHUB_REPO        = 'EasyTier/EasyTier'
+$GITHUB_REPO        = $Repo
 $GITHUB_API         = "https://api.github.com/repos/$GITHUB_REPO"
 $GITHUB_RELEASE_URL = "https://github.com/$GITHUB_REPO/releases"
 
@@ -228,7 +231,7 @@ Write-Host ''
 Write-Host "  [OK] EasyTier $releaseVersion installation complete!" -ForegroundColor Green
 Write-Host ''
 Write-Host "  Install dir : $InstallDir" -ForegroundColor White
-Write-Host '  User guide  : https://easytier.cn/en/guide/network/decentralized-networking.html' -ForegroundColor DarkGray
+Write-Host "  User guide  : https://github.com/$GITHUB_REPO/blob/codex/v4-trunk/docs/GUIDE.md" -ForegroundColor DarkGray
 Write-Host ''
 Write-Host '  NOTE: If PATH was just updated, please restart your terminal.' -ForegroundColor DarkYellow
 Write-Host ''

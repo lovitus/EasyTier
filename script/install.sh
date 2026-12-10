@@ -23,12 +23,14 @@ HELP() {
   echo "  --skip-folder-fix     Skip automatic folder path fixing"
   echo "  --no-gh-proxy        Disable GitHub proxy"
   echo "  --gh-proxy URL       Set custom GitHub proxy URL"
+  echo "  --repo OWNER/REPO    Set GitHub repository (default: lovitus/EasyTier)"
   echo
   echo "Examples:"
   echo "  ./install.sh install /opt/easytier"
   echo "  ./install.sh install --skip-folder-verify"
   echo "  ./install.sh install --no-gh-proxy"
   echo "  ./install.sh install --gh-proxy https://your-proxy.com/"
+  echo "  ./install.sh install --repo EasyTier/EasyTier"
   echo "  ./install.sh update"
   echo "  ./install.sh uninstall"
 }
@@ -52,6 +54,7 @@ SKIP_FOLDER_VERIFY=false
 SKIP_FOLDER_FIX=false
 NO_GH_PROXY=false
 GH_PROXY='https://ghfast.top/'
+GITHUB_REPO="${EASYTIER_REPO:-lovitus/EasyTier}"
 
 COMMEND=$1
 shift
@@ -74,6 +77,15 @@ while [[ "$#" -gt 0 ]]; do
                 shift
             else
                 echo "Error: --gh-proxy requires a URL"
+                exit 1
+            fi
+            ;;
+        --repo)
+            if [ -n "$2" ]; then
+                GITHUB_REPO=$2
+                shift
+            else
+                echo "Error: --repo requires OWNER/REPO"
                 exit 1
             fi
             ;;
@@ -208,7 +220,7 @@ CHECK() {
 
 INSTALL() {
   # Get version number
-  RESPONSE=$(curl -s "https://api.github.com/repos/EasyTier/EasyTier/releases/latest")
+  RESPONSE=$(curl -s "https://api.github.com/repos/${GITHUB_REPO}/releases/latest")
   LATEST_VERSION=$(echo "$RESPONSE" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
   LATEST_VERSION=$(echo -e "$LATEST_VERSION" | tr -d '[:space:]')
 
@@ -218,9 +230,9 @@ INSTALL() {
   fi
 
   # Download
-  echo -e "\r\n${GREEN_COLOR}Downloading EasyTier $LATEST_VERSION ...${RES}"
+  echo -e "\r\n${GREEN_COLOR}Downloading EasyTier $LATEST_VERSION from ${GITHUB_REPO} ...${RES}"
   rm -rf /tmp/easytier_tmp_install.zip
-  BASE_URL="https://github.com/EasyTier/EasyTier/releases/latest/download/easytier-linux-${ARCH}-${LATEST_VERSION}.zip"
+  BASE_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/easytier-linux-${ARCH}-${LATEST_VERSION}.zip"
   DOWNLOAD_URL=$($NO_GH_PROXY && echo "$BASE_URL" || echo "${GH_PROXY}${BASE_URL}")
   echo -e "Download URL: ${GREEN_COLOR}${DOWNLOAD_URL}${RES}"
   curl -L ${DOWNLOAD_URL} -o /tmp/easytier_tmp_install.zip $CURL_BAR
@@ -246,29 +258,27 @@ INIT() {
     exit 1
   fi
 
-  # Create default blank file config
+  # Create default v4 stealth-first config (edit network_name, network_secret, and [[peer]] before production use)
   cat >$INSTALL_PATH/config/default.conf <<EOF
 instance_name = "default"
 dhcp = true
 listeners = [
-    "tcp://0.0.0.0:11010",
-    "udp://0.0.0.0:11010",
-    "wg://0.0.0.0:11011",
-    "ws://0.0.0.0:11011/",
-    "wss://0.0.0.0:11012/",
+    "quic-hy2://0.0.0.0:11014",
 ]
 exit_nodes = []
-rpc_portal = "0.0.0.0:0"
+rpc_portal = "127.0.0.1:15888"
 
-[[peer]]
-uri = "tcp://public.easytier.top:11010"
+# Add one or more peers to join your mesh, e.g.:
+# [[peer]]
+# uri = "quic-hy2://203.0.113.10:11014"
 
 [network_identity]
 network_name = "default"
-network_secret = "default"
+network_secret = "change-me-strong-secret"
 
 [flags]
-default_protocol = "udp"
+transport_priority = "auto"
+stealth_mode = "h3"
 dev_name = ""
 enable_encryption = true
 enable_ipv6 = true
@@ -277,12 +287,9 @@ latency_first = false
 enable_exit_node = false
 no_tun = false
 use_smoltcp = false
-foreign_network_whitelist = "*"
 disable_p2p = false
 p2p_only = false
 relay_all_peer_rpc = false
-disable_tcp_hole_punching = false
-disable_udp_hole_punching = false
 
 EOF
 
@@ -358,8 +365,8 @@ EOF
 SUCCESS() {
   clear
   echo " Install EasyTier successfully!"
-  echo -e "\r\nDefault Port: ${GREEN_COLOR}11010(UDP+TCP)${RES}, Notice allowing in firewall!\r\n"
-  echo -e "Default Network Name: ${GREEN_COLOR}default${RES}, Please change it to your own network name!\r\n"
+  echo -e "\r\nDefault Port: ${GREEN_COLOR}11014/UDP (quic-hy2 stealth-first)${RES}, Notice allowing in firewall!\r\n"
+  echo -e "Default Config: ${GREEN_COLOR}${INSTALL_PATH}/config/default.conf${RES} (change network_name, network_secret, and add [[peer]]!)\r\n"
 
   echo -e "Now EasyTier supports multiple config files. You can create config files in the ${GREEN_COLOR}${INSTALL_PATH}/config/${RES} folder"
   echo -e "For more information, please check the documents in official site"
@@ -409,8 +416,8 @@ UPDATE() {
   fi
 
   # 1. Get the latest version info (while service is still running)
-  echo -e "${GREEN_COLOR}Checking for the latest version...${RES}"
-  RESPONSE=$(curl -s "https://api.github.com/repos/EasyTier/EasyTier/releases/latest")
+  echo -e "${GREEN_COLOR}Checking for the latest version from ${GITHUB_REPO}...${RES}"
+  RESPONSE=$(curl -s "https://api.github.com/repos/${GITHUB_REPO}/releases/latest")
   LATEST_VERSION=$(echo "$RESPONSE" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
   LATEST_VERSION=$(echo -e "$LATEST_VERSION" | tr -d '[:space:]')
 
@@ -425,7 +432,7 @@ UPDATE() {
   TEMP_UPDATE_DIR=$(mktemp -d /tmp/easytier_update_XXXXXX)
   echo -e "${GREEN_COLOR}Downloading new version to temporary directory: $TEMP_UPDATE_DIR${RES}"
   
-  BASE_URL="https://github.com/EasyTier/EasyTier/releases/latest/download/easytier-linux-${ARCH}-${LATEST_VERSION}.zip"
+  BASE_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/easytier-linux-${ARCH}-${LATEST_VERSION}.zip"
   DOWNLOAD_URL=$($NO_GH_PROXY && echo "$BASE_URL" || echo "${GH_PROXY}${BASE_URL}")
   
   echo -e "Download URL: ${GREEN_COLOR}${DOWNLOAD_URL}${RES}"

@@ -1,6 +1,8 @@
 # EasyTier v4 Architecture, Migration Reference & Performance Guide
 
-EasyTier `v4` (`v4.0.0+`, anchored on upstream `easytier-core` `v2.7.1`) delivers a single-binary, WASI-portable mesh core paired with a **stealth-first** `quic-hy2://` default transport, zero-maintenance automatic SNI and ephemeral certificates, simplified preset-driven `--transport-priority`, High-BDP user-space `smoltcp` (`1 MiB` windows + TCP Cubic), full RFC 1928/1929 single-binary `SOCKS5` (`CONNECT` + password auth + `UDP ASSOCIATE`), and automatic `/dev/net/tun` fallback to `--no-tun`.
+> **Looking for hands-on installation & configuration recipes?** Start with the user guides: **[简体中文安装与配置指南](GUIDE_CN.md)** · **[English Installation & Configuration Guide](GUIDE.md)** · **[Documentation Index](README.md)**.
+
+EasyTier `v4` (`v4.0.0+`, anchored on upstream `easytier-core` `v2.7.1`) delivers a single-binary, WASI-portable mesh core paired with a **stealth-first** `quic-hy2://` default transport, zero-maintenance automatic SNI and ephemeral certificates, simplified preset-driven `--transport-priority`, High-BDP user-space `smoltcp` + `L4Mux` bypass, full RFC 1928/1929 single-binary `SOCKS5` (`CONNECT` + password auth + `UDP ASSOCIATE`), and automatic `/dev/net/tun` fallback to `--no-tun`.
 
 For archived `v3` (`origin/codex/archive/v3.0.16-legacy`, `cec4ad83`) historical notes and engineering postmortems, see [`docs/archive/v3-legacy/README.md`](archive/v3-legacy/README.md).
 

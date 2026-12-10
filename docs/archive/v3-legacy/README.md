@@ -1,7 +1,7 @@
 # Archived `v3` (`v3.0.16-legacy`) Documentation Index
 
 > [!WARNING]
-> **HISTORICAL ARCHIVE (`v3.0.16-legacy` / Pre-`v4`)**: The documents indexed here belong to the frozen legacy branch `origin/codex/archive/v3.0.16-legacy` (`cec4ad83af9da50c5e8c04ceb82914abf6aea047`) and the `origin/codex/archive/research-2026-10-02/*` experiment branches. EasyTier `v4.0.0+` runs on the upstream-aligned `easytier-core` + `quic-hy2` single-binary architecture and permanently removes embedded Leaf/Mihomo/GOST/HEV sidecars and legacy `Stealth v1`. For current `v4` usage, migration, and benchmarks, read [`docs/v4-performance-and-migration.md`](../../v4-performance-and-migration.md).
+> **HISTORICAL ARCHIVE (`v3.0.16-legacy` / Pre-`v4`)**: The documents indexed here belong to the frozen legacy branch `origin/codex/archive/v3.0.16-legacy` (`cec4ad83af9da50c5e8c04ceb82914abf6aea047`) and the `origin/codex/archive/research-2026-10-02/*` experiment branches. EasyTier `v4.0.0+` runs on the upstream-aligned `easytier-core` + `quic-hy2` single-binary architecture and permanently removes embedded Leaf/Mihomo/GOST/HEV sidecars and legacy `Stealth v1`. For current `v4` setup, migration, and benchmarks, read [`docs/GUIDE_CN.md`](../../GUIDE_CN.md) / [`docs/GUIDE.md`](../../GUIDE.md) and [`docs/v4-performance-and-migration.md`](../../v4-performance-and-migration.md).
 
 ---
 

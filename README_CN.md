@@ -1,372 +1,148 @@
-# EasyTier
+# EasyTier v4 (`lovitus/EasyTier`)
 
-[![Github release](https://img.shields.io/github/v/tag/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/releases)
-[![GitHub](https://img.shields.io/github/license/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/blob/main/LICENSE)
-[![GitHub last commit](https://img.shields.io/github/last-commit/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/commits/main)
-[![GitHub issues](https://img.shields.io/github/issues/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/issues)
-[![GitHub Core Actions](https://github.com/EasyTier/EasyTier/actions/workflows/core.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/core.yml)
-[![GitHub GUI Actions](https://github.com/EasyTier/EasyTier/actions/workflows/gui.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/gui.yml)
-[![GitHub Test Actions](https://github.com/EasyTier/EasyTier/actions/workflows/test.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/test.yml)
-[<img src="https://devin.ai/assets/askdeepwiki.png" alt="Ask DeepWiki" height="20"/>](https://deepwiki.com/EasyTier/EasyTier)
+[![GitHub release](https://img.shields.io/github/v/release/lovitus/EasyTier)](https://github.com/lovitus/EasyTier/releases)
+[![GitHub License](https://img.shields.io/github/license/lovitus/EasyTier)](LICENSE)
+[![EasyTier Core CI](https://github.com/lovitus/EasyTier/actions/workflows/core.yml/badge.svg)](https://github.com/lovitus/EasyTier/actions/workflows/core.yml)
+[![EasyTier GUI CI](https://github.com/lovitus/EasyTier/actions/workflows/gui.yml/badge.svg)](https://github.com/lovitus/EasyTier/actions/workflows/gui.yml)
+[![EasyTier Test CI](https://github.com/lovitus/EasyTier/actions/workflows/test.yml/badge.svg)](https://github.com/lovitus/EasyTier/actions/workflows/test.yml)
 
-[简体中文](/README_CN.md) | [English](/README.md)
+[简体中文](README_CN.md) | [English](README.md)
 
-> ✨ 一个由 Rust 和 Tokio 驱动的简单、安全、去中心化的异地组网方案
+> ✨ 基于官方上游 [EasyTier v2.7.1](https://github.com/EasyTier/EasyTier) 重建的 **单二进制、隐蔽优先（`quic-hy2://`）、低占用、高吞吐** 去中心化异地组网方案。原生内置 `L4Mux` 加速 `--no-tun` 与 `SOCKS5`（含 `UDP ASSOCIATE`）、纯 IPv6 支持、节点快照灾备，并可通过单一开关 100% 兼容官方原版协议。
+
+📕 **[中文安装、部署与配置使用指南](docs/GUIDE_CN.md)** | 📘 **[English User Guide](docs/GUIDE.md)** | 📊 **[实测性能基准与 v3 迁移明细](docs/v4-performance-and-migration.md)** | 🗂️ **[文档导航](docs/README.md)** | 📦 **[下载发行版](https://github.com/lovitus/EasyTier/releases)**
 
 <p align="center">
 <img src="assets/config-page.png" width="300" alt="配置页面">
 <img src="assets/running-page.png" width="300" alt="运行页面">
 </p>
 
-📚 **[完整文档](https://easytier.cn)** | 🖥️ **[Web 控制台](https://easytier.cn/web)** | 📝 **[下载发布版本](https://github.com/EasyTier/EasyTier/releases)** | **[Nightly](https://github.com/EasyTier/EasyTier/releases/tag/nightly)** | 🧩 **[第三方工具](https://easytier.cn/guide/installation_gui.html#%E7%AC%AC%E4%B8%89%E6%96%B9%E5%9B%BE%E5%BD%A2%E7%95%8C%E9%9D%A2)** | ❤️ **[赞助](#赞助)**
+> [!NOTE]
+> **文档变更提示**：旧版 `v3`（内置 Leaf / Mihomo / GOST / HEV sidecar、`[policy_proxy]`、`quic-brutal://`、`--nic-backend` 等）使用手册已**正式废弃并封存**于 [`docs/archive/v3-legacy/`](docs/archive/v3-legacy/README.md)；上游官网 `easytier.cn` 面向官方 `v2.x` 默认行为（明文 `11010..11013` 端口），与本版本默认 `quic-hy2://:11014` 隐蔽模式存在差异。安装配置请直接查阅 **[`docs/GUIDE_CN.md`](docs/GUIDE_CN.md)**。
 
-## 特性
+---
 
-### 核心特性
+## 版本核心差异（官方原版 `v2.7.1` vs 已废弃 `v3` vs 当前 `v4`）
 
-- 🔒 **去中心化**：节点平等且独立，无需中心化服务
-- 🚀 **易于使用**：支持通过网页、客户端和命令行多种操作方式
-- 🌍 **跨平台**：支持 Win/MacOS/Linux/FreeBSD/Android 和 X86/ARM/MIPS 架构
-- 🔐 **安全**：AES-GCM 或 WireGuard 加密，防止中间人攻击
+| 维度 | 官方原版 `v2.7.1` | 已废弃旧版 `v3`（`v3.0.16-4`） | EasyTier `v4`（`v4.0.0-3+`） |
+| --- | --- | --- | --- |
+| **二进制与内存占用** | 单二进制 | 5–9 个二进制 + 外挂 sidecar（负载 RSS `264–349 MiB`） | **单静态二进制**（Linux x86_64 musl 约 `7.9 MiB`；待机 `~28–31 MiB`，高负载 `~34–66 MiB`） |
+| **默认监听与隐蔽传输** | 明文 `TCP/UDP 11010`、`WS/WG 11011`、`WSS/QUIC 11012` | 自定义外层封装（双重软件 AEAD 瓶颈 `~87 Mbps`） | **默认 `Stealth-First`（`quic-hy2://:11014`）**：真实 TLS 1.3 `h3`、零配置确定性自动 SNI、临时 P-256 证书、RFC 9114 `404` 主动探测诱饵、可选 8 字节 `Salamander` GSO/GRO 全包混淆 |
+| **弱网加速与卸载** | 常规 TCP/UDP/KCP/QUIC | 独立 `quic-brutal://` | 默认抗乱序 **`jitter-bbr`**；可选 **`hybrid-stream`**（1–5% 丢包提速 `6.8x–26x`）与防风暴 **Brutal**（`--quic-tx-mbps`）；内核 GSO/GRO 与自动降级；1 跳直连单重硬件 AEAD |
+| **`--no-tun` 与原生 `SOCKS5`** | 单线程 `smoltcp` TCP-only `SOCKS5` | 依赖 `easytier-gost` 额外进程跳数 | **原生 `L4Mux` 旁路 + 批处理 `smoltcp`**：局域网 `--no-tun` `SOCKS5` / `--port-forward` 达 `1.16–1.43 Gbps`，支持 RFC 1929 鉴权与 RFC 1928 `UDP ASSOCIATE`；无 `/dev/net/tun` 容器自动降级 |
+| **官方原版互通** | 基线 | 线协议不兼容 | **`--transport-priority compatibility-first`** 一键恢复全部官方协议（`tcp`/`udp`/`ws`/`wss`/`wg`/`quic`/`faketcp`/`ring`/`txt://`/`srv://`），已与官方 `v2.7.1` 双向实测通过 |
+| **纯 IPv6 与快照灾备** | 基础 IPv6，无快照灾备 | 复杂 helper + sidecar | 实测通过零 IPv4 **纯 IPv6** 主机 + **`--state-dir`** 原子节点快照（种子节点永久宕机 + 强杀重启自动 P2P 恢复） |
 
-### 高级功能
+---
 
-- 🔌 **高效 NAT 穿透**：支持 UDP 和 IPv6 穿透，可在 NAT4-NAT4 网络中工作
-- 🌐 **子网代理**：节点可以共享子网供其他节点访问
-- 🔄 **智能路由**：延迟优先和自动路由选择，提供最佳网络体验
-- ⚡ **高性能**：整个链路零拷贝，支持 TCP/UDP/WSS/WG 协议
+## 快速安装
 
-### 网络优化
+### 下载预编译包（推荐，全平台静态二进制）
 
-- 📊 **UDP 丢包抗性**：KCP/QUIC 代理在高丢包环境下优化延迟和带宽
-- 🛡️ **抗审查 `quic-hy2://` 传输**：可选真实 TLS 1.3 HTTP/3（`ALPN="h3"`，RFC 9114 `404` 主动探测诱饵）与零分配 8 字节 Salamander GSO/GRO 全包混淆（支持 `--transport-priority` 作用域选路）
-- 🧦 **单二进制高带宽时延积 `SOCKS5`**：内置 RFC 1929 账密鉴权与 RFC 1928 `UDP ASSOCIATE`、`1 MiB` `smoltcp` Cubic 窗口、受限容器无 `/dev/net/tun` 自动降级 `--no-tun`，可与外部 Clash/Mihomo/`sing-box` 标准串联
-- 🔧 **Web 管理**：通过 Web 界面轻松配置和监控
-- 🛠️ **零配置**：静态链接的可执行文件，简单部署
+直接前往 **[`lovitus/EasyTier` Releases](https://github.com/lovitus/EasyTier/releases)** 下载对应系统与架构的发行包（支持 Linux x86_64/aarch64/armv7/mips/OpenWrt、macOS、Windows、FreeBSD、Android/Magisk）。
 
-## 快速开始
+### Linux 一键安装 / 升级脚本
 
-### 📥 安装
-
-选择最适合您需求的安装方式：
-
-Linux（推荐）：
 ```bash
-curl -fsSL "https://github.com/EasyTier/EasyTier/blob/main/script/install.sh?raw=true" | sudo bash -s install
+# 从 lovitus/EasyTier 安装最新 v4 版本（国内环境可去掉 --no-gh-proxy 或用 --gh-proxy 指定代理）
+curl -fsSL "https://raw.githubusercontent.com/lovitus/EasyTier/codex/v4-trunk/script/install.sh" \
+  | sudo bash -s install --no-gh-proxy
+
+# 保留 /opt/easytier/config 配置平滑升级二进制
+curl -fsSL "https://raw.githubusercontent.com/lovitus/EasyTier/codex/v4-trunk/script/install.sh" \
+  | sudo bash -s update --no-gh-proxy
 ```
 
-Homebrew（MacOS/Linux）：
-```bash
-brew tap brewforge/chinese
-brew install --cask easytier-gui
-```
+### Windows（管理员权限 PowerShell）
 
-Windows（推荐，请以管理员权限运行）：
 ```powershell
-irm "https://github.com/EasyTier/EasyTier/blob/main/script/install.ps1?raw=true" | iex
+irm "https://raw.githubusercontent.com/lovitus/EasyTier/codex/v4-trunk/script/install.ps1" | iex
 ```
 
-通过 cargo 安装（最新开发版本）：
-```bash
-cargo install --git https://github.com/EasyTier/EasyTier.git easytier
-```
+更多部署方式（手动 `systemd`、OpenWrt、Docker、无特权 LXC / Proxmox、macOS / Windows GUI 与服务注册）请查阅 **[`docs/GUIDE_CN.md`](docs/GUIDE_CN.md#2-安装与部署)**。
 
-通过 [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) 安装预编译命令行工具（请指定已有 release 的版本）：
-```bash
-cargo binstall --git https://github.com/EasyTier/EasyTier.git --version 2.6.4 easytier
-```
+---
 
-此方式使用仓库中的 metadata 安装 `easytier-core` 和 `easytier-cli`，不依赖 crates.io 发布。在 Windows 上，还需将对应 release ZIP 中的 DLL 和驱动文件复制到安装后的程序旁；binstall 只安装可执行文件。
+## 快速上手
 
-[下载预编译文件](https://github.com/EasyTier/EasyTier/releases)（推荐，支持所有平台）
+### 1. 默认零维护隐蔽 Mesh（`quic-hy2://:11014`，无需配域名与证书）
 
-需要更小的可执行文件，可使用 [easytier-mini](https://github.com/EasyTier/easytier-mini)：支持基础 TCP/UDP 组网，功能范围与使用方式见其文档。
+1. **节点 A**（公网主机 `203.0.113.10`，防火墙放行 **UDP `11014`**）：
+   ```bash
+   sudo easytier-core \
+     --network-name corp-mesh --network-secret strong-secret \
+     -i 10.144.144.1/24 \
+     --state-dir /var/lib/easytier
+   ```
+   默认 `auto`（`stealth-first`）模式下，节点**仅**监听 `quic-hy2://0.0.0.0:11014`（开启 IPv6 时附带 `[::]:11014`），自动派生确定性 SNI 与临时 ECDSA P-256 证书，对未授权扫描返回标准 HTTP/3 `404` 并断开。
 
-[通过 Docker 安装](https://easytier.cn/guide/installation.html#%E5%AE%89%E8%A3%85%E6%96%B9%E5%BC%8F)
+2. **节点 B**（任意客户端或异地主机）：
+   ```bash
+   sudo easytier-core \
+     --network-name corp-mesh --network-secret strong-secret \
+     -i 10.144.144.2/24 \
+     -p quic-hy2://203.0.113.10:11014 \
+     --state-dir /var/lib/easytier
+   ```
 
-[安装 OpenWrt ipk 软件包](https://github.com/EasyTier/luci-app-easytier)
+3. **验证连接**：
+   ```bash
+   easytier-cli peer
+   easytier-cli route
+   ping -c 4 10.144.144.1
+   ```
 
-附加步骤：
-
-[一键注册系统服务](https://easytier.cn/guide/network/oneclick-install-as-service.html)（系统启动时自动后台运行）
-
-### 🚀 基本用法
-
-#### 使用共享节点快速组网
-
-EasyTier 支持使用共享节点快速组网。当您没有公网 IP 时，可以使用公共共享节点。节点会自动尝试 NAT 穿透并建立 P2P 连接。当 P2P 失败时，数据将通过共享节点中继。
-
-使用共享节点时，每个进入网络的节点需要提供相同的 `--network-name` 和 `--network-secret` 参数作为网络的唯一标识符。
-
-以两个节点为例（请使用更复杂的网络名称以避免冲突）：
-
-1. 在节点 A 上运行：
-
-```bash
-# 以管理员权限运行
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<共享节点IP>:11010
-```
-
-2. 在节点 B 上运行：
+### 2. 弱网 / 跨境加速（`hybrid-stream`）与 `Salamander` 全包混淆
 
 ```bash
-# 以管理员权限运行
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<共享节点IP>:11010
-```
-
-执行成功后，可以使用 `easytier-cli` 检查网络状态：
-
-```text
-| ipv4         | hostname       | cost  | lat_ms | loss_rate | rx_bytes | tx_bytes | tunnel_proto | nat_type | id         | version         |
-| ------------ | -------------- | ----- | ------ | --------- | -------- | -------- | ------------ | -------- | ---------- | --------------- |
-| 10.126.126.1 | abc-1          | Local | *      | *         | *        | *        | udp          | FullCone | 439804259  | 2.6.2-70e69a38~ |
-| 10.126.126.2 | abc-2          | p2p   | 3.452  | 0         | 17.33 kB | 20.42 kB | udp          | FullCone | 390879727  | 2.6.2-70e69a38~ |
-|              | PublicServer_a | p2p   | 27.796 | 0.000     | 50.01 kB | 67.46 kB | tcp          | Unknown  | 3771642457 | 2.6.2-70e69a38~ |
-```
-
-您可以测试节点之间的连通性：
-
-```bash
-# 测试连通性
-ping 10.126.126.1
-ping 10.126.126.2
-```
-
-注意：如果无法 ping 通，可能是防火墙阻止了入站流量。请关闭防火墙或添加允许规则。
-
-为了提高可用性，您可以同时连接多个共享节点：
-
-```bash
-# 连接多个共享节点
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<公共节点IP>:11010 -p udp://<公共节点IP>:11010
-```
-
-#### 去中心化组网
-
-EasyTier 本质上是去中心化的，没有服务器和客户端的区分。只要一个设备能与虚拟网络中的任何节点通信，它就可以加入虚拟网络。以下是如何设置去中心化网络：
-
-1. 启动第一个节点（节点 A）：
-
-```bash
-# 启动第一个节点
-sudo easytier-core -i 10.144.144.1
-```
-
-启动后，该节点将默认监听以下端口：
-- TCP：11010
-- UDP：11010
-- WebSocket：11011
-- WebSocket SSL：11012
-- WireGuard：11013
-
-2. 连接第二个节点（节点 B）：
-
-```bash
-# 使用第一个节点的公网 IP 连接
-sudo easytier-core -i 10.144.144.2 -p udp://第一个节点的公网IP:11010
-```
-
-3. 验证连接：
-
-```bash
-# 测试连通性
-ping 10.144.144.2
-
-# 查看已连接的对等节点
-easytier-cli peer
-
-# 查看路由信息
-easytier-cli route
-
-# 查看本地节点信息
-easytier-cli node
-```
-
-更多节点要加入网络，可以使用 `-p` 参数连接到网络中的任何现有节点：
-
-```bash
-# 使用任何现有节点的公网 IP 连接
-sudo easytier-core -i 10.144.144.3 -p udp://任何现有节点的公网IP:11010
-```
-
-### 🔍 高级功能
-
-#### 子网代理
-
-假设网络拓扑如下，节点 B 想要与其他节点共享其可访问的子网 10.1.1.0/24：
-
-```mermaid
-flowchart LR
-
-subgraph 节点 A 公网 IP 22.1.1.1
-nodea[EasyTier<br/>10.144.144.1]
-end
-
-subgraph 节点 B
-nodeb[EasyTier<br/>10.144.144.2]
-end
-
-id1[[10.1.1.0/24]]
-
-nodea <--> nodeb <-.-> id1
-```
-
-要共享子网，在启动 EasyTier 时添加 `-n` 参数：
-
-```bash
-# 与其他节点共享子网 10.1.1.0/24
-sudo easytier-core -i 10.144.144.2 -n 10.1.1.0/24
-```
-
-子网代理信息将自动同步到虚拟网络中的每个节点，每个节点将自动配置相应的路由。您可以验证子网代理设置：
-
-1. 检查路由信息是否已同步（proxy_cidrs 列显示代理的子网）：
-
-```bash
-# 查看路由信息
-easytier-cli route
-```
-
-![路由信息](/assets/image-3.png)
-
-2. 测试是否可以访问代理子网中的节点：
-
-```bash
-# 测试到代理子网的连通性
-ping 10.1.1.2
-```
-
-#### WireGuard 集成
-
-EasyTier 可以作为 WireGuard 服务器，允许任何安装了 WireGuard 客户端的设备（包括 iOS 和 Android）访问 EasyTier 网络。以下是设置示例：
-
-```mermaid
-flowchart LR
-
-ios[[iPhone<br/>已安装 WireGuard]]
-
-subgraph 节点 A 公网 IP 22.1.1.1
-nodea[EasyTier<br/>10.144.144.1]
-end
-
-subgraph 节点 B
-nodeb[EasyTier<br/>10.144.144.2]
-end
-
-id1[[10.1.1.0/24]]
-
-ios <-.-> nodea <--> nodeb <-.-> id1
-```
-
-1. 启动启用 WireGuard 门户的 EasyTier：
-
-```bash
-# 将一个 WireGuard 客户端注册为虚拟 peer 10.144.144.3
-sudo easytier-core -i 10.144.144.1 \
-  --network-secret portal-secret \
-  --vpn-portal wg://0.0.0.0:11013 \
-  --vpn-portal-private-key "$(wg genkey)" \
-  --vpn-portal-client phone=10.144.144.3
-```
-
-2. 获取 WireGuard 客户端配置：
-
-```bash
-# 获取 WireGuard 客户端配置
-easytier-cli vpn-portal
-```
-
-3. 如果输出配置中的 `Peer.Endpoint` 是通配地址，将其替换为 EasyTier
-   节点的公网 IP/域名后即可导入。`Interface.Address` 只是客户端本地地址，
-   可以改为任意 IPv4 地址；EasyTier 会把它转换成已注册的虚拟 peer 地址。
-
-#### 自建公共共享节点
-
-您可以运行自己的公共共享节点来帮助其他节点相互发现。公共共享节点只是一个普通的 EasyTier 网络（具有相同的网络名称和密钥），其他网络可以连接到它。
-
-要运行公共共享节点：
-
-```bash
-# 公共共享节点无需指定 IPv4 地址
-sudo easytier-core --network-name mysharednode --network-secret mysharednode
-```
-
-网络设置成功后，您可以轻松配置它以在系统启动时自动启动。请参阅 [一键注册服务指南](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) 了解如何将 EasyTier 注册为系统服务。
-
-#### `quic-hy2://` 抗干扰传输、作用域优先级与外部代理（`SOCKS5`）串联
-
-EasyTier `v4` 在默认裸 `-l 11010` 下与上游节点保持 100% 协议兼容，同时提供显式 `quic-hy2://` 监听（默认端口 `11014`）、`--transport-priority` 作用域选路，以及面向无特权容器和外部代理核心（`Mihomo` / `Clash`、`sing-box`）的标准单二进制 `SOCKS5`（`CONNECT` + RFC 1929 鉴权 + `UDP ASSOCIATE`）：
-
-```bash
-# 节点 A（公网出口/服务端 203.0.113.10）：同时监听兼容端口 11010 与抗探测 quic-hy2 端口 11014
+# 高丢包/跨境链路推荐（需两端均为 v4.0.0-3+）：
+# 启用 --quic-hy2-profile hybrid-stream；如需全包 UDP 混淆可同时启用 --stealth-mode salamander
 sudo easytier-core \
   --network-name corp-mesh --network-secret strong-secret \
-  -i 10.144.144.1/24 \
-  -l 11010 -l quic-hy2://0.0.0.0:11014 \
-  --stealth-sni www.cloudflare.com
+  -i 10.144.144.2/24 \
+  -p "quic-hy2://203.0.113.10:11014?stealth=salamander&profile=hybrid-stream" \
+  --stealth-mode salamander \
+  --quic-hy2-profile hybrid-stream
+```
 
-# 节点 B（客户端或受限 LXC/Docker 容器）：WAN 优先走 quic-hy2，并暴露本地 SOCKS5 入口
+### 3. 无特权容器 / 外置代理串联（`--no-tun` + `L4Mux` + `SOCKS5`）
+
+```bash
+# 无需 /dev/net/tun，内置 RFC 1929 鉴权与 RFC 1928 UDP ASSOCIATE，支持与外部 Mihomo / Clash / sing-box 串联
 easytier-core \
   --network-name corp-mesh --network-secret strong-secret \
   -i 10.144.144.2/24 \
-  -p quic-hy2://203.0.113.10:11014?sni=www.cloudflare.com \
-  --transport-priority "wan:quic-hy2,quic,tcp;lan:udp,tcp" \
-  --socks5 127.0.0.1:1080 --socks5-auth user:password
+  -p quic-hy2://203.0.113.10:11014 \
+  --no-tun \
+  --socks5 "socks5://meshuser:meshpass@127.0.0.1:1080"
 ```
 
-- 在缺少 `/dev/net/tun` 权限（`EPERM` / `ENOENT` / `ENODEV`）的 LXC/Docker 容器中，`easytier-core` 会自动输出告警并平滑降级至 `--no-tun` 用户态 `smoltcp` 协议栈，无需手工改写启动脚本。
-- 如需全包 UDP 混淆并保留内核 GSO/GRO 卸载，可在 `quic-hy2://` URL 追加 `?stealth=salamander`（或 `--stealth-mode salamander`）；默认使用调优版 Quinn BBR，仅在明确运营商限速场景按需设置 `--quic-tx-mbps <N>` 启用安全版 Brutal。
-- 完整 `v4` 实测吞吐/内存对比、`v3 -> v4` 参数迁移对照及外置 TUN 防回环规范请参阅 [`docs/v4-performance-and-migration.md`](docs/v4-performance-and-migration.md)（历史 `v3` 归档索引见 [`docs/archive/v3-legacy/README.md`](docs/archive/v3-legacy/README.md)）。
+在外部 **Mihomo / Clash** 或 **`sing-box`** 中添加 `socks5` 出站指向 `127.0.0.1:1080`（启用 `udp: true`）即可；若同机开启外置系统 TUN，请务必遵循 [`docs/GUIDE_CN.md#44`](docs/GUIDE_CN.md#44-无特权容器--路由器---no-tun--l4mux--socks5-与外部-clash--mihomo--sing-box-串联) 中的防回环配置。
 
-## 相关项目
+### 4. 与官方原版 `EasyTier v2.6.x / v2.7.x` 互通
 
-- [ZeroTier](https://www.zerotier.com/)：用于连接设备的全球虚拟网络。
-- [TailScale](https://tailscale.com/)：旨在简化网络配置的 VPN 解决方案。
+```bash
+sudo easytier-core -d \
+  --network-name legacy-mesh --network-secret strong-secret \
+  --transport-priority compatibility-first \
+  -p tcp://203.0.113.20:11010
+```
 
-### 联系我们
+---
 
-- 💬 **[Telegram 群组](https://t.me/easytier)**
-- 👥 **QQ 群**
-  - 一群 [949700262](https://qm.qq.com/q/wFoTUChqZW)
-  - 二群 [837676408](https://qm.qq.com/q/4V33DrfgHe)
-  - 三群 [957189589](https://qm.qq.com/q/YNyTQjwlai)
+## 文档导航
 
-## 许可证
+- **[`docs/GUIDE_CN.md`](docs/GUIDE_CN.md)** / **[`docs/GUIDE.md`](docs/GUIDE.md)** — 完整安装、部署、常见场景 CLI/TOML 模板（纯 IPv6、子网代理、WireGuard 接入、`--state-dir` 灾备）、全参数表与排错手册。
+- **[`docs/v4-performance-and-migration.md`](docs/v4-performance-and-migration.md)** — 实测局域网/同城/跨太平洋性能基准、30 分钟/15 分钟暴力耐久数据、`v3 -> v4` 完整参数迁移清单、官方全协议/IPv6/灾备验证记录与上游重放审计。
+- **[`docs/README.md`](docs/README.md)** — 全仓库文档索引（清晰区分有效 `v4` 文档、已废弃 `v3` 归档与上游内部设计文档）。
+- **[`docs/archive/v3-legacy/README.md`](docs/archive/v3-legacy/README.md)** — 已封存的旧版 `v3` 文档索引与沉淀的内核/传输经验摘要。
 
-EasyTier 在 [LGPL-3.0](https://github.com/EasyTier/EasyTier/blob/main/LICENSE) 许可下发布。
+---
+
+## 上游致谢与许可证
+
+EasyTier `v4` 基于开源项目 **[EasyTier](https://github.com/EasyTier/EasyTier)** 构建，遵循 **[LGPL-3.0](LICENSE)** 开源许可证。
 
 ## 使用规范
 
 请仅将 EasyTier 用于合法用途，并遵守适用的法律法规。使用者有责任确保其已获授权连接和管理相关网络与设备。
-
-## 赞助
-
-本项目的 CDN 加速和安全防护由腾讯云 EdgeOne 赞助。
-
-<p align="center">
-<a href="https://edgeone.ai/?from=github" target="_blank">
-<img src="assets/edgeone.png" width="200">
-</a>
-</p>
-
-特别感谢 [浪浪云](https://langlangy.cn/?i26c5a5) 和 [雨云](https://www.rainyun.com/NjM0NzQ1_) 赞助我们的公共服务器。
-也感谢 [林枫云](https://www.dkdun.cn/aff/RZGBFYSW) 对 EasyTier 的支持。
-
-<p align="center">
-<a href="https://langlangy.cn/?i26c5a5" target="_blank">
-<img src="assets/langlang.png" width="200">
-</a>
-<a href="https://langlangy.cn/?i26c5a5" target="_blank">
-<img src="assets/raincloud.png" width="200">
-</a>
-<a href="https://www.dkdun.cn/aff/RZGBFYSW" target="_blank">
-<img src="assets/linfengyun.png" width="200" alt="林枫云">
-</a>
-</p>
-
-如果您觉得 EasyTier 有帮助，请考虑赞助我们。软件开发和维护需要大量的时间和精力，您的赞助将帮助我们更好地维护和改进 EasyTier。
-
-<p align="center">
-<img src="assets/wechat.png" width="200">
-<img src="assets/alipay.png" width="200">
-</p>

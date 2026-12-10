@@ -1,372 +1,148 @@
-# EasyTier
+# EasyTier v4 (`lovitus/EasyTier`)
 
-[![Github release](https://img.shields.io/github/v/tag/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/releases)
-[![GitHub](https://img.shields.io/github/license/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/blob/main/LICENSE)
-[![GitHub last commit](https://img.shields.io/github/last-commit/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/commits/main)
-[![GitHub issues](https://img.shields.io/github/issues/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/issues)
-[![GitHub Core Actions](https://github.com/EasyTier/EasyTier/actions/workflows/core.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/core.yml)
-[![GitHub GUI Actions](https://github.com/EasyTier/EasyTier/actions/workflows/gui.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/gui.yml)
-[![GitHub Test Actions](https://github.com/EasyTier/EasyTier/actions/workflows/test.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/test.yml)
-[<img src="https://devin.ai/assets/askdeepwiki.png" alt="Ask DeepWiki" height="20"/>](https://deepwiki.com/EasyTier/EasyTier)
+[![GitHub release](https://img.shields.io/github/v/release/lovitus/EasyTier)](https://github.com/lovitus/EasyTier/releases)
+[![GitHub License](https://img.shields.io/github/license/lovitus/EasyTier)](LICENSE)
+[![EasyTier Core CI](https://github.com/lovitus/EasyTier/actions/workflows/core.yml/badge.svg)](https://github.com/lovitus/EasyTier/actions/workflows/core.yml)
+[![EasyTier GUI CI](https://github.com/lovitus/EasyTier/actions/workflows/gui.yml/badge.svg)](https://github.com/lovitus/EasyTier/actions/workflows/gui.yml)
+[![EasyTier Test CI](https://github.com/lovitus/EasyTier/actions/workflows/test.yml/badge.svg)](https://github.com/lovitus/EasyTier/actions/workflows/test.yml)
 
-[简体中文](/README_CN.md) | [English](/README.md)
+[简体中文](README_CN.md) | [English](README.md)
 
-> ✨ A simple, secure, decentralized virtual private network solution powered by Rust and Tokio
+> ✨ A single-binary, stealth-first (`quic-hy2://`), low-footprint decentralized mesh VPN built atop upstream [EasyTier v2.7.1](https://github.com/EasyTier/EasyTier), with high-throughput `--no-tun` (`L4Mux` + native `SOCKS5`), IPv6-only support, disaster-recovery peer snapshots, and 100% opt-in official protocol interoperability.
+
+📘 **[User Installation & Configuration Guide (EN)](docs/GUIDE.md)** | 📕 **[安装部署与配置使用指南 (中文)](docs/GUIDE_CN.md)** | 📊 **[Benchmarks, v3 Migration & Replay Audit](docs/v4-performance-and-migration.md)** | 🗂️ **[Docs Index](docs/README.md)** | 📦 **[Download Releases](https://github.com/lovitus/EasyTier/releases)**
 
 <p align="center">
 <img src="assets/config-page.png" width="300" alt="config page">
 <img src="assets/running-page.png" width="300" alt="running page">
 </p>
 
-📚 **[Full Documentation](https://easytier.cn/en/)** | 🖥️ **[Web Console](https://easytier.cn/web)** | 📝 **[Download Releases](https://github.com/EasyTier/EasyTier/releases)** | **[Nightly](https://github.com/EasyTier/EasyTier/releases/tag/nightly)** | 🧩 **[Third Party Tools](https://easytier.cn/en/guide/installation_gui.html#third-party-graphical-interfaces)** | ❤️ **[Sponsor](#sponsor)**
+> [!NOTE]
+> **Documentation Notice**: Legacy `v3` manuals (`easytier-leaf-worker` / `easytier-mihomo` / `easytier-gost` / `hev` sidecars, `[policy_proxy]`, `quic-brutal://`, `--nic-backend`) are **deprecated and archived** in [`docs/archive/v3-legacy/`](docs/archive/v3-legacy/README.md). Official upstream docs at `easytier.cn` describe `v2.x` defaults (unmasked `11010..11013` ports) rather than `v4`'s stealth-first default (`quic-hy2://:11014`). Start with [`docs/GUIDE.md`](docs/GUIDE.md) or [`docs/GUIDE_CN.md`](docs/GUIDE_CN.md).
 
-## Features
+---
 
-### Core Features
+## Why EasyTier v4? (Official `v2.7.1` vs Retired `v3` vs `v4`)
 
-- 🔒 **Decentralized**: Nodes are equal and independent, no centralized services required  
-- 🚀 **Easy to Use**: Multiple operation methods via web, client, and command line  
-- 🌍 **Cross-Platform**: Supports Win/MacOS/Linux/FreeBSD/Android and X86/ARM/MIPS architectures  
-- 🔐 **Secure**: AES-GCM or WireGuard encryption, prevents man-in-the-middle attacks  
+| Area | Official Upstream `v2.7.1` | Retired `v3` (`v3.0.16-4`) | EasyTier `v4` (`v4.0.0-3+`) |
+| --- | --- | --- | --- |
+| **Binaries & RAM** | Single binary | 5–9 binaries + Go/C sidecars (`264–349 MiB` loaded RSS) | **1 static binary** (`~7.9 MiB` musl; `~28–31 MiB` idle, `~34–66 MiB` loaded) |
+| **Default Transport** | Cleartext `TCP/UDP 11010`, `WS/WG 11011`, `WSS/QUIC 11012` | Custom outer wrapper (`~87 Mbps` double-AEAD cap) | **Stealth-First `quic-hy2://:11014`**: real TLS 1.3 `h3`, zero-config deterministic auto-SNI, ephemeral P-256 certs, RFC 9114 `404` decoy, optional 8-byte `Salamander` GSO/GRO obfuscation |
+| **Weak-Network & Offload** | Vanilla TCP/UDP/KCP/QUIC | Separate `quic-brutal://` | Reordering-tolerant **`jitter-bbr`** default, opt-in **`hybrid-stream`** (`6.8x–26x` at 1–5% loss), storm-safe **Brutal** (`--quic-tx-mbps`), kernel GSO/GRO + universal inline fallback, 1-hop `1x` hardware AEAD |
+| **`--no-tun` & `SOCKS5`** | Single-thread `smoltcp` TCP-only `SOCKS5` | External `easytier-gost` sidecar | **Native `L4Mux` bypass + batched `smoltcp`**: `1.16–1.43 Gbps` LAN `--no-tun` `SOCKS5` (`CONNECT`, RFC 1929 auth, RFC 1928 `UDP ASSOCIATE`) & `--port-forward`; automatic `/dev/net/tun` fallback in unprivileged containers |
+| **Upstream Interop** | Baseline | Incompatible wire framing | **`--transport-priority compatibility-first`** restores all official schemes (`tcp`, `udp`, `ws`, `wss`, `wg`, `quic`, `faketcp`, `ring`, `txt://`, `srv://`) — verified bidirectionally against `v2.7.1` |
+| **IPv6-Only & Recovery** | Standard IPv6, no peer snapshots | Complex helper + sidecars | Verified zero-IPv4 **IPv6-only** hosts + **`--state-dir`** atomic peer snapshots (recovers after permanent seed loss & `SIGKILL`) |
 
-### Advanced Capabilities
+---
 
-- 🔌 **Efficient NAT Traversal**: Supports UDP and IPv6 traversal, works with NAT4-NAT4 networks  
-- 🌐 **Subnet Proxy**: Nodes can share subnets for other nodes to access  
-- 🔄 **Intelligent Routing**: Latency priority and automatic route selection for best network experience  
-- ⚡ **High Performance**: Zero-copy throughout the entire link, supports TCP/UDP/WSS/WG protocols  
+## Quick Installation
 
-### Network Optimization
+### Prebuilt Binaries (Recommended — Linux / OpenWrt / macOS / Windows / FreeBSD / Android)
 
-- 📊 **UDP Loss Resistance**: KCP/QUIC proxy optimizes latency and bandwidth in high packet loss environments  
-- 🛡️ **Stealth-First `quic-hy2://` Transport**: Default `auto` / `stealth-first` posture binds `quic-hy2://:11014` with zero-maintenance deterministic auto-SNI, ephemeral ECDSA P-256 certs (or optional `--stealth-sni` / `--stealth-cert-path` / `--stealth-key-path`), HTTP/3 TLS 1.3 (`ALPN="h3"`, RFC 9114 `404` active-probe decoy), optional 8-byte Salamander GSO/GRO obfuscation, and simplified `--transport-priority` presets (`auto`, `stealth-first`, `speed-first`, `compatibility-first`)
-- 🧦 **Single-Binary High-BDP `SOCKS5`**: RFC 1929 auth (via `socks5_proxy` URL credentials) + RFC 1928 `UDP ASSOCIATE`, `1 MiB` `smoltcp` Cubic windows, automatic `--no-tun` fallback in unprivileged containers, and clean chaining with external Clash/Mihomo/`sing-box`
-- 🔧 **Web Management**: Easy configuration and monitoring through web interface  
-- 🛠️ **Zero Config**: Simple deployment with statically linked executables  
+Download the matching package directly from **[`lovitus/EasyTier` Releases](https://github.com/lovitus/EasyTier/releases)**.
+
+### Linux One-Line Install / Update
+
+```bash
+# Install latest v4 release from lovitus/EasyTier (omit --no-gh-proxy if a GitHub proxy is needed)
+curl -fsSL "https://raw.githubusercontent.com/lovitus/EasyTier/codex/v4-trunk/script/install.sh" \
+  | sudo bash -s install --no-gh-proxy
+
+# Update binaries in-place while preserving /opt/easytier/config
+curl -fsSL "https://raw.githubusercontent.com/lovitus/EasyTier/codex/v4-trunk/script/install.sh" \
+  | sudo bash -s update --no-gh-proxy
+```
+
+### Windows (Administrator PowerShell)
+
+```powershell
+irm "https://raw.githubusercontent.com/lovitus/EasyTier/codex/v4-trunk/script/install.ps1" | iex
+```
+
+For manual `systemd` units, OpenWrt, Docker, unprivileged LXC/Proxmox containers, and macOS/Windows GUI setup, see **[`docs/GUIDE.md`](docs/GUIDE.md#2-installation--service-deployment)**.
+
+---
 
 ## Quick Start
 
-### 📥 Installation
+### 1. Default Stealth-First Mesh (`quic-hy2://:11014`, Zero SNI / Cert Setup)
 
-Choose the installation method that best suits your needs:
+1. **Node A** (public host `203.0.113.10`, allow **UDP `11014`** in firewall):
+   ```bash
+   sudo easytier-core \
+     --network-name corp-mesh --network-secret strong-secret \
+     -i 10.144.144.1/24 \
+     --state-dir /var/lib/easytier
+   ```
+   Under default `auto` (`stealth-first`) posture, `easytier-core` binds **only** `quic-hy2://0.0.0.0:11014` (+ `[::]:11014` when IPv6 is enabled), automatically derives a deterministic SNI from `network_name`, generates an ephemeral ECDSA P-256 certificate, and replies with standard HTTP/3 `404` to unauthorized probes.
 
-Linux (Recommended):
-```bash
-curl -fsSL "https://github.com/EasyTier/EasyTier/blob/main/script/install.sh?raw=true" | sudo bash -s install
-```
+2. **Node B** (any client or remote site):
+   ```bash
+   sudo easytier-core \
+     --network-name corp-mesh --network-secret strong-secret \
+     -i 10.144.144.2/24 \
+     -p quic-hy2://203.0.113.10:11014 \
+     --state-dir /var/lib/easytier
+   ```
 
-Homebrew (MacOS/Linux):
-```bash
-brew tap brewforge/chinese
-brew install --cask easytier-gui
-```
+3. **Verify**:
+   ```bash
+   easytier-cli peer
+   easytier-cli route
+   ping -c 4 10.144.144.1
+   ```
 
-Windows (Recommended, run with administrator privileges):
-```powershell
-irm "https://github.com/EasyTier/EasyTier/blob/main/script/install.ps1?raw=true" | iex
-```
-
-Install via cargo (Latest development version): 
-```bash
-cargo install --git https://github.com/EasyTier/EasyTier.git easytier
-```
-
-Install prebuilt CLI tools with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) (specify an existing release version):
-```bash
-cargo binstall --git https://github.com/EasyTier/EasyTier.git --version 2.6.4 easytier
-```
-
-This installs `easytier-core` and `easytier-cli` using the repository's metadata, independently of crates.io publication. On Windows, also copy the DLL and driver files from the matching release ZIP beside the installed binaries; binstall only installs executables.
-
-[Install pre-built binary](https://github.com/EasyTier/EasyTier/releases) (Recommended, All platforms supported)
-
-For a smaller executable, try [easytier-mini](https://github.com/EasyTier/easytier-mini), which supports basic TCP/UDP networking. See its documentation for supported features and usage.
-
-[Install via Docker](https://easytier.cn/en/guide/installation.html#installation-methods)
-
-[Install OpenWrt ipk package](https://github.com/EasyTier/luci-app-easytier)
-
-Additional steps:
-
-[One-Click Register Service](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) (Automatically start when the system boots and run in the background)
-
-### 🚀 Basic Usage
-
-#### Quick Networking with Shared Nodes
-
-EasyTier supports quick networking using shared public nodes. When you don't have a public IP, you can use the free shared nodes provided by the EasyTier community. Nodes will automatically attempt NAT traversal and establish P2P connections. When P2P fails, data will be relayed through shared nodes.
-
-When using shared nodes, each node entering the network needs to provide the same `--network-name` and `--network-secret` parameters as the unique identifier of the network.
-
-Taking two nodes as an example (Please use more complex network name to avoid conflicts):
-
-1. Run on Node A:
+### 2. Weak-Network / Cross-Border (`hybrid-stream`) & `Salamander` Obfuscation
 
 ```bash
-# Run with administrator privileges
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<SharedNodeIP>:11010
-```
-
-2. Run on Node B:
-
-```bash
-# Run with administrator privileges
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<SharedNodeIP>:11010
-```
-
-After successful execution, you can check the network status using `easytier-cli`:
-
-```text
-| ipv4         | hostname       | cost  | lat_ms | loss_rate | rx_bytes | tx_bytes | tunnel_proto | nat_type | id         | version         |
-| ------------ | -------------- | ----- | ------ | --------- | -------- | -------- | ------------ | -------- | ---------- | --------------- |
-| 10.126.126.1 | abc-1          | Local | *      | *         | *        | *        | udp          | FullCone | 439804259  | 2.6.2-70e69a38~ |
-| 10.126.126.2 | abc-2          | p2p   | 3.452  | 0         | 17.33 kB | 20.42 kB | udp          | FullCone | 390879727  | 2.6.2-70e69a38~ |
-|              | PublicServer_a | p2p   | 27.796 | 0.000     | 50.01 kB | 67.46 kB | tcp          | Unknown  | 3771642457 | 2.6.2-70e69a38~ |
-```
-
-You can test connectivity between nodes:
-
-```bash
-# Test connectivity
-ping 10.126.126.1
-ping 10.126.126.2
-```
-
-Note: If you cannot ping through, it may be that the firewall is blocking incoming traffic. Please turn off the firewall or add allow rules.
-
-To improve availability, you can connect to multiple shared nodes simultaneously:
-
-```bash
-# Connect to multiple shared nodes
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<SharedNodeIP1>:11010 -p udp://<SharedNodeIP2>:11010
-```
-
-Once your network is set up successfully, you can easily configure it to start automatically on system boot. Refer to the [One-Click Register Service guide](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) for step-by-step instructions on registering EasyTier as a system service.
-
-#### Decentralized Networking
-
-EasyTier is fundamentally decentralized, with no distinction between server and client. As long as one device can communicate with any node in the virtual network, it can join the virtual network. Here's how to set up a decentralized network:
-
-1. Start First Node (Node A):
-
-```bash
-# Start the first node (stealth-first default binds quic-hy2://0.0.0.0:11014)
-sudo easytier-core -i 10.144.144.1 --network-name my-mesh --network-secret strong-secret
-```
-
-After startup in the default `auto` (`stealth-first`) posture, this node listens on `quic-hy2` port `11014` (`11010 + 4`) with automatic SNI and ephemeral P-256 TLS certificates. To interoperate with legacy upstream `v2.6.x`/`v2.7.x` peers over unmasked ports (`tcp://:11010`, `udp://:11010`, `ws://:11011`, `wss://:11012`, `wg://:11011`, `quic://:11012`), pass `--transport-priority compatibility-first`.
-
-2. Connect Second Node (Node B):
-
-```bash
-# Connect to the first node using its public IP
-sudo easytier-core -i 10.144.144.2 --network-name my-mesh --network-secret strong-secret -p quic-hy2://FIRST_NODE_PUBLIC_IP:11014
-```
-
-3. Verify Connection:
-
-```bash
-# Test connectivity
-ping 10.144.144.2
-
-# View connected peers
-easytier-cli peer
-
-# View routing information
-easytier-cli route
-
-# View local node information
-easytier-cli node
-```
-
-For more nodes to join the network, they can connect to any existing node in the network using the `-p` parameter:
-
-```bash
-# Connect to any existing node using its public IP
-sudo easytier-core -i 10.144.144.3 --network-name my-mesh --network-secret strong-secret -p quic-hy2://ANY_EXISTING_NODE_PUBLIC_IP:11014
-```
-
-### 🔍 Advanced Features
-
-#### Subnet Proxy
-
-Assuming the network topology is as follows, Node B wants to share its accessible subnet 10.1.1.0/24 with other nodes:
-
-```mermaid
-flowchart LR
-
-subgraph Node A Public IP 22.1.1.1
-nodea[EasyTier<br/>10.144.144.1]
-end
-
-subgraph Node B
-nodeb[EasyTier<br/>10.144.144.2]
-end
-
-id1[[10.1.1.0/24]]
-
-nodea <--> nodeb <-.-> id1
-```
-
-To share a subnet, add the `-n` parameter when starting EasyTier:
-
-```bash
-# Share subnet 10.1.1.0/24 with other nodes
-sudo easytier-core -i 10.144.144.2 -n 10.1.1.0/24
-```
-
-Subnet proxy information will automatically sync to each node in the virtual network, and each node will automatically configure the corresponding route. You can verify the subnet proxy setup:
-
-1. Check if the routing information has been synchronized (the proxy_cidrs column shows the proxied subnets):
-
-```bash
-# View routing information
-easytier-cli route
-```
-
-![Routing Information](/assets/image-3.png)
-
-2. Test if you can access nodes in the proxied subnet:
-
-```bash
-# Test connectivity to proxied subnet
-ping 10.1.1.2
-```
-
-#### WireGuard Integration
-
-EasyTier can act as a WireGuard server, allowing any device with a WireGuard client (including iOS and Android) to access the EasyTier network. Here's an example setup:
-
-```mermaid
-flowchart LR
-
-ios[[iPhone<br/>WireGuard Installed]]
-
-subgraph Node A Public IP 22.1.1.1
-nodea[EasyTier<br/>10.144.144.1]
-end
-
-subgraph Node B
-nodeb[EasyTier<br/>10.144.144.2]
-end
-
-id1[[10.1.1.0/24]]
-
-ios <-.-> nodea <--> nodeb <-.-> id1
-```
-
-1. Start EasyTier with WireGuard portal enabled:
-
-```bash
-# Register one WireGuard client as virtual peer 10.144.144.3
-sudo easytier-core -i 10.144.144.1 \
-  --network-secret portal-secret \
-  --vpn-portal wg://0.0.0.0:11013 \
-  --vpn-portal-private-key "$(wg genkey)" \
-  --vpn-portal-client phone=10.144.144.3
-```
-
-2. Get WireGuard client configuration:
-
-```bash
-# Get WireGuard client configuration
-easytier-cli vpn-portal
-```
-
-3. In the output configuration, replace a wildcard `Peer.Endpoint` with the
-   public IP/domain of your EasyTier node, then import it. `Interface.Address`
-   is local to that WireGuard client and may be changed to any IPv4 address;
-   EasyTier translates it to the registered virtual-peer address.
-
-#### Self-Hosted Public Shared Node
-
-You can run your own public shared node to help other nodes discover each other. A public shared node is just a regular EasyTier network (with same network name and secret) that other networks can connect to.
-
-To run a public shared node:
-
-```bash
-# No need to specify IPv4 address for public shared nodes
-sudo easytier-core --network-name mysharednode --network-secret mysharednode
-```
-
-#### Stealth-First `quic-hy2://`, Simplified Transport Priority & External Proxy (`SOCKS5`) Chaining
-
-EasyTier `v4` defaults to a **stealth-first** posture (`--transport-priority auto` / `stealth-first`): bare `-l 11010` binds only `quic-hy2://0.0.0.0:11014` with zero-maintenance deterministic auto-SNI and ephemeral ECDSA P-256 certificates, suppresses unmasked `0xdeadbeef` STUN and raw UDP/TCP hole-punching frames, and provides standard single-binary `SOCKS5` (`CONNECT` + RFC 1929 auth + `UDP ASSOCIATE`) for unprivileged containers and external proxy routers (`Mihomo` / `Clash`, `sing-box`):
-
-```bash
-# Node A (Exit / Server on 203.0.113.10): bare -l 11010 binds quic-hy2://0.0.0.0:11014 with auto-SNI
+# Lossy / cross-border links (requires v4.0.0-3+ on both peers):
+# add --quic-hy2-profile hybrid-stream (and optional --stealth-mode salamander for full-packet UDP whitening)
 sudo easytier-core \
   --network-name corp-mesh --network-secret strong-secret \
-  -i 10.144.144.1/24 \
-  -l 11010
+  -i 10.144.144.2/24 \
+  -p "quic-hy2://203.0.113.10:11014?stealth=salamander&profile=hybrid-stream" \
+  --stealth-mode salamander \
+  --quic-hy2-profile hybrid-stream
+```
 
-# Node B (Client or unprivileged LXC/Docker container): connect via quic-hy2 and expose local SOCKS5
+### 3. Unprivileged Container / External Proxy Chaining (`--no-tun` + `L4Mux` + `SOCKS5`)
+
+```bash
+# No /dev/net/tun required; exposes RFC 1929 authenticated SOCKS5 (TCP CONNECT + RFC 1928 UDP ASSOCIATE)
 easytier-core \
   --network-name corp-mesh --network-secret strong-secret \
   -i 10.144.144.2/24 \
   -p quic-hy2://203.0.113.10:11014 \
-  --transport-priority stealth-first \
-  --socks5 1080
+  --no-tun \
+  --socks5 "socks5://meshuser:meshpass@127.0.0.1:1080"
 ```
 
-- **Optional Manual SNI / Certificates**: Advanced operators can override auto-SNI with `--stealth-sni <host>` (or `?sni=<host>`) and supply custom PEM files via `--stealth-cert-path <cert.pem> --stealth-key-path <key.pem>`.
-- **Priority Profiles & Upstream Compatibility**: `--transport-priority` accepts `auto` (default, Stealth-First), `stealth-first`, `speed-first`, `compatibility-first` (restores upstream `v2.6.x`/`v2.7.x` `tcp`/`udp`/`ws`/`wss`/`wg`/`quic` expansion and hole punching), or an explicit comma-separated protocol list (e.g., `quic-hy2,tcp,udp`).
-- On constrained containers where `/dev/net/tun` is unavailable (`EPERM` / `ENOENT` / `ENODEV` / `EOPNOTSUPP`), `easytier-core` automatically falls back to `--no-tun` user-space `smoltcp` without aborting startup.
-- Append `?stealth=salamander` (or `--stealth-mode salamander`) on `quic-hy2://` URLs when full-packet UDP obfuscation with kernel GSO/GRO offload is needed, and `--quic-tx-mbps <N>` only when explicit Brutal rate pacing is desired over default BBR.
-- Detailed `v4` benchmarks, exhaustive `v3 -> v4` migration inventory, and external proxy loop-prevention rules: [`docs/v4-performance-and-migration.md`](docs/v4-performance-and-migration.md) (historical pre-`v4` archive index: [`docs/archive/v3-legacy/README.md`](docs/archive/v3-legacy/README.md)).
+Point external **Mihomo / Clash** or **`sing-box`** outbounds to `127.0.0.1:1080` (`udp: true`). When running an external system TUN on the same host, apply the loop-prevention rules in [`docs/GUIDE.md#44`](docs/GUIDE.md#44-constrained-containers--routers---no-tun--l4mux--socks5--external-clash--mihomo--sing-box-chaining).
 
-## Related Projects
+### 4. Interoperating with Official Upstream `v2.6.x / v2.7.x` Peers
 
-- [ZeroTier](https://www.zerotier.com/): A global virtual network for connecting devices.
-- [TailScale](https://tailscale.com/): A VPN solution aimed at simplifying network configuration.
+```bash
+sudo easytier-core -d \
+  --network-name legacy-mesh --network-secret strong-secret \
+  --transport-priority compatibility-first \
+  -p tcp://203.0.113.20:11010
+```
 
-### Contact Us
+---
 
-- 💬 **[Telegram Group](https://t.me/easytier)**
-- 👥 **[QQ Group]**
-  - No.1 [949700262](https://qm.qq.com/q/wFoTUChqZW)
-  - No.2 [837676408](https://qm.qq.com/q/4V33DrfgHe)
-  - No.3 [957189589](https://qm.qq.com/q/YNyTQjwlai)
+## Documentation Map
 
-## License
+- **[`docs/GUIDE.md`](docs/GUIDE.md)** / **[`docs/GUIDE_CN.md`](docs/GUIDE_CN.md)** — Complete user installation, deployment, CLI/TOML recipes (IPv6-only, subnet proxy, WireGuard portal, `--state-dir` DR), and troubleshooting guide.
+- **[`docs/v4-performance-and-migration.md`](docs/v4-performance-and-migration.md)** — Measured LAN / Metro WAN / Cross-Pacific benchmarks, 30-min/15-min violent soak results, exhaustive `v3 -> v4` flag migration ledger, official protocol / IPv6-only / DR verification, and upstream replay guide.
+- **[`docs/README.md`](docs/README.md)** — Complete documentation index separating active `v4` docs from archived `v3` and upstream internal notes.
+- **[`docs/archive/v3-legacy/README.md`](docs/archive/v3-legacy/README.md)** — Deprecated `v3` archive index and distilled engineering postmortems.
 
-EasyTier is released under the [LGPL-3.0](https://github.com/EasyTier/EasyTier/blob/main/LICENSE).
+---
+
+## Upstream Attribution & License
+
+EasyTier `v4` is built on top of the open-source **[EasyTier](https://github.com/EasyTier/EasyTier)** project and is licensed under **[LGPL-3.0](LICENSE)**.
 
 ## Responsible Use
 
-Use EasyTier only for lawful purposes and in compliance with applicable laws
-and regulations. You are responsible for ensuring that you are authorized to
-connect to and administer the networks and devices involved.
-
-## Sponsor
-
-CDN acceleration and security protection for this project are sponsored by Tencent EdgeOne.
-
-<p align="center">
-  <a href="https://edgeone.ai/?from=github" target="_blank">
-    <img src="assets/edgeone.png" width="200" alt="EdgeOne Logo">
-  </a>
-</p>
-
-Special thanks to [Langlang Cloud](https://langlangy.cn/?i26c5a5)  and [RainCloud](https://www.rainyun.com/NjM0NzQ1_) for sponsoring our public servers.
-We also thank [Linfeng Cloud (林枫云)](https://www.dkdun.cn/aff/RZGBFYSW) for supporting EasyTier.
-
-<p align="center">
-<a href="https://langlangy.cn/?i26c5a5" target="_blank">
-<img src="assets/langlang.png" width="200">
-</a>
-<a href="https://langlangy.cn/?i26c5a5" target="_blank">
-<img src="assets/raincloud.png" width="200">
-</a>
-<a href="https://www.dkdun.cn/aff/RZGBFYSW" target="_blank">
-<img src="assets/linfengyun.png" width="200" alt="林枫云">
-</a>
-</p>
-
-
-If you find EasyTier helpful, please consider sponsoring us. Software development and maintenance require a lot of time and effort, and your sponsorship will help us better maintain and improve EasyTier.
-
-<p align="center">
-<img src="assets/wechat.png" width="200">
-<img src="assets/alipay.png" width="200">
-</p>
+Use EasyTier only for lawful purposes and in compliance with applicable laws and regulations. You are responsible for ensuring that you are authorized to connect to and administer the networks and devices involved.
