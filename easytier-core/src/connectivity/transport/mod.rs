@@ -1,7 +1,16 @@
-use std::future::Future;
+use std::{future::Future, net::SocketAddr, sync::Arc};
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use url::Url;
+
+use crate::{
+    connectivity::protocol::ClientProtocolUpgrader,
+    socket::{
+        tcp::{TcpBindOptions, TcpSocketPurpose, VirtualTcpSocketFactory},
+        udp::{UdpBindOptions, VirtualUdpSocketFactory},
+    },
+    tunnel::Tunnel,
+};
 
 mod tcp;
 mod udp;
@@ -53,6 +62,60 @@ pub enum ConnectedTransport<TcpSocket> {
     Tcp(TcpSocket),
     Udp(ConnectedUdpSession),
     ByteStream(ConnectedByteStream<TcpSocket>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportConnectKind {
+    Tcp(TcpSocketPurpose),
+    Udp(UdpSessionMode),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_and_upgrade<H, P>(
+    host: Arc<H>,
+    protocol: &P,
+    kind: TransportConnectKind,
+    remote_addr: SocketAddr,
+    bind_addrs: Vec<SocketAddr>,
+    tcp_bind: TcpBindOptions,
+    udp_bind: UdpBindOptions,
+    requested_url: Url,
+) -> anyhow::Result<Box<dyn Tunnel>>
+where
+    H: VirtualTcpSocketFactory + VirtualUdpSocketFactory,
+    P: ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket> + ?Sized,
+{
+    match kind {
+        TransportConnectKind::Tcp(purpose) => {
+            let futures = FuturesUnordered::new();
+            for bind in tcp::tcp_bind_candidates(remote_addr, bind_addrs, tcp_bind) {
+                let host = host.clone();
+                let requested_url = requested_url.clone();
+                futures.push(async move {
+                    let socket =
+                        tcp::bind_and_connect_tcp(host, remote_addr, bind, purpose).await?;
+                    protocol
+                        .upgrade_client(ConnectedTransport::Tcp(socket), requested_url)
+                        .await
+                });
+            }
+            first_success(futures).await
+        }
+        TransportConnectKind::Udp(mode) => {
+            let futures = FuturesUnordered::new();
+            for bind in udp::udp_bind_candidates(remote_addr, bind_addrs, udp_bind) {
+                let host = host.clone();
+                let requested_url = requested_url.clone();
+                futures.push(async move {
+                    let session = udp::bind_and_connect(host, bind, remote_addr, mode).await?;
+                    protocol
+                        .upgrade_client(ConnectedTransport::Udp(session), requested_url)
+                        .await
+                });
+            }
+            first_success(futures).await
+        }
+    }
 }
 
 async fn first_success<F, T>(mut futures: FuturesUnordered<F>) -> anyhow::Result<T>

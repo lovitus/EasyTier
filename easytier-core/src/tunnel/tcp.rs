@@ -3,7 +3,7 @@ use std::sync::Mutex as StdMutex;
 use crate::{
     proto::common::TunnelInfo,
     socket::tcp::VirtualTcpSocket,
-    tunnel::framed::{FramedReader, FramedWriter, TCP_MTU_BYTES},
+    tunnel::framed::{FramedReader, FramedWriter, TCP_MAX_PACKET_SIZE},
     tunnel::{SplitTunnel, Tunnel, TunnelError},
 };
 
@@ -55,7 +55,7 @@ impl TcpTunnelUpgrader {
     pub fn new(tunnel_info: TunnelInfo) -> Self {
         Self {
             tunnel_info,
-            max_packet_size: TCP_MTU_BYTES,
+            max_packet_size: TCP_MAX_PACKET_SIZE,
         }
     }
 

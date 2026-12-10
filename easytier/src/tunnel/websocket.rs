@@ -26,6 +26,7 @@ use zerocopy::AsBytes as _;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const WS_MAX_PAYLOAD_LEN: usize = easytier_core::tunnel::framed::TCP_MAX_PACKET_SIZE + 64;
 
 static TRUSTED_PROXIES: LazyLock<Vec<IpCidr>> = LazyLock::new(|| {
     [
@@ -234,7 +235,7 @@ where
     };
 
     let (request, stream) = ServerBuilder::new()
-        .limits(Limits::unlimited())
+        .limits(Limits::default().max_payload_len(Some(WS_MAX_PAYLOAD_LEN)))
         .max_headers(128)
         .accept(stream)
         .await
@@ -390,6 +391,7 @@ where
     };
 
     let client = ClientBuilder::from_uri(http::Uri::try_from(remote_url.to_string()).unwrap())
+        .limits(Limits::default().max_payload_len(Some(WS_MAX_PAYLOAD_LEN)))
         .max_headers(128);
     let stream: MaybeTlsStream<S> = if is_wss {
         let tls = tokio_rustls::TlsConnector::from(Arc::new(get_insecure_tls_client_config()));
@@ -544,5 +546,124 @@ pub mod tests {
             .map(|(_, v)| v.into_owned())
             .unwrap();
         assert_eq!(proxy_addr, peer_addr.to_string());
+    }
+
+    #[tokio::test]
+    async fn websocket_server_rejects_oversized_frame_beyond_limit() {
+        use easytier_core::tunnel::Tunnel;
+        use futures::StreamExt as _;
+        use tokio::net::TcpStream;
+
+        let mut listener = WsTunnelListener::new("ws://127.0.0.1:0".parse().unwrap());
+        listener.listen().await.unwrap();
+        let local_url = listener.local_url();
+        let listener_addr = SocketAddr::from(([127, 0, 0, 1], local_url.port().unwrap()));
+
+        // 1. Valid 20_000-byte frame (well within 65_600B bound) must roundtrip cleanly.
+        let client_url = local_url.clone();
+        let client_task = tokio::spawn(async move {
+            let tcp = TcpStream::connect(listener_addr).await.unwrap();
+            super::upgrade_connected(RuntimeTcpSocket::new(tcp), client_url)
+                .await
+                .unwrap()
+        });
+        let server_tunnel = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("valid WS accept timed out")
+            .unwrap();
+        let client_tunnel = timeout(Duration::from_secs(3), client_task)
+            .await
+            .expect("valid WS connect timed out")
+            .unwrap();
+
+        let (mut server_stream, mut server_sink) = server_tunnel.split();
+        let (mut client_stream, mut client_sink) = client_tunnel.split();
+
+        let payload_20k = vec![0xabu8; 20_000];
+        client_sink
+            .send(ZCPacket::new_with_payload(&payload_20k))
+            .await
+            .unwrap();
+        client_sink.flush().await.unwrap();
+        let received = timeout(Duration::from_secs(3), server_stream.next())
+            .await
+            .expect("20_000-byte WS frame recv timed out")
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.payload(), payload_20k.as_slice());
+
+        server_sink
+            .send(ZCPacket::new_with_payload(&payload_20k))
+            .await
+            .unwrap();
+        server_sink.flush().await.unwrap();
+        let echo = timeout(Duration::from_secs(3), client_stream.next())
+            .await
+            .expect("20_000-byte WS echo recv timed out")
+            .unwrap()
+            .unwrap();
+        assert_eq!(echo.payload(), payload_20k.as_slice());
+        drop((
+            server_stream,
+            server_sink,
+            client_stream,
+            client_sink,
+            server_tunnel,
+            client_tunnel,
+        ));
+
+        // 2. Oversized masked binary frame (128 KiB > 65_600B) must be rejected by server.
+        let mut raw_client = TcpStream::connect(listener_addr).await.unwrap();
+        let handshake = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {listener_addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n"
+        );
+        let (accept_res, handshake_resp) =
+            tokio::join!(timeout(Duration::from_secs(3), listener.accept()), async {
+                raw_client.write_all(handshake.as_bytes()).await.unwrap();
+                let mut resp_buf = [0u8; 1024];
+                let n = timeout(Duration::from_secs(3), raw_client.read(&mut resp_buf))
+                    .await
+                    .expect("raw WS handshake response timed out")
+                    .unwrap();
+                String::from_utf8_lossy(&resp_buf[..n]).into_owned()
+            });
+        assert!(
+            handshake_resp.contains("101 Switching Protocols"),
+            "unexpected handshake response: {handshake_resp}"
+        );
+
+        let server_tunnel = accept_res.expect("raw WS accept timed out").unwrap();
+        let (mut server_stream, _server_sink) = server_tunnel.split();
+
+        let oversized_len = 128 * 1024usize;
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(14 + oversized_len);
+        frame.push(0x82); // FIN=1, opcode=Binary
+        frame.push(0x80 | 127); // MASK=1, 64-bit extended length
+        frame.extend_from_slice(&(oversized_len as u64).to_be_bytes());
+        frame.extend_from_slice(&mask);
+        for i in 0..oversized_len {
+            frame.push(0x5au8 ^ mask[i % 4]);
+        }
+
+        let writer_task = tokio::spawn(async move {
+            let _ = raw_client.write_all(&frame).await;
+            let _ = raw_client.flush().await;
+        });
+
+        let server_next = timeout(Duration::from_secs(3), server_stream.next())
+            .await
+            .expect("server must promptly reject oversized WebSocket frame");
+        assert!(
+            matches!(server_next, Some(Err(_)) | None),
+            "server must reject oversized 128 KiB frame, got {server_next:?}"
+        );
+        writer_task.abort();
     }
 }

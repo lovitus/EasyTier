@@ -1276,3 +1276,143 @@ async fn l4_mux_ipv6_no_tun_socks5_and_port_forward() {
     node_b.stop().await;
     node_a.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l4_mux_socks5_transfer_succeeds_over_tcp_ws_quic_and_quic_hy2() {
+    crate::utils::init_crypto_provider();
+    let process_runtime = CoreProcessRuntime::new();
+    let (tcp_echo_port, tcp_echo_task) = spawn_tcp_echo_server().await;
+
+    let mut schemes = vec!["tcp", "quic", "quic-hy2"];
+    if cfg!(feature = "websocket") {
+        schemes.extend(["ws", "wss"]);
+    }
+
+    for scheme in schemes {
+        let socks_port = reserve_free_tcp_port().await;
+        let socks_addr: SocketAddr = format!("127.0.0.1:{socks_port}").parse().unwrap();
+        let priority = if scheme == "quic-hy2" {
+            "auto"
+        } else {
+            "compatibility-first"
+        };
+        let net_name = format!("l4-mux-scheme-{scheme}");
+
+        let node_a = start_no_tun_node(
+            process_runtime.clone(),
+            build_no_tun_toml(
+                &format!("l4-scheme-a-{scheme}"),
+                &net_name,
+                "l4-mux-scheme-secret",
+                "198.18.50.1/24",
+                Vec::new(),
+                |cfg, flags| {
+                    flags.disable_p2p = true;
+                    flags.transport_priority = priority.to_owned();
+                    cfg.set_socks5_portal(Some(format!("socks5://{socks_addr}").parse().unwrap()));
+                },
+            ),
+            true,
+        )
+        .await;
+
+        let node_b = start_no_tun_node(
+            process_runtime.clone(),
+            build_no_tun_toml(
+                &format!("l4-scheme-b-{scheme}"),
+                &net_name,
+                "l4-mux-scheme-secret",
+                "198.18.50.2/24",
+                vec![format!("{scheme}://127.0.0.1:0").parse().unwrap()],
+                |_, flags| {
+                    flags.disable_p2p = true;
+                    flags.transport_priority = priority.to_owned();
+                },
+            ),
+            true,
+        )
+        .await;
+
+        let dial_url = node_b
+            .instance
+            .running_listeners()
+            .into_iter()
+            .find(|u| u.scheme() == scheme)
+            .unwrap_or_else(|| panic!("node_b missing {scheme} listener"));
+        node_a.instance.add_connector(dial_url).unwrap();
+
+        let peer_b = node_b.peer_id();
+        let peer_a = node_a.peer_id();
+        for (node, target_peer) in [(&node_a, peer_b), (&node_b, peer_a)] {
+            wait_for_condition_named(
+                || async {
+                    let has_direct_conn =
+                        node.instance.peer_snapshots().await.into_iter().any(|p| {
+                            p.peer_id == target_peer
+                                && p.conns.iter().any(|c| {
+                                    c.tunnel.as_ref().is_some_and(|t| t.tunnel_type == scheme)
+                                })
+                        });
+                    let has_l4_mux_route =
+                        node.instance.route_snapshots().await.into_iter().any(|r| {
+                            r.peer_id == target_peer
+                                && r.cost == 1
+                                && r.feature_flag.as_ref().is_some_and(|f| f.l4_mux)
+                        });
+                    has_direct_conn && has_l4_mux_route
+                },
+                Duration::from_secs(15),
+                &format!("direct {scheme} connection with l4_mux route"),
+            )
+            .await;
+        }
+
+        let target_tcp: SocketAddr = format!("198.18.50.2:{tcp_echo_port}").parse().unwrap();
+        let payload: Vec<u8> = (0..(96 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let received = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut stream = socks5_connect(socks_addr, target_tcp)
+                .await
+                .unwrap_or_else(|code| panic!("SOCKS5 CONNECT failed over {scheme}: {code}"));
+            stream.write_all(&payload).await.unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let mut received = Vec::with_capacity(payload.len());
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("SOCKS5 bidirectional >=64 KiB transfer timed out over {scheme}")
+        });
+
+        assert_eq!(received, payload, "SOCKS5 echo mismatch over {scheme}");
+
+        wait_for_condition_named(
+            || async {
+                node_a.instance.l4_mux_metrics().active_streams == 0
+                    && node_b.instance.l4_mux_metrics().active_streams == 0
+            },
+            Duration::from_secs(10),
+            &format!("all L4Mux streams reclaimed over {scheme}"),
+        )
+        .await;
+
+        let metrics_a = node_a.instance.l4_mux_metrics();
+        assert!(
+            metrics_a.streams_opened >= 1,
+            "expected L4Mux stream opened over {scheme}: {metrics_a:?}"
+        );
+        assert_eq!(
+            metrics_a.fallbacks_to_smoltcp, 0,
+            "unexpected smoltcp fallback over {scheme}: {metrics_a:?}"
+        );
+
+        node_b.stop().await;
+        node_a.stop().await;
+    }
+
+    tcp_echo_task.abort();
+}

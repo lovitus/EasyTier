@@ -42,6 +42,41 @@ pub enum UdpSessionMode {
     Classified(UdpSessionProtocol),
 }
 
+pub(super) fn udp_bind_candidates(
+    remote_addr: SocketAddr,
+    bind_addrs: Vec<SocketAddr>,
+    default_bind: UdpBindOptions,
+) -> Vec<UdpBindOptions> {
+    let ip_version = if remote_addr.is_ipv4() {
+        IpVersion::V4
+    } else {
+        IpVersion::V6
+    };
+    let default_bind = default_bind.with_ip_version(ip_version);
+    if bind_addrs.is_empty() {
+        let local_addr = if remote_addr.is_ipv4() {
+            "0.0.0.0:0".parse().expect("static IPv4 bind address")
+        } else {
+            "[::]:0".parse().expect("static IPv6 bind address")
+        };
+        vec![
+            default_bind
+                .with_local_addr(Some(local_addr))
+                .with_only_v6(true),
+        ]
+    } else {
+        bind_addrs
+            .into_iter()
+            .map(|bind_addr| {
+                default_bind
+                    .clone()
+                    .with_local_addr(Some(bind_addr))
+                    .with_only_v6(true)
+            })
+            .collect()
+    }
+}
+
 pub async fn connect_udp<H>(
     host: Arc<H>,
     remote_addr: SocketAddr,
@@ -52,36 +87,14 @@ pub async fn connect_udp<H>(
 where
     H: VirtualUdpSocketFactory,
 {
-    let ip_version = if remote_addr.is_ipv4() {
-        IpVersion::V4
-    } else {
-        IpVersion::V6
-    };
-    let default_bind = default_bind.with_ip_version(ip_version);
     let futures = FuturesUnordered::new();
-    if bind_addrs.is_empty() {
-        let local_addr = if remote_addr.is_ipv4() {
-            "0.0.0.0:0".parse().expect("static IPv4 bind address")
-        } else {
-            "[::]:0".parse().expect("static IPv6 bind address")
-        };
-        let bind = default_bind
-            .with_local_addr(Some(local_addr))
-            .with_only_v6(true);
+    for bind in udp_bind_candidates(remote_addr, bind_addrs, default_bind) {
         futures.push(bind_and_connect(host.clone(), bind, remote_addr, mode));
-    } else {
-        for bind_addr in bind_addrs {
-            let bind = default_bind
-                .clone()
-                .with_local_addr(Some(bind_addr))
-                .with_only_v6(true);
-            futures.push(bind_and_connect(host.clone(), bind, remote_addr, mode));
-        }
     }
     first_success(futures).await
 }
 
-async fn bind_and_connect<H>(
+pub(super) async fn bind_and_connect<H>(
     host: Arc<H>,
     bind: UdpBindOptions,
     remote_addr: SocketAddr,

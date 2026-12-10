@@ -28,7 +28,7 @@ use crate::{
 
 use super::protocol_default_port;
 
-const BYTE_STREAM_MAX_PACKET_SIZE: usize = 4096;
+const BYTE_STREAM_MAX_PACKET_SIZE: usize = crate::tunnel::framed::TCP_MAX_PACKET_SIZE;
 const TCP_DEFAULT_PORT: u16 = protocol_default_port("tcp").expect("tcp must have a default port");
 const UDP_DEFAULT_PORT: u16 = protocol_default_port("udp").expect("udp must have a default port");
 
@@ -997,5 +997,65 @@ pub(crate) mod tests {
 
         let packet = client_stream.next().await.unwrap().unwrap();
         assert_eq!(packet.payload(), response_payload);
+    }
+
+    #[tokio::test]
+    async fn byte_stream_tunnel_roundtrips_l4_mux_16k_frame() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let client = upgrade_connected_byte_stream(ConnectedByteStream::new(
+            MockTcpSocket::from_stream(
+                client_stream,
+                "127.0.0.1:1000".parse().unwrap(),
+                "127.0.0.1:2000".parse().unwrap(),
+            ),
+            None,
+            "ring://remote".parse().unwrap(),
+            None,
+        ))
+        .unwrap();
+        let server = upgrade_accepted_byte_stream(
+            MockTcpSocket::from_stream(
+                server_stream,
+                "127.0.0.1:2000".parse().unwrap(),
+                "127.0.0.1:1000".parse().unwrap(),
+            ),
+            "ring://remote".parse().unwrap(),
+            Some("ring://local".parse().unwrap()),
+        )
+        .unwrap();
+
+        let (mut client_stream, mut client_sink) = client.split();
+        let (mut server_stream, mut server_sink) = server.split();
+        let payload: Vec<u8> = (0..(16_710 - crate::packet::PEER_MANAGER_HEADER_SIZE))
+            .map(|i| ((i * 13 + 5) & 0xff) as u8)
+            .collect();
+        client_sink
+            .send(ZCPacket::new_with_payload(&payload))
+            .await
+            .unwrap();
+        client_sink.flush().await.unwrap();
+
+        let packet = server_stream
+            .next()
+            .await
+            .expect("server must receive 16_710-byte byte-stream frame")
+            .expect("16_710-byte byte-stream frame must not hit 4096B ceiling");
+        assert_eq!(packet.payload(), payload.as_slice());
+
+        let response_payload: Vec<u8> = (0..(16_710 - crate::packet::PEER_MANAGER_HEADER_SIZE))
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect();
+        server_sink
+            .send(ZCPacket::new_with_payload(&response_payload))
+            .await
+            .unwrap();
+        server_sink.flush().await.unwrap();
+
+        let packet = client_stream
+            .next()
+            .await
+            .expect("client must receive 16_710-byte byte-stream echo")
+            .expect("16_710-byte byte-stream echo must succeed");
+        assert_eq!(packet.payload(), response_payload.as_slice());
     }
 }

@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub const TCP_MTU_BYTES: usize = 2000;
+pub const TCP_MAX_PACKET_SIZE: usize = 65_536;
 
 pub fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {
     if buf.capacity() < min_size {
@@ -51,7 +52,7 @@ impl<R> FramedReader<R> {
     ) -> Self {
         Self {
             reader,
-            buf: BytesMut::with_capacity(max_packet_size),
+            buf: BytesMut::with_capacity(max_packet_size.min(8192)),
             max_packet_size,
             _associate_data: associate_data,
             error: None,
@@ -110,9 +111,28 @@ where
                 return Poll::Ready(Some(packet));
             }
 
-            reserve_buf(this.buf, *this.max_packet_size, *this.max_packet_size * 2);
+            let base_spare = (*this.max_packet_size)
+                .saturating_add(TCP_TUNNEL_HEADER_SIZE)
+                .clamp(1, 4096);
+            let needed_spare = if this.buf.len() >= TCP_TUNNEL_HEADER_SIZE {
+                let expected_total = TCP_TUNNEL_HEADER_SIZE.saturating_add(
+                    TCPTunnelHeader::ref_from_prefix(&this.buf[..])
+                        .unwrap()
+                        .len
+                        .get() as usize,
+                );
+                expected_total
+                    .saturating_sub(this.buf.len())
+                    .max(base_spare)
+            } else {
+                base_spare
+            };
+            if this.buf.capacity() - this.buf.len() < needed_spare {
+                this.buf.reserve(needed_spare);
+            }
 
             let cap = this.buf.capacity() - this.buf.len();
+            debug_assert!(cap >= 1);
             let buf = this.buf.chunk_mut().as_mut_ptr();
             let buf = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
             let mut buf = ReadBuf::new(buf);
@@ -144,7 +164,10 @@ impl ZCPacketToBytes for TcpZCPacketToBytes {
         let Some(header) = item.mut_tcp_tunnel_header() else {
             return Err(TunnelError::InvalidPacket("packet too short".to_owned()));
         };
-        header.len.set(tcp_len.try_into().unwrap());
+        header.len.set(
+            u32::try_from(tcp_len)
+                .map_err(|_| TunnelError::InvalidPacket("body too long".to_owned()))?,
+        );
 
         Ok(item.into_bytes())
     }
@@ -371,5 +394,199 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(&*slices[0], b"abc");
         assert_eq!(&*slices[1], b"defg");
+    }
+
+    #[tokio::test]
+    async fn tcp_tunnel_roundtrips_16k_and_max_packet_frames() {
+        use std::{
+            io,
+            net::SocketAddr,
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        use futures::{SinkExt, StreamExt};
+        use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+        use crate::{
+            proto::common::TunnelInfo,
+            socket::tcp::VirtualTcpSocket,
+            tunnel::{Tunnel, tcp::TcpTunnelUpgrader},
+        };
+
+        struct MockTcpSocket {
+            stream: DuplexStream,
+            local_addr: SocketAddr,
+            peer_addr: SocketAddr,
+        }
+
+        impl AsyncRead for MockTcpSocket {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.stream).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for MockTcpSocket {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.stream).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.stream).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.stream).poll_shutdown(cx)
+            }
+        }
+
+        impl VirtualTcpSocket for MockTcpSocket {
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.local_addr)
+            }
+
+            fn peer_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.peer_addr)
+            }
+        }
+
+        struct SplitChunkReader {
+            chunks: VecDeque<Bytes>,
+        }
+
+        impl AsyncRead for SplitChunkReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                while let Some(front) = self.chunks.front_mut() {
+                    if front.is_empty() {
+                        self.chunks.pop_front();
+                        continue;
+                    }
+                    let n = front.len().min(buf.remaining());
+                    buf.put_slice(&front.split_to(n));
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let info = TunnelInfo {
+            tunnel_type: "tcp".to_owned(),
+            local_addr: None,
+            remote_addr: None,
+            resolved_remote_addr: None,
+        };
+
+        // 1. Default TcpTunnelUpgrader must roundtrip a 16_444-byte L4Mux frame.
+        let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
+        let client = TcpTunnelUpgrader::new(info.clone())
+            .upgrade(MockTcpSocket {
+                stream: client_stream,
+                local_addr: "127.0.0.1:1000".parse().unwrap(),
+                peer_addr: "127.0.0.1:2000".parse().unwrap(),
+            })
+            .unwrap();
+        let server = TcpTunnelUpgrader::new(info)
+            .upgrade(MockTcpSocket {
+                stream: server_stream,
+                local_addr: "127.0.0.1:2000".parse().unwrap(),
+                peer_addr: "127.0.0.1:1000".parse().unwrap(),
+            })
+            .unwrap();
+
+        let (mut client_stream, mut client_sink) = client.split();
+        let (mut server_stream, mut server_sink) = server.split();
+        let payload_16k: Vec<u8> = (0..(16_444 - PEER_MANAGER_HEADER_SIZE))
+            .map(|i| (i & 0xff) as u8)
+            .collect();
+        client_sink
+            .send(ZCPacket::new_with_payload(&payload_16k))
+            .await
+            .unwrap();
+        client_sink.flush().await.unwrap();
+
+        let received = server_stream
+            .next()
+            .await
+            .expect("server must receive 16_444-byte frame")
+            .expect("16_444-byte frame must not fail with body too long");
+        assert_eq!(received.payload(), payload_16k.as_slice());
+
+        server_sink
+            .send(ZCPacket::new_with_payload(&payload_16k))
+            .await
+            .unwrap();
+        server_sink.flush().await.unwrap();
+        let echo = client_stream
+            .next()
+            .await
+            .expect("client must receive 16_444-byte echo")
+            .expect("16_444-byte echo must succeed");
+        assert_eq!(echo.payload(), payload_16k.as_slice());
+
+        // 2. Exact 65_536-byte body split into 65_536 + 4 bytes must not hit 0-byte poll_read false EOF.
+        let exact_body_len = 65_536usize;
+        let mut wire = BytesMut::with_capacity(TCP_TUNNEL_HEADER_SIZE + exact_body_len);
+        wire.put_u32_le(exact_body_len as u32);
+        wire.resize(TCP_TUNNEL_HEADER_SIZE + exact_body_len, 0x5au8);
+        let first_chunk = wire.split_to(65_536).freeze();
+        let second_chunk = wire.freeze();
+        assert_eq!(first_chunk.len(), 65_536);
+        assert_eq!(second_chunk.len(), 4);
+
+        let mut reader = FramedReader::new(
+            SplitChunkReader {
+                chunks: VecDeque::from([first_chunk, second_chunk]),
+            },
+            65_536,
+        );
+        let max_packet = reader
+            .next()
+            .await
+            .expect("exact 65_536-byte body must not trigger false EOF")
+            .expect("exact 65_536-byte body must decode cleanly");
+        assert_eq!(
+            max_packet.payload_len(),
+            exact_body_len - PEER_MANAGER_HEADER_SIZE
+        );
+
+        // 3. 65_537-byte body must be rejected cleanly with InvalidPacket("body too long").
+        let oversized_len = 65_537usize;
+        let mut oversized_wire = BytesMut::with_capacity(TCP_TUNNEL_HEADER_SIZE + oversized_len);
+        oversized_wire.put_u32_le(oversized_len as u32);
+        oversized_wire.resize(TCP_TUNNEL_HEADER_SIZE + oversized_len, 0x7bu8);
+
+        let mut oversized_reader = FramedReader::new(
+            SplitChunkReader {
+                chunks: VecDeque::from([oversized_wire.freeze()]),
+            },
+            65_536,
+        );
+        let err = oversized_reader
+            .next()
+            .await
+            .expect("oversized frame must yield an error")
+            .unwrap_err();
+        assert!(
+            matches!(err, TunnelError::InvalidPacket(ref msg) if msg == "body too long"),
+            "unexpected error for 65_537-byte frame: {err:?}"
+        );
     }
 }

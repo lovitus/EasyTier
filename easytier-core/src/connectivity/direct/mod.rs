@@ -23,7 +23,7 @@ use crate::{
         protocol::{
             ClientProtocolUpgrader, ProtocolTransport, protocol_transport, protocol_uses_udp,
         },
-        transport::{self, ConnectedTransport, UdpSessionMode},
+        transport::{self, ConnectedTransport, TransportConnectKind, UdpSessionMode},
         transport_priority::{TransportPriority, UpgradeCooldownTracker, fingerprint_local_ips},
     },
     foundation::expiring_set::ExpiringSet,
@@ -119,6 +119,13 @@ impl DirectTransport {
 
     fn supports_interface_bind(self) -> bool {
         !matches!(self, Self::Tcp(TcpSocketPurpose::FakeTcp))
+    }
+
+    fn connect_kind(self) -> TransportConnectKind {
+        match self {
+            Self::Tcp(purpose) => TransportConnectKind::Tcp(purpose),
+            Self::Udp(mode) => TransportConnectKind::Udp(mode),
+        }
     }
 }
 
@@ -1123,29 +1130,17 @@ where
             Vec::new()
         };
         crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
-            let connected = match transport {
-                DirectTransport::Tcp(purpose) => ConnectedTransport::Tcp(
-                    transport::connect_tcp(
-                        self.host.clone(),
-                        remote_addr,
-                        bind_addrs,
-                        self.options.tcp_bind.clone(),
-                        purpose,
-                    )
-                    .await?,
-                ),
-                DirectTransport::Udp(mode) => ConnectedTransport::Udp(
-                    transport::connect_udp(
-                        self.host.clone(),
-                        remote_addr,
-                        bind_addrs,
-                        self.options.udp_bind.clone(),
-                        mode,
-                    )
-                    .await?,
-                ),
-            };
-            let tunnel = self.protocol.upgrade_client(connected, url).await?;
+            let tunnel = transport::connect_and_upgrade(
+                self.host.clone(),
+                self.protocol.as_ref(),
+                transport.connect_kind(),
+                remote_addr,
+                bind_addrs,
+                self.options.tcp_bind.clone(),
+                self.options.udp_bind.clone(),
+                url,
+            )
+            .await?;
             self.admit(tunnel, dst_peer_id).await
         })
         .await?
@@ -2205,6 +2200,212 @@ mod tests {
                     .unwrap(),
             ]
         );
+
+        local_pm.clear_resources().await;
+        remote_pm.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn direct_classified_udp_races_upgrade_past_unreachable_bind_addr() {
+        use crate::{
+            connectivity::manual::{ManualConnectorHost, ManualInterfaceAddrs},
+            proto::common::TunnelInfo,
+            socket::{
+                tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
+                udp::UdpSessionSocket as _,
+            },
+            tunnel::{ring::create_ring_tunnel_pair, wrapper::TunnelWrapper},
+        };
+
+        struct RaceDirectHost;
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for RaceDirectHost {
+            type Socket = TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                anyhow::bail!("unexpected tcp connect in classified UDP test")
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for RaceDirectHost {
+            type Socket = TestUdpSocket;
+
+            async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                let local_addr = options
+                    .local_addr
+                    .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
+                let ip = local_addr.ip();
+                if ip == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let port = if local_addr.port() == 0 {
+                    40000
+                } else {
+                    local_addr.port()
+                };
+                Ok(Arc::new(TestUdpSocket(SocketAddr::new(ip, port))))
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for RaceDirectHost {
+            async fn local_addr_for_remote(
+                &self,
+                remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                Ok(remote_addr)
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                Ok(ManualInterfaceAddrs {
+                    interface_ipv4s: vec![
+                        Ipv4Addr::new(192, 0, 2, 10),
+                        Ipv4Addr::new(192, 0, 2, 20),
+                    ],
+                    interface_ipv6s: Vec::new(),
+                    public_ipv6: None,
+                })
+            }
+        }
+
+        #[async_trait]
+        impl DirectConnectorHost for RaceDirectHost {
+            async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
+                GetIpListResponse::default()
+            }
+
+            fn mapped_listeners(&self) -> Vec<Url> {
+                Vec::new()
+            }
+
+            fn is_local_ip(&self, _ip: &IpAddr) -> bool {
+                false
+            }
+
+            async fn preferred_ipv6_source(
+                &self,
+                _ip: Ipv6Addr,
+                _context: SocketContext,
+            ) -> Option<PreferredIpv6Source> {
+                None
+            }
+        }
+
+        struct RaceDirectProtocol {
+            remote_pm: Arc<PeerManagerCore>,
+        }
+
+        #[async_trait]
+        impl ClientProtocolUpgrader<TestTcpSocket> for RaceDirectProtocol {
+            fn supports_scheme(&self, scheme: &str) -> bool {
+                matches!(scheme, "quic" | "wg")
+            }
+
+            async fn upgrade_client(
+                &self,
+                connected: ConnectedTransport<TestTcpSocket>,
+                requested_url: Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                let ConnectedTransport::Udp(udp) = connected else {
+                    anyhow::bail!("expected UDP transport");
+                };
+                let local_addr = udp.session().local_addr()?;
+                if local_addr.ip() == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)) {
+                    std::future::pending::<anyhow::Result<Box<dyn Tunnel>>>().await
+                } else if local_addr.ip() == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let (c_ring, s_ring) = create_ring_tunnel_pair();
+                    let (c_r, c_w) = c_ring.split();
+                    let (s_r, s_w) = s_ring.split();
+                    let scheme = requested_url.scheme().to_owned();
+                    let local_url: Url = format!("{scheme}://{local_addr}").parse().unwrap();
+                    let c_tun: Box<dyn Tunnel> = Box::new(TunnelWrapper::new(
+                        c_r,
+                        c_w,
+                        Some(TunnelInfo {
+                            tunnel_type: scheme.clone(),
+                            local_addr: Some(local_url.clone().into()),
+                            remote_addr: Some(requested_url.clone().into()),
+                            resolved_remote_addr: Some(requested_url.clone().into()),
+                        }),
+                    ));
+                    let s_tun: Box<dyn Tunnel> = Box::new(TunnelWrapper::new(
+                        s_r,
+                        s_w,
+                        Some(TunnelInfo {
+                            tunnel_type: scheme,
+                            local_addr: Some(requested_url.into()),
+                            remote_addr: Some(local_url.clone().into()),
+                            resolved_remote_addr: Some(local_url.into()),
+                        }),
+                    ));
+                    let remote_pm = self.remote_pm.clone();
+                    tokio::spawn(async move {
+                        let _ = remote_pm.add_tunnel_as_server(s_tun).await;
+                    });
+                    Ok(c_tun)
+                } else {
+                    anyhow::bail!("unexpected bind addr {local_addr}")
+                }
+            }
+        }
+
+        let mut runtime = PeerRuntimeSnapshot::default().runtime;
+        runtime.core.peer_policy.encryption_required = false;
+        let cfg = PortablePeerManagerConfig::new(runtime);
+        let (l_tx, _l_rx) = host_packet_channel();
+        let local_pm = Arc::new(PeerManagerCore::new_portable_for_test(cfg.clone(), l_tx).unwrap());
+        local_pm.run().await.unwrap();
+        let (r_tx, _r_rx) = host_packet_channel();
+        let remote_pm = Arc::new(PeerManagerCore::new_portable_for_test(cfg, r_tx).unwrap());
+        remote_pm.run().await.unwrap();
+
+        let data = DirectConnectorData {
+            peer_manager: local_pm.clone(),
+            host: Arc::new(RaceDirectHost),
+            protected_tcp_ports: Arc::default(),
+            stun: Arc::new(UnusedStunAndProtocol),
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(TestDns),
+            protocol: Arc::new(RaceDirectProtocol {
+                remote_pm: remote_pm.clone(),
+            }),
+            options: DirectConnectorOptions {
+                bind_device: true,
+                allow_interface_bind: true,
+                ..DirectConnectorOptions::default()
+            },
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+            upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
+        };
+
+        let remote_peer_id = remote_pm.my_peer_id();
+        for trial in 0..20usize {
+            let url: Url = if trial % 2 == 0 {
+                "quic://198.51.100.1:11012"
+            } else {
+                "wg://198.51.100.1:11011"
+            }
+            .parse()
+            .unwrap();
+            let (peer_id, conn_id) = data
+                .connect_ordinary(remote_peer_id, url.clone())
+                .await
+                .unwrap_or_else(|err| panic!("direct trial {trial} ({url}) failed: {err:#}"));
+            assert_eq!(peer_id, remote_peer_id);
+            let _ = data.peer_manager.close_peer_conn(peer_id, &conn_id).await;
+            let _ = remote_pm
+                .get_peer_map()
+                .close_peer(local_pm.my_peer_id())
+                .await;
+        }
 
         local_pm.clear_resources().await;
         remote_pm.clear_resources().await;
