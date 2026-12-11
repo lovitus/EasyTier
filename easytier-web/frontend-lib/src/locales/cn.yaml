@@ -819,11 +819,12 @@ enable_udp_fec_quic_help: 为 QUIC UDP 代理隧道启用前向纠错。
 
 transport_priority: 传输协议优先级
 transport_priority_help: |
-  选择预设配置（auto、stealth-first、speed-first、compatibility-first）或填写逗号分隔的协议顺序（如 quic-hy2,udp,tcp）。
-  留空或 auto 时默认仅使用隐蔽的 quic-hy2。
-transport_priority_placeholder: "auto（或例如 quic-hy2,udp,tcp）"
+  选择预设配置（auto、stealth-first、stealth-fallback、speed-first、compatibility-first）或填写逗号分隔的协议顺序（如 quic-hy2,tls-stealth,udp,tcp）。
+  留空或 auto 时默认使用隐蔽的 quic-hy2 与 tls-stealth。
+transport_priority_placeholder: "auto（或例如 quic-hy2,tls-stealth,udp,tcp）"
 transport_priority_preset_auto: 自动（隐蔽默认）
 transport_priority_preset_stealth_first: 隐蔽优先
+transport_priority_preset_stealth_fallback: 隐蔽降级兼容
 transport_priority_preset_speed_first: 速度优先
 transport_priority_preset_compatibility_first: 兼容优先
 
@@ -833,7 +834,7 @@ stealth_mode_h3: HTTP/3（默认）
 stealth_mode_salamander: H3 + Salamander
 
 stealth_sni: 隐蔽 SNI
-stealth_sni_help: 可选的 quic-hy2 TLS SNI 域名。留空则根据网络名称自动派生一致的 SNI。
+stealth_sni_help: 可选的 quic-hy2 与 tls-stealth TLS SNI 域名。留空则根据网络名称自动派生一致的 SNI。
 stealth_sni_placeholder: 留空则自动派生 SNI
 
 quic_tx_mbps: QUIC 发送速率 (Mbps)

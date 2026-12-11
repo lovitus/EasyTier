@@ -199,13 +199,12 @@ pub fn warn_stealth_posture_hazards(
         return;
     }
 
-    let has_quic_hy2 = listeners.iter().any(|u| {
-        crate::connectivity::transport_priority::normalize_tunnel_scheme(u.scheme())
-            .eq_ignore_ascii_case("quic-hy2")
-    });
+    let has_stealth = listeners
+        .iter()
+        .any(|u| crate::connectivity::transport_priority::is_stealth_scheme(u.scheme()));
     let has_unmasked = listeners.iter().any(|u| {
         let scheme = crate::connectivity::transport_priority::normalize_tunnel_scheme(u.scheme());
-        !scheme.eq_ignore_ascii_case("quic-hy2")
+        !crate::connectivity::transport_priority::is_stealth_scheme(scheme)
             && !scheme.eq_ignore_ascii_case("ring")
             && !scheme.eq_ignore_ascii_case("unix")
     });
@@ -213,15 +212,15 @@ pub fn warn_stealth_posture_hazards(
     if has_unmasked {
         tracing::warn!(
             target: "easytier::config",
-            has_quic_hy2,
-            "stealth-first posture is active while unmasked vanilla listeners are configured; active probes on non-quic-hy2 ports can reveal EasyTier signatures unless --transport-priority compatibility-first is selected"
+            has_stealth,
+            "stealth-first posture is active while unmasked vanilla listeners are configured; active probes on non-stealth ports can reveal EasyTier signatures unless --transport-priority stealth-fallback or compatibility-first is selected"
         );
     }
 
     if !listeners.is_empty() && network_secret.map(str::trim).unwrap_or("").is_empty() {
         tracing::warn!(
             target: "easytier::config",
-            "stealth-first posture is active with an empty network_secret; anyone who knows network_name can authenticate to quic-hy2 endpoints"
+            "stealth-first posture is active with an empty network_secret; anyone who knows network_name can authenticate to stealth endpoints"
         );
     }
 }
@@ -1027,6 +1026,7 @@ mod tests {
                 .unwrap(),
             "unix:///tmp/easytier-test.sock".parse().unwrap(),
             "quic-hy2://0.0.0.0:11014".parse().unwrap(),
+            "tls-stealth://0.0.0.0:11014".parse().unwrap(),
         ];
         let warns = Arc::new(AtomicUsize::new(0));
         let dispatch = tracing::Dispatch::new(CountWarnSubscriber(warns.clone()));
@@ -1035,12 +1035,21 @@ mod tests {
         });
         assert_eq!(warns.load(Ordering::Relaxed), 0);
 
+        let fallback_flags = common_pb::Flags {
+            transport_priority: "stealth-fallback".to_owned(),
+            ..Default::default()
+        };
         let with_tcp = vec![
             "ring://00000000-0000-0000-0000-000000000001"
                 .parse()
                 .unwrap(),
             "tcp://0.0.0.0:11010".parse().unwrap(),
         ];
+        tracing::dispatcher::with_default(&dispatch, || {
+            warn_stealth_posture_hazards(&fallback_flags, &with_tcp, Some(""));
+        });
+        assert_eq!(warns.load(Ordering::Relaxed), 0);
+
         tracing::dispatcher::with_default(&dispatch, || {
             warn_stealth_posture_hazards(&flags, &with_tcp, Some("secret"));
         });

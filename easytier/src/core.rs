@@ -592,24 +592,23 @@ impl Cli {
             }
 
             let (scheme, rest) = l.split_once(':').unwrap_or((&l, ""));
-            let explicit_scheme_offset: Option<(&'static str, u16)> =
-                if let Ok(ip_scheme) = scheme.parse::<IpScheme>() {
-                    Some((ip_scheme.into(), ip_scheme.port_offset()))
-                } else {
-                    #[cfg(feature = "quic")]
-                    if scheme.eq_ignore_ascii_case("quic-hy2") {
-                        let offset =
-                            easytier_core::connectivity::protocol::protocol_port_offset("quic-hy2")
-                                .unwrap_or(crate::tunnel::quic_hy2::QUIC_HY2_PORT_OFFSET);
-                        Some(("quic-hy2", offset))
-                    } else {
-                        None
-                    }
-                    #[cfg(not(feature = "quic"))]
-                    {
-                        None
-                    }
-                };
+            let explicit_scheme_offset: Option<(&'static str, u16)> = if let Ok(ip_scheme) =
+                scheme.parse::<IpScheme>()
+            {
+                Some((ip_scheme.into(), ip_scheme.port_offset()))
+            } else if cfg!(feature = "quic") && scheme.eq_ignore_ascii_case("quic-hy2") {
+                let offset =
+                    easytier_core::connectivity::protocol::protocol_port_offset("quic-hy2")
+                        .unwrap_or(4);
+                Some(("quic-hy2", offset))
+            } else if cfg!(feature = "tls-stealth") && scheme.eq_ignore_ascii_case("tls-stealth") {
+                let offset =
+                    easytier_core::connectivity::protocol::protocol_port_offset("tls-stealth")
+                        .unwrap_or(4);
+                Some(("tls-stealth", offset))
+            } else {
+                None
+            };
             let Some((normalized_scheme, port_offset)) = explicit_scheme_offset else {
                 anyhow::bail!("invalid listener: {}", l);
             };
@@ -1811,20 +1810,21 @@ fn validate_stealth_cert_key_files(flags: &Flags) -> anyhow::Result<()> {
     if cert.is_empty() || key.is_empty() {
         anyhow::bail!("stealth_cert_path and stealth_key_path must both be configured together");
     }
-    #[cfg(feature = "quic")]
+    #[cfg(any(feature = "quic", feature = "tls-stealth"))]
     {
         let sni = if flags.stealth_sni.trim().is_empty() {
             "auto.example.com"
         } else {
             flags.stealth_sni.trim()
         };
-        crate::tunnel::quic_hy2::tls::build_server_quic_crypto(
+        crate::tunnel::stealth_tls::build_tls13_server_config(
             sni,
             Some(std::path::Path::new(cert)),
             Some(std::path::Path::new(key)),
+            Vec::new(),
         )?;
     }
-    #[cfg(not(feature = "quic"))]
+    #[cfg(not(any(feature = "quic", feature = "tls-stealth")))]
     {
         std::fs::metadata(cert)
             .with_context(|| format!("failed to access stealth_cert_path '{cert}'"))?;
@@ -2032,23 +2032,34 @@ mod tests {
         ];
 
         for (input, hy2_map, compat_map) in cases {
-            #[cfg(not(feature = "quic"))]
+            #[cfg(not(any(feature = "quic", feature = "tls-stealth")))]
             let _ = hy2_map;
             let mut expected_compat: Vec<String> =
                 IpScheme::VARIANTS.iter().map(compat_map).collect();
             #[cfg(feature = "quic")]
             expected_compat.push(hy2_map("quic-hy2", 4));
+            #[cfg(feature = "tls-stealth")]
+            expected_compat.push(hy2_map("tls-stealth", 4));
             assert_eq!(
                 Cli::parse_listeners_with_priority(false, vec![input.to_string()], &compat)
                     .unwrap(),
                 expected_compat
             );
 
-            #[cfg(feature = "quic")]
-            assert_eq!(
-                Cli::parse_listeners(false, vec![input.to_string()]).unwrap(),
-                vec![hy2_map("quic-hy2", 4)]
-            );
+            #[cfg(any(feature = "quic", feature = "tls-stealth"))]
+            {
+                let expected_stealth: Vec<String> = [
+                    cfg!(feature = "quic").then(|| hy2_map("quic-hy2", 4)),
+                    cfg!(feature = "tls-stealth").then(|| hy2_map("tls-stealth", 4)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                assert_eq!(
+                    Cli::parse_listeners(false, vec![input.to_string()]).unwrap(),
+                    expected_stealth
+                );
+            }
         }
 
         let input = cases
@@ -2058,17 +2069,37 @@ mod tests {
         let output = cases
             .iter()
             .flat_map(|(_, hy2_map, compat_map)| {
-                #[cfg(not(feature = "quic"))]
+                #[cfg(not(any(feature = "quic", feature = "tls-stealth")))]
                 let _ = hy2_map;
                 let mut v: Vec<String> = IpScheme::VARIANTS.iter().map(compat_map).collect();
                 #[cfg(feature = "quic")]
                 v.push(hy2_map("quic-hy2", 4));
+                #[cfg(feature = "tls-stealth")]
+                v.push(hy2_map("tls-stealth", 4));
                 v
             })
             .collect::<Vec<_>>();
         assert_eq!(
             Cli::parse_listeners_with_priority(false, input, &compat).unwrap(),
             output
+        );
+
+        #[cfg(feature = "tls-stealth")]
+        assert_eq!(
+            Cli::parse_listeners(
+                false,
+                vec![
+                    "tls-stealth".to_owned(),
+                    "tls-stealth:50000".to_owned(),
+                    "tls-stealth://1.1.1.1:50000".to_owned(),
+                ],
+            )
+            .unwrap(),
+            vec![
+                "tls-stealth://0.0.0.0:11014".to_owned(),
+                "tls-stealth://0.0.0.0:50000".to_owned(),
+                "tls-stealth://1.1.1.1:50000".to_owned(),
+            ]
         );
 
         let csv_priority = TransportPriority::parse("quic-hy2,tcp").unwrap();
@@ -2708,11 +2739,21 @@ virtual_ip = "10.144.144.9/24"
 
     #[test]
     fn parse_listeners_defaults_to_stealth_first_quic_hy2_and_honors_compatibility_opt_in() {
-        #[cfg(feature = "quic")]
+        #[cfg(any(feature = "quic", feature = "tls-stealth"))]
         {
             let bare = Cli::parse_listeners(false, vec!["11010".to_owned()]).unwrap();
-            assert_eq!(bare, vec!["quic-hy2://0.0.0.0:11014".to_owned()]);
+            let expected_bare: Vec<String> = [
+                cfg!(feature = "quic").then(|| "quic-hy2://0.0.0.0:11014".to_owned()),
+                cfg!(feature = "tls-stealth").then(|| "tls-stealth://0.0.0.0:11014".to_owned()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            assert_eq!(bare, expected_bare);
+        }
 
+        #[cfg(feature = "quic")]
+        {
             let hy2 = Cli::parse_listeners(
                 false,
                 vec![
@@ -2728,6 +2769,27 @@ virtual_ip = "10.144.144.9/24"
                     "quic-hy2://0.0.0.0:11014".to_owned(),
                     "quic-hy2://0.0.0.0:21014".to_owned(),
                     "quic-hy2://0.0.0.0:11014?stealth=salamander".to_owned(),
+                ]
+            );
+        }
+
+        #[cfg(feature = "tls-stealth")]
+        {
+            let tls_stealth = Cli::parse_listeners(
+                false,
+                vec![
+                    "tls-stealth".to_owned(),
+                    "tls-stealth:21014".to_owned(),
+                    "tls-stealth://0.0.0.0:11014?sni=edge.example.com".to_owned(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                tls_stealth,
+                vec![
+                    "tls-stealth://0.0.0.0:11014".to_owned(),
+                    "tls-stealth://0.0.0.0:21014".to_owned(),
+                    "tls-stealth://0.0.0.0:11014?sni=edge.example.com".to_owned(),
                 ]
             );
         }
@@ -2750,6 +2812,31 @@ virtual_ip = "10.144.144.9/24"
                 .iter()
                 .any(|u| u.as_str() == "tcp://0.0.0.0:11010"),
             "compatibility-first without -l must expand vanilla listeners: {compat_listeners:?}"
+        );
+
+        let fallback_matches = cli_command()
+            .try_get_matches_from(["easytier-core", "--transport-priority", "stealth-fallback"])
+            .unwrap();
+        let mut fallback_cli = Cli::from_arg_matches(&fallback_matches).unwrap();
+        fallback_cli.network_options.flags = flags_from(&fallback_matches).unwrap();
+        let fallback_cfg = TomlConfigLoader::default();
+        fallback_cli
+            .network_options
+            .merge_into(&fallback_cfg)
+            .unwrap();
+        let fallback_listeners = fallback_cfg.get_listener_uris();
+        assert!(
+            fallback_listeners
+                .iter()
+                .any(|u| u.as_str() == "tcp://0.0.0.0:11010"),
+            "stealth-fallback without -l must include legacy tcp://0.0.0.0:11010: {fallback_listeners:?}"
+        );
+        #[cfg(feature = "tls-stealth")]
+        assert!(
+            fallback_listeners
+                .iter()
+                .any(|u| u.as_str() == "tls-stealth://0.0.0.0:11014"),
+            "stealth-fallback without -l must include tls-stealth://0.0.0.0:11014: {fallback_listeners:?}"
         );
 
         let invalid_matches = cli_command()

@@ -22,7 +22,7 @@ pub(crate) enum ProtocolTransport {
 
 pub(crate) const fn protocol_transport(scheme: &str) -> Option<ProtocolTransport> {
     match scheme.as_bytes() {
-        b"tcp" | b"ws" | b"wss" => Some(ProtocolTransport::Tcp),
+        b"tcp" | b"ws" | b"wss" | b"tls-stealth" => Some(ProtocolTransport::Tcp),
         b"faketcp" => Some(ProtocolTransport::FakeTcp),
         b"udp" => Some(ProtocolTransport::Udp(UdpSessionMode::EasyTierMux)),
         b"wg" => Some(ProtocolTransport::Udp(UdpSessionMode::Classified(
@@ -48,7 +48,7 @@ pub const fn protocol_port_offset(scheme: &str) -> Option<u16> {
         b"wg" | b"ws" => Some(1),
         b"quic" | b"wss" => Some(2),
         b"faketcp" => Some(3),
-        b"quic-hy2" => Some(4),
+        b"quic-hy2" | b"tls-stealth" => Some(4),
         _ => None,
     }
 }
@@ -477,12 +477,15 @@ mod tests {
             ("wss", 2, 443),
             ("faketcp", 3, 11013),
             ("quic-hy2", 4, 11014),
+            ("tls-stealth", 4, 11014),
         ];
 
         for (scheme, offset, port) in cases {
             assert_eq!(protocol_port_offset(scheme), Some(offset));
             assert_eq!(protocol_default_port(scheme), Some(port));
         }
+        assert!(protocol_uses_udp("quic-hy2"));
+        assert!(!protocol_uses_udp("tls-stealth"));
         assert_eq!(protocol_default_port("ring"), None);
     }
 

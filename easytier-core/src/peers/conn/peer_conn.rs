@@ -348,6 +348,7 @@ pub struct PeerConn {
     pub(super) fast_ping: Arc<AtomicBool>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
+    loss_counter: Arc<AtomicU32>,
     liveness: PeerConnLiveness,
     fec: Option<Arc<PeerConnFec>>,
     established_at: TimeInstant,
@@ -466,6 +467,7 @@ impl PeerConn {
             fast_ping: Arc::new(AtomicBool::new(false)),
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            loss_counter: Arc::new(AtomicU32::new(0)),
             liveness,
             fec,
             established_at: TimeInstant::now(),
@@ -477,14 +479,15 @@ impl PeerConn {
         }
     }
 
-    fn is_quic_hy2_tunnel(&self) -> bool {
-        self.tunnel_scheme().eq_ignore_ascii_case("quic-hy2")
+    fn is_transport_authenticated_tunnel(&self) -> bool {
+        let scheme = self.tunnel_scheme();
+        scheme.eq_ignore_ascii_case("quic-hy2") || scheme.eq_ignore_ascii_case("tls-stealth")
     }
 
     pub(crate) fn is_reliable_scheme(&self) -> bool {
         matches!(
             self.tunnel_scheme(),
-            "quic-hy2" | "quic" | "tcp" | "ws" | "wss"
+            "quic-hy2" | "quic" | "tcp" | "ws" | "wss" | "tls-stealth"
         )
     }
 
@@ -544,7 +547,7 @@ impl PeerConn {
                 SecureAuthLevel::NetworkSecretConfirmed
             )
         });
-        let tls_auth_active = self.is_quic_hy2_tunnel()
+        let tls_auth_active = self.is_transport_authenticated_tunnel()
             && remote_has_tls_auth_v1
             && same_network
             && has_non_empty_secret
@@ -563,7 +566,12 @@ impl PeerConn {
             let rx_bps = u64::from(flags.quic_rx_mbps).saturating_mul(1_000_000);
             features.push(format!("{BRUTAL_RX_BPS_FEATURE_PREFIX}{rx_bps}"));
         }
-        if self.is_quic_hy2_tunnel() {
+        let local_identity = self.context.network_identity();
+        let has_non_empty_secret = local_identity
+            .network_secret
+            .as_deref()
+            .is_some_and(|secret| !secret.is_empty());
+        if self.is_transport_authenticated_tunnel() && has_non_empty_secret {
             features.push(TLS_AUTH_V1_FEATURE.to_owned());
         }
         features
@@ -1582,6 +1590,7 @@ impl PeerConn {
             self.ctrl_resp_sender.clone(),
             self.latency_stats.clone(),
             self.loss_rate_stats.clone(),
+            self.loss_counter.clone(),
             self.throughput.clone(),
             self.context.clone(),
             self.get_conn_info().network_name,
@@ -1716,9 +1725,25 @@ impl PeerConn {
         self.close_event_notifier.clone()
     }
 
+    pub(crate) fn loss_rate_percent(&self) -> u32 {
+        self.loss_rate_stats.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn consecutive_ping_losses(&self) -> u32 {
+        self.loss_counter.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub(super) fn record_latency_for_test(&self, latency_us: u32) {
         self.latency_stats.record_latency(latency_us);
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_loss_for_test(&self, loss_rate_percent: u32, consecutive_losses: u32) {
+        self.loss_rate_stats
+            .store(loss_rate_percent, Ordering::Relaxed);
+        self.loss_counter
+            .store(consecutive_losses, Ordering::Relaxed);
     }
 
     pub fn get_stats(&self) -> PeerConnStats {

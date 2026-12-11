@@ -1,15 +1,39 @@
 use std::{collections::hash_map::DefaultHasher, hash::Hasher, net::SocketAddr};
 
-#[cfg(any(feature = "faketcp", feature = "websocket", feature = "wireguard"))]
+#[cfg(any(
+    feature = "faketcp",
+    feature = "websocket",
+    feature = "wireguard",
+    feature = "tls-stealth"
+))]
+#[cfg_attr(
+    not(any(feature = "faketcp", feature = "websocket", feature = "wireguard")),
+    allow(dead_code, unused_imports)
+)]
 use crate::common::dns::socket_addrs;
 use crate::common::error::Error;
 use derive_more::{From, TryInto};
-#[cfg(any(feature = "faketcp", feature = "websocket", feature = "wireguard"))]
+#[cfg(any(
+    feature = "faketcp",
+    feature = "websocket",
+    feature = "wireguard",
+    feature = "tls-stealth"
+))]
+#[cfg_attr(
+    not(any(feature = "faketcp", feature = "websocket", feature = "wireguard")),
+    allow(dead_code, unused_imports)
+)]
 use easytier_core::tunnel::{IpVersion, TunnelError};
 use strum::{Display, EnumString, IntoStaticStr, VariantArray};
 
 pub mod common;
 pub(crate) mod protocol;
+
+#[cfg(any(feature = "quic", feature = "tls-stealth"))]
+pub mod stealth_tls;
+
+#[cfg(feature = "tls-stealth")]
+pub mod tls_stealth;
 
 #[cfg(feature = "wireguard")]
 pub mod wireguard;
@@ -37,7 +61,16 @@ pub fn build_url_from_socket_addr(addr: &String, scheme: &str) -> url::Url {
 }
 
 #[async_trait::async_trait]
-#[cfg(any(feature = "faketcp", feature = "websocket", feature = "wireguard"))]
+#[cfg(any(
+    feature = "faketcp",
+    feature = "websocket",
+    feature = "wireguard",
+    feature = "tls-stealth"
+))]
+#[cfg_attr(
+    not(any(feature = "faketcp", feature = "websocket", feature = "wireguard")),
+    allow(dead_code, unused_imports)
+)]
 pub(crate) trait FromUrl {
     async fn from_url(url: url::Url, ip_version: IpVersion) -> Result<Self, TunnelError>
     where
@@ -45,15 +78,20 @@ pub(crate) trait FromUrl {
 }
 
 #[async_trait::async_trait]
-#[cfg(any(feature = "faketcp", feature = "websocket", feature = "wireguard"))]
+#[cfg(any(
+    feature = "faketcp",
+    feature = "websocket",
+    feature = "wireguard",
+    feature = "tls-stealth"
+))]
+#[cfg_attr(
+    not(any(feature = "faketcp", feature = "websocket", feature = "wireguard")),
+    allow(dead_code, unused_imports)
+)]
 impl FromUrl for SocketAddr {
     async fn from_url(url: url::Url, ip_version: IpVersion) -> Result<Self, TunnelError> {
         let addrs = socket_addrs(&url, || {
-            (&url)
-                .try_into()
-                .ok()
-                .and_then(|s: TunnelScheme| s.try_into().ok())
-                .map(IpScheme::default_port)
+            easytier_core::connectivity::protocol::protocol_default_port(url.scheme())
         })
         .await
         .map_err(|e| {
@@ -158,28 +196,36 @@ impl IpScheme {
     }
 }
 
-/// Returns all endpoint URL schemes supported by the native runtime, including `quic-hy2`.
+/// Returns all endpoint URL schemes supported by the native runtime, including `quic-hy2` and
+/// `tls-stealth`.
 pub fn supported_endpoint_schemes() -> Vec<String> {
     #[allow(unused_mut)]
     let mut schemes: Vec<String> = IpScheme::VARIANTS.iter().map(ToString::to_string).collect();
     #[cfg(feature = "quic")]
     schemes.push("quic-hy2".to_owned());
+    #[cfg(feature = "tls-stealth")]
+    schemes.push("tls-stealth".to_owned());
     schemes
 }
 
 /// Expands a bare `-l <port>` / `<ip>` / `<ip>:<port>` specification into concrete listener
 /// URLs according to the resolved [`TransportPriority`] posture:
-/// - `StealthFirst` (`auto`, `stealth-first`, `speed-first`, or CSV `quic-hy2`-only): binds
-///   only `quic-hy2://<ip>:<port+4>` (or `:0` when `addr.port() == 0`) with zero unmasked
-///   vanilla listeners (falling back to `IpScheme::VARIANTS` only when compiled without `quic`).
+/// - `StealthFirst` (`auto`, `stealth-first`, `speed-first`, or CSV stealth-only): binds
+///   only `quic-hy2://<ip>:<port+4>` and `tls-stealth://<ip>:<port+4>` (or `:0` when
+///   `addr.port() == 0`) with zero unmasked vanilla listeners (falling back to
+///   `IpScheme::VARIANTS` only when compiled without `quic` and `tls-stealth`).
 ///   Returns an error if `port + offset` overflows `u16`.
+/// - `StealthFallback` (`stealth-fallback`): binds `quic-hy2` and `tls-stealth` (`+4`)
+///   first, followed by `IpScheme::VARIANTS`.
 /// - `Compatibility` (`compatibility-first`): expands `IpScheme::VARIANTS` plus `quic-hy2`
-///   (`+4`) when compiled with `quic`.
+///   and `tls-stealth` (`+4`) when compiled in.
 /// - Explicit CSV scheme list (e.g. `quic-hy2,tcp`): expands only the listed supported schemes.
 pub fn try_expand_default_listeners(
     addr: SocketAddr,
     priority: &easytier_core::connectivity::transport_priority::TransportPriority,
 ) -> anyhow::Result<Vec<String>> {
+    use easytier_core::connectivity::transport_priority::is_stealth_scheme;
+
     let dynamic = addr.port() == 0;
     let supported = supported_endpoint_schemes();
     let format_scheme = |scheme: &str| -> anyhow::Result<Option<String>> {
@@ -210,12 +256,40 @@ pub fn try_expand_default_listeners(
     };
 
     if priority.is_stealth_first() {
-        if supported.iter().any(|s| s.eq_ignore_ascii_case("quic-hy2")) {
-            let hy2 = format_scheme("quic-hy2")?
-                .ok_or_else(|| anyhow::anyhow!("missing quic-hy2 protocol metadata"))?;
-            return Ok(vec![hy2]);
-        }
         let mut urls = Vec::new();
+        for scheme in priority.ordered_ranks() {
+            if is_stealth_scheme(scheme)
+                && let Some(url) = format_scheme(scheme)?
+            {
+                urls.push(url);
+            }
+        }
+        if !urls.is_empty() {
+            return Ok(urls);
+        }
+        for scheme in ["quic-hy2", "tls-stealth"] {
+            if let Some(url) = format_scheme(scheme)? {
+                urls.push(url);
+            }
+        }
+        if !urls.is_empty() {
+            return Ok(urls);
+        }
+        for proto in IpScheme::VARIANTS {
+            if let Some(url) = format_scheme(proto.into())? {
+                urls.push(url);
+            }
+        }
+        return Ok(urls);
+    }
+
+    if priority.is_stealth_fallback() {
+        let mut urls = Vec::new();
+        for scheme in ["quic-hy2", "tls-stealth"] {
+            if let Some(url) = format_scheme(scheme)? {
+                urls.push(url);
+            }
+        }
         for proto in IpScheme::VARIANTS {
             if let Some(url) = format_scheme(proto.into())? {
                 urls.push(url);
@@ -231,8 +305,10 @@ pub fn try_expand_default_listeners(
                 urls.push(url);
             }
         }
-        if let Some(hy2) = format_scheme("quic-hy2")? {
-            urls.push(hy2);
+        for scheme in ["quic-hy2", "tls-stealth"] {
+            if let Some(url) = format_scheme(scheme)? {
+                urls.push(url);
+            }
         }
         return Ok(urls);
     }
@@ -261,6 +337,9 @@ pub enum TunnelScheme {
     #[cfg(feature = "quic")]
     #[strum(serialize = "quic-hy2")]
     QuicHy2,
+    #[cfg(feature = "tls-stealth")]
+    #[strum(serialize = "tls-stealth")]
+    TlsStealth,
     #[cfg(unix)]
     Unix,
     // Only for connector
@@ -286,7 +365,7 @@ impl TryFrom<&url::Url> for TunnelScheme {
     }
 }
 
-#[cfg(all(test, feature = "quic"))]
+#[cfg(all(test, any(feature = "quic", feature = "tls-stealth")))]
 mod tests {
     use super::*;
     use easytier_core::connectivity::transport_priority::TransportPriority;
@@ -304,17 +383,40 @@ mod tests {
 
     #[test]
     fn try_expand_default_listeners_handles_ipv4_and_ipv6_wildcards_across_postures() {
+        let mut expected_v4_stealth = Vec::new();
+        let mut expected_v6_stealth = Vec::new();
+        if cfg!(feature = "quic") {
+            expected_v4_stealth.push("quic-hy2://0.0.0.0:11014".to_owned());
+            expected_v6_stealth.push("quic-hy2://[::]:11014".to_owned());
+        }
+        if cfg!(feature = "tls-stealth") {
+            expected_v4_stealth.push("tls-stealth://0.0.0.0:11014".to_owned());
+            expected_v6_stealth.push("tls-stealth://[::]:11014".to_owned());
+        }
+
         let v4_stealth = try_expand_default_listeners(
             "0.0.0.0:11010".parse().unwrap(),
             &TransportPriority::auto(),
         )
         .unwrap();
-        assert_eq!(v4_stealth, vec!["quic-hy2://0.0.0.0:11014"]);
+        assert_eq!(v4_stealth, expected_v4_stealth);
 
         let v6_stealth =
             try_expand_default_listeners("[::]:11010".parse().unwrap(), &TransportPriority::auto())
                 .unwrap();
-        assert_eq!(v6_stealth, vec!["quic-hy2://[::]:11014"]);
+        assert_eq!(v6_stealth, expected_v6_stealth);
+
+        let v4_fallback = try_expand_default_listeners(
+            "0.0.0.0:11010".parse().unwrap(),
+            &TransportPriority::parse("stealth-fallback").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            &v4_fallback[..expected_v4_stealth.len()],
+            expected_v4_stealth.as_slice()
+        );
+        assert!(v4_fallback.contains(&"tcp://0.0.0.0:11010".to_owned()));
+        assert!(v4_fallback.contains(&"udp://0.0.0.0:11010".to_owned()));
 
         let v4_compat = try_expand_default_listeners(
             "0.0.0.0:11010".parse().unwrap(),
@@ -328,9 +430,61 @@ mod tests {
         .unwrap();
         assert!(v4_compat.contains(&"tcp://0.0.0.0:11010".to_owned()));
         assert!(v4_compat.contains(&"udp://0.0.0.0:11010".to_owned()));
-        assert!(v4_compat.contains(&"quic-hy2://0.0.0.0:11014".to_owned()));
         assert!(v6_compat.contains(&"tcp://[::]:11010".to_owned()));
         assert!(v6_compat.contains(&"udp://[::]:11010".to_owned()));
-        assert!(v6_compat.contains(&"quic-hy2://[::]:11014".to_owned()));
+        if cfg!(feature = "quic") {
+            assert!(v4_compat.contains(&"quic-hy2://0.0.0.0:11014".to_owned()));
+            assert!(v6_compat.contains(&"quic-hy2://[::]:11014".to_owned()));
+        }
+        if cfg!(feature = "tls-stealth") {
+            assert!(v4_compat.contains(&"tls-stealth://0.0.0.0:11014".to_owned()));
+            assert!(v6_compat.contains(&"tls-stealth://[::]:11014".to_owned()));
+        }
+    }
+
+    #[cfg(feature = "tls-stealth")]
+    #[tokio::test]
+    async fn from_url_resolves_tls_stealth_and_quic_hy2_default_port_11014() {
+        let addr_v4 = SocketAddr::from_url(
+            "tls-stealth://198.51.100.10".parse().unwrap(),
+            IpVersion::V4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            addr_v4,
+            "198.51.100.10:11014".parse::<SocketAddr>().unwrap()
+        );
+
+        let addr_v6 = SocketAddr::from_url(
+            "tls-stealth://[2001:db8::1]".parse().unwrap(),
+            IpVersion::V6,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            addr_v6,
+            "[2001:db8::1]:11014".parse::<SocketAddr>().unwrap()
+        );
+
+        let domain_addr =
+            SocketAddr::from_url("tls-stealth://localhost".parse().unwrap(), IpVersion::V4)
+                .await
+                .unwrap();
+        assert_eq!(domain_addr.port(), 11014);
+        assert!(domain_addr.ip().is_loopback());
+
+        let hy2_v4 =
+            SocketAddr::from_url("quic-hy2://198.51.100.10".parse().unwrap(), IpVersion::V4)
+                .await
+                .unwrap();
+        assert_eq!(hy2_v4, "198.51.100.10:11014".parse::<SocketAddr>().unwrap());
+
+        let hy2_domain =
+            SocketAddr::from_url("quic-hy2://localhost".parse().unwrap(), IpVersion::V4)
+                .await
+                .unwrap();
+        assert_eq!(hy2_domain.port(), 11014);
+        assert!(hy2_domain.ip().is_loopback());
     }
 }

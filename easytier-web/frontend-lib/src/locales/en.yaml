@@ -819,11 +819,12 @@ enable_udp_fec_quic_help: Enable forward error correction for QUIC UDP proxy tun
 
 transport_priority: Transport Priority
 transport_priority_help: |
-  Select a preset profile (auto, stealth-first, speed-first, compatibility-first) or enter a comma-separated protocol list (e.g. quic-hy2,udp,tcp).
-  Leave blank or auto for stealth-first quic-hy2 defaults.
-transport_priority_placeholder: "auto (or e.g. quic-hy2,udp,tcp)"
+  Select a preset profile (auto, stealth-first, stealth-fallback, speed-first, compatibility-first) or enter a comma-separated protocol list (e.g. quic-hy2,tls-stealth,udp,tcp).
+  Leave blank or auto for stealth-first quic-hy2 and tls-stealth defaults.
+transport_priority_placeholder: "auto (or e.g. quic-hy2,tls-stealth,udp,tcp)"
 transport_priority_preset_auto: Auto (Stealth Default)
 transport_priority_preset_stealth_first: Stealth First
+transport_priority_preset_stealth_fallback: Stealth Fallback
 transport_priority_preset_speed_first: Speed First
 transport_priority_preset_compatibility_first: Compatibility First
 
@@ -833,7 +834,7 @@ stealth_mode_h3: HTTP/3 (Default)
 stealth_mode_salamander: H3 + Salamander
 
 stealth_sni: Stealth SNI
-stealth_sni_help: Optional TLS SNI hostname for quic-hy2 connections. Leave blank to derive a deterministic mesh SNI automatically.
+stealth_sni_help: Optional TLS SNI hostname for quic-hy2 and tls-stealth connections. Leave blank to derive a deterministic mesh SNI automatically.
 stealth_sni_placeholder: Leave blank for automatic mesh SNI
 
 quic_tx_mbps: QUIC TX Rate (Mbps)

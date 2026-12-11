@@ -1,6 +1,10 @@
-use std::{io::Write as _, net::SocketAddr, sync::Arc, time::Duration};
+#[cfg(feature = "quic")]
+use std::io::Write as _;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use bytecodec::{DecodeExt as _, EncodeExt as _};
+#[cfg(feature = "quic")]
+use easytier_core::instance::CoreInstanceConfig;
 use easytier_core::{
     config::{
         PeerId,
@@ -8,45 +12,50 @@ use easytier_core::{
     },
     connectivity::transport_priority::TransportPriority,
     host::packet::HostPacket,
-    instance::CoreInstanceConfig,
     packet::{
         UDP_TUNNEL_HEADER_SIZE, UdpPacketType,
         stun::{Attribute, u32_to_tid},
     },
     process_runtime::CoreProcessRuntime,
 };
+#[cfg(feature = "quic")]
 use easytier_proto::{
     peer_rpc::{DirectConnectorRpc, DirectConnectorRpcClientFactory, GetIpListRequest},
     rpc_types::controller::BaseController,
 };
+#[cfg(feature = "quic")]
 use quinn::Endpoint;
+#[cfg(feature = "quic")]
 use rcgen::generate_simple_self_signed;
 use rstest::rstest;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 use stun_codec::{
     Message, MessageClass, MessageDecoder, MessageEncoder, rfc5389::methods::BINDING,
 };
+#[cfg(feature = "quic")]
 use tempfile::NamedTempFile;
 use tokio::{net::UdpSocket, sync::mpsc};
 
+#[cfg(feature = "quic")]
+use crate::instance::config::runtime_core_host_config;
+#[cfg(feature = "quic")]
+use crate::tunnel::quic_hy2::{
+    QuicHy2Options, QuicHy2TunnelConnector,
+    brutal::{QuicHy2Profile, build_hy2_transport_config},
+    stealth_udp::StealthMode,
+    tls::{
+        H3_DECOY_404_BODY, H3_DECOY_404_RESPONSE, H3_SETTINGS_FRAME, H3_STREAM_TYPE_CONTROL,
+        build_client_config, build_client_quic_crypto,
+    },
+};
 use crate::{
     common::{config::NetworkIdentity, global_ctx::GlobalCtx},
     instance::{
         composition::{NativeCoreInstance, runtime_core_host_adapters},
-        config::{runtime_core_host_config, test_core_instance_config},
+        config::test_core_instance_config,
     },
     tunnel::{
-        common::tests::wait_for_condition_named,
-        quic_hy2::{
-            QuicHy2Options, QuicHy2TunnelConnector,
-            brutal::{QuicHy2Profile, build_hy2_transport_config},
-            stealth_udp::StealthMode,
-            tls::{
-                H3_DECOY_404_BODY, H3_DECOY_404_RESPONSE, H3_SETTINGS_FRAME,
-                H3_STREAM_TYPE_CONTROL, build_client_config, build_client_quic_crypto,
-                derive_auto_sni,
-            },
-        },
+        common::tests::wait_for_condition_named, stealth_tls::derive_auto_sni,
         try_expand_default_listeners,
     },
 };
@@ -215,9 +224,21 @@ async fn assert_overlay_udp_exchange(
     assert_eq!(received, ip_packet);
 }
 
-async fn wait_direct_quic_hy2_conn(
+fn expected_stealth_listeners(ip: &str, port: u16) -> Vec<String> {
+    let mut expected = Vec::new();
+    if cfg!(feature = "quic") {
+        expected.push(format!("quic-hy2://{ip}:{port}"));
+    }
+    if cfg!(feature = "tls-stealth") {
+        expected.push(format!("tls-stealth://{ip}:{port}"));
+    }
+    expected
+}
+
+async fn wait_direct_conn_of_scheme(
     node: &LoopbackCoreNode,
     target_peer_id: PeerId,
+    scheme: &str,
     timeout: Duration,
 ) {
     wait_for_condition_named(
@@ -232,7 +253,7 @@ async fn wait_direct_quic_hy2_conn(
                         && peer.conns.iter().any(|conn| {
                             conn.tunnel
                                 .as_ref()
-                                .is_some_and(|tunnel| tunnel.tunnel_type == "quic-hy2")
+                                .is_some_and(|tunnel| tunnel.tunnel_type == scheme)
                         })
                 });
             let has_cost_1 = node
@@ -244,9 +265,18 @@ async fn wait_direct_quic_hy2_conn(
             has_direct_conn && has_cost_1
         },
         timeout,
-        "direct quic-hy2 connection and cost-1 route",
+        &format!("direct {scheme} connection and cost-1 route"),
     )
     .await;
+}
+
+#[cfg(feature = "quic")]
+async fn wait_direct_quic_hy2_conn(
+    node: &LoopbackCoreNode,
+    target_peer_id: PeerId,
+    timeout: Duration,
+) {
+    wait_direct_conn_of_scheme(node, target_peer_id, "quic-hy2", timeout).await;
 }
 
 fn build_deadbeef_stun_binding_request(tid_num: u32) -> Vec<u8> {
@@ -271,10 +301,11 @@ async fn bare_11010_expands_only_quic_hy2_and_stealth_resists_active_probes() {
     crate::utils::init_crypto_provider();
 
     // 1. Bare 11010 expansion checks across all presets and ordered CSV.
+    let expected_stealth = expected_stealth_listeners("0.0.0.0", 11014);
     let auto_expanded =
         try_expand_default_listeners("0.0.0.0:11010".parse().unwrap(), &TransportPriority::auto())
             .unwrap();
-    assert_eq!(auto_expanded, vec!["quic-hy2://0.0.0.0:11014"]);
+    assert_eq!(auto_expanded, expected_stealth);
 
     for overflow_port in 65532..=65535 {
         assert!(
@@ -292,14 +323,29 @@ async fn bare_11010_expands_only_quic_hy2_and_stealth_resists_active_probes() {
         &TransportPriority::stealth_first(),
     )
     .unwrap();
-    assert_eq!(stealth_expanded, vec!["quic-hy2://0.0.0.0:11014"]);
+    assert_eq!(stealth_expanded, expected_stealth);
 
     let speed_expanded = try_expand_default_listeners(
         "0.0.0.0:11010".parse().unwrap(),
         &TransportPriority::speed_first(),
     )
     .unwrap();
-    assert_eq!(speed_expanded, vec!["quic-hy2://0.0.0.0:11014"]);
+    assert_eq!(speed_expanded, expected_stealth);
+
+    let fallback_expanded = try_expand_default_listeners(
+        "0.0.0.0:11010".parse().unwrap(),
+        &TransportPriority::parse("stealth-fallback").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        &fallback_expanded[..expected_stealth.len()],
+        expected_stealth.as_slice()
+    );
+    assert!(
+        fallback_expanded.contains(&"tcp://0.0.0.0:11010".to_owned())
+            && fallback_expanded.contains(&"udp://0.0.0.0:11010".to_owned()),
+        "stealth-fallback must preserve vanilla listeners after stealth: {fallback_expanded:?}"
+    );
 
     let compat_expanded = try_expand_default_listeners(
         "0.0.0.0:11010".parse().unwrap(),
@@ -317,15 +363,17 @@ async fn bare_11010_expands_only_quic_hy2_and_stealth_resists_active_probes() {
         &TransportPriority::parse("quic-hy2,tcp").unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        csv_expanded,
+    let expected_csv = if cfg!(feature = "quic") {
         vec![
             "quic-hy2://0.0.0.0:11014".to_owned(),
             "tcp://0.0.0.0:11010".to_owned(),
         ]
-    );
+    } else {
+        vec!["tcp://0.0.0.0:11010".to_owned()]
+    };
+    assert_eq!(csv_expanded, expected_csv);
 
-    // 2. Start stealth-first instance with expanded quic-hy2 listener (zero manual SNI/certs).
+    // 2. Start stealth-first instance with expanded stealth listeners (zero manual SNI/certs).
     let process_runtime = CoreProcessRuntime::new();
     let listeners: Vec<url::Url> =
         try_expand_default_listeners("127.0.0.1:0".parse().unwrap(), &TransportPriority::auto())
@@ -343,79 +391,92 @@ async fn bare_11010_expands_only_quic_hy2_and_stealth_resists_active_probes() {
     );
     let stealth_node = start_loopback_node(process_runtime.clone(), stealth_cfg).await;
     let net_listeners = stealth_node.network_listeners();
-    assert_eq!(net_listeners.len(), 1, "listeners={net_listeners:?}");
-    let hy2_url = net_listeners[0].clone();
-    assert_eq!(hy2_url.scheme(), "quic-hy2");
-    let hy2_addr: SocketAddr = format!("127.0.0.1:{}", hy2_url.port().unwrap())
-        .parse()
-        .unwrap();
-
-    // 3. Unauthorized HTTP/3 GET probe receives compliant HTTP/3 404 decoy and zero EasyTier/ETQ1 bytes.
-    let client_crypto = build_client_quic_crypto().unwrap();
-    let transport =
-        build_hy2_transport_config(false, None, StealthMode::H3, QuicHy2Profile::Baseline);
-    let client_cfg = build_client_config(client_crypto, transport);
-    let mut prober_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    prober_ep.set_default_client_config(client_cfg);
-
-    let prober_conn = prober_ep
-        .connect(hy2_addr, &derive_auto_sni("probe-mesh", None))
-        .unwrap()
-        .await
-        .unwrap();
-    let mut uni_ctrl = prober_conn.accept_uni().await.unwrap();
-    let mut ctrl_hdr = [0u8; 1 + H3_SETTINGS_FRAME.len()];
-    uni_ctrl.read_exact(&mut ctrl_hdr).await.unwrap();
-    assert_eq!(ctrl_hdr[0], H3_STREAM_TYPE_CONTROL);
-    assert_eq!(&ctrl_hdr[1..], &H3_SETTINGS_FRAME);
-
-    let (mut probe_send, mut probe_recv) = prober_conn.open_bi().await.unwrap();
-    probe_send
-        .write_all(&[0x01, 0x04, 0x00, 0x00, 0xd1, 0xc1])
-        .await
-        .unwrap();
-    probe_send.finish().unwrap();
-
-    let decoy_bytes = probe_recv.read_to_end(4096).await.unwrap();
-    assert_eq!(decoy_bytes.as_slice(), &H3_DECOY_404_RESPONSE);
-    assert!(decoy_bytes.ends_with(H3_DECOY_404_BODY));
-    assert!(
-        !decoy_bytes
-            .windows(4)
-            .any(|w| w == 0xd1e1a5e1u32.to_be_bytes()
-                || w == 0xd1e1a5e1u32.to_le_bytes()
-                || w == b"ETQ1"),
-        "decoy response must contain zero EasyTier MAGIC or ETQ1 bytes"
+    assert_eq!(
+        net_listeners.len(),
+        expected_stealth.len(),
+        "listeners={net_listeners:?}"
     );
-    prober_ep.close(0u32.into(), b"done");
 
-    // 4. Wrong-secret QuicHy2TunnelConnector fails and creates zero peer connections.
-    let mut wrong_opts = QuicHy2Options::new("probe-mesh", "wrong-secret");
-    wrong_opts.bind_device = false;
-    let wrong_conn = QuicHy2TunnelConnector::new(hy2_url.clone(), wrong_opts);
-    assert!(wrong_conn.connect_tunnel().await.is_err());
-    assert!(stealth_node.instance.connected_peers().await.is_empty());
+    #[cfg(feature = "quic")]
+    {
+        let hy2_url = stealth_node.first_listener("quic-hy2");
+        let hy2_addr: SocketAddr = format!("127.0.0.1:{}", hy2_url.port().unwrap())
+            .parse()
+            .unwrap();
 
-    // 5. Active 0xdeadbeef STUN & raw HolePunch probes receive ZERO response packets on stealth listeners.
+        // 3. Unauthorized HTTP/3 GET probe receives compliant HTTP/3 404 decoy and zero EasyTier/ETQ1 bytes.
+        let client_crypto = build_client_quic_crypto().unwrap();
+        let transport =
+            build_hy2_transport_config(false, None, StealthMode::H3, QuicHy2Profile::Baseline);
+        let client_cfg = build_client_config(client_crypto, transport);
+        let mut prober_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        prober_ep.set_default_client_config(client_cfg);
+
+        let prober_conn = prober_ep
+            .connect(hy2_addr, &derive_auto_sni("probe-mesh", None))
+            .unwrap()
+            .await
+            .unwrap();
+        let mut uni_ctrl = prober_conn.accept_uni().await.unwrap();
+        let mut ctrl_hdr = [0u8; 1 + H3_SETTINGS_FRAME.len()];
+        uni_ctrl.read_exact(&mut ctrl_hdr).await.unwrap();
+        assert_eq!(ctrl_hdr[0], H3_STREAM_TYPE_CONTROL);
+        assert_eq!(&ctrl_hdr[1..], &H3_SETTINGS_FRAME);
+
+        let (mut probe_send, mut probe_recv) = prober_conn.open_bi().await.unwrap();
+        probe_send
+            .write_all(&[0x01, 0x04, 0x00, 0x00, 0xd1, 0xc1])
+            .await
+            .unwrap();
+        probe_send.finish().unwrap();
+
+        let decoy_bytes = probe_recv.read_to_end(4096).await.unwrap();
+        assert_eq!(decoy_bytes.as_slice(), &H3_DECOY_404_RESPONSE);
+        assert!(decoy_bytes.ends_with(H3_DECOY_404_BODY));
+        assert!(
+            !decoy_bytes
+                .windows(4)
+                .any(|w| w == 0xd1e1a5e1u32.to_be_bytes()
+                    || w == 0xd1e1a5e1u32.to_le_bytes()
+                    || w == b"ETQ1"),
+            "decoy response must contain zero EasyTier MAGIC or ETQ1 bytes"
+        );
+        prober_ep.close(0u32.into(), b"done");
+
+        // 4. Wrong-secret QuicHy2TunnelConnector fails and creates zero peer connections.
+        let mut wrong_opts = QuicHy2Options::new("probe-mesh", "wrong-secret");
+        wrong_opts.bind_device = false;
+        let wrong_conn = QuicHy2TunnelConnector::new(hy2_url, wrong_opts);
+        assert!(wrong_conn.connect_tunnel().await.is_err());
+        assert!(stealth_node.instance.connected_peers().await.is_empty());
+
+        // 5. Active 0xdeadbeef STUN & raw HolePunch probes receive ZERO response packets on stealth listeners.
+        let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun_probe = build_deadbeef_stun_binding_request(0x4242_0001);
+        let hole_punch_probe = build_raw_hole_punch_udp_packet(0x1122_3344);
+        let mut recv_buf = [0u8; 2048];
+
+        probe_sock.send_to(&stun_probe, hy2_addr).await.unwrap();
+        probe_sock
+            .send_to(&hole_punch_probe, hy2_addr)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                probe_sock.recv_from(&mut recv_buf)
+            )
+            .await
+            .is_err(),
+            "quic-hy2 listener must emit zero bytes to 0xdeadbeef STUN or HolePunch probes"
+        );
+    }
+
+    // 5b. Active 0xdeadbeef STUN & raw HolePunch probes receive ZERO response packets on stealth UDP listeners.
     let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stun_probe = build_deadbeef_stun_binding_request(0x4242_0001);
     let hole_punch_probe = build_raw_hole_punch_udp_packet(0x1122_3344);
     let mut recv_buf = [0u8; 2048];
-
-    probe_sock.send_to(&stun_probe, hy2_addr).await.unwrap();
-    probe_sock
-        .send_to(&hole_punch_probe, hy2_addr)
-        .await
-        .unwrap();
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(250),
-            probe_sock.recv_from(&mut recv_buf)
-        )
-        .await
-        .is_err(),
-        "quic-hy2 listener must emit zero bytes to 0xdeadbeef STUN or HolePunch probes"
-    );
 
     // Even if an explicit udp:// listener is configured under default `auto` (StealthFirst) posture,
     // UdpSessionLayer must suppress both 0xdeadbeef STUN responses and HolePunch probes, whereas
@@ -486,6 +547,7 @@ async fn bare_11010_expands_only_quic_hy2_and_stealth_resists_active_probes() {
     stealth_node.stop().await;
 }
 
+#[cfg(feature = "quic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_node_auto_quic_hy2_mesh_forms_direct_p2p_without_manual_sni_or_certs() {
     crate::utils::init_crypto_provider();
@@ -536,10 +598,15 @@ async fn three_node_auto_quic_hy2_mesh_forms_direct_p2p_without_manual_sni_or_ce
     )
     .await;
 
+    let expected_len = expected_stealth_listeners("127.0.0.1", 0).len();
     for node in [&inst_a, &inst_b, &inst_c] {
         let net_listeners = node.network_listeners();
-        assert_eq!(net_listeners.len(), 1, "listeners={net_listeners:?}");
-        assert_eq!(net_listeners[0].scheme(), "quic-hy2");
+        assert_eq!(
+            net_listeners.len(),
+            expected_len,
+            "listeners={net_listeners:?}"
+        );
+        assert!(net_listeners.iter().any(|u| u.scheme() == "quic-hy2"));
     }
 
     // Bootstrap only through hub `inst_b` (`inst_a` <-> `inst_b` via quic-hy2, `inst_c` -> `inst_b` via ring).
@@ -575,8 +642,8 @@ async fn three_node_auto_quic_hy2_mesh_forms_direct_p2p_without_manual_sni_or_ce
         advertised
             .iter()
             .filter(|u| u.scheme() != "ring")
-            .all(|u| u.scheme() == "quic-hy2"),
-        "unexpected non-quic-hy2 advertised listeners: {advertised:?}"
+            .all(|u| matches!(u.scheme(), "quic-hy2" | "tls-stealth")),
+        "unexpected non-stealth advertised listeners: {advertised:?}"
     );
 
     assert_overlay_udp_exchange(
@@ -601,6 +668,7 @@ async fn three_node_auto_quic_hy2_mesh_forms_direct_p2p_without_manual_sni_or_ce
     inst_a.stop().await;
 }
 
+#[cfg(feature = "quic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_sni_pem_override_and_salamander_advertisement_end_to_end() {
     crate::utils::init_crypto_provider();
@@ -726,6 +794,7 @@ async fn mixed_sni_pem_override_and_salamander_advertisement_end_to_end() {
 #[rstest]
 #[case::auto_blocks_vanilla("auto", false, None)]
 #[case::stealth_first_blocks_vanilla("stealth-first", false, None)]
+#[case::stealth_fallback_allows_vanilla("stealth-fallback", true, None)]
 #[case::speed_first_allows_vanilla("speed-first", true, None)]
 #[case::compat_first_allows_vanilla("compatibility-first", true, None)]
 #[case::csv_quic_hy2_tcp_allows_only_tcp("quic-hy2,tcp", true, Some("tcp"))]
@@ -880,7 +949,7 @@ async fn transport_priority_presets_and_csv_filter_direct_connector_e2e(
     target.stop().await;
 }
 
-#[cfg(all(target_os = "linux", feature = "tun"))]
+#[cfg(all(target_os = "linux", feature = "tun", feature = "quic"))]
 #[tokio::test]
 #[serial_test::serial]
 async fn linux_three_node_auto_quic_hy2_mesh_with_overlay_ping() {
@@ -924,10 +993,11 @@ async fn linux_three_node_auto_quic_hy2_mesh_with_overlay_ping() {
             .into_iter()
             .map(|s| s.parse().unwrap())
             .collect();
-    assert_eq!(
-        default_listeners,
-        vec!["quic-hy2://0.0.0.0:11014".parse::<url::Url>().unwrap()]
-    );
+    let expected_default: Vec<url::Url> = expected_stealth_listeners("0.0.0.0", 11014)
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(default_listeners, expected_default);
 
     let make_cfg = |name: &str, ns: &str, ipv4: &str, ipv6: &str| {
         let cfg = TomlConfigLoader::default();
@@ -989,10 +1059,10 @@ async fn linux_three_node_auto_quic_hy2_mesh_with_overlay_ping() {
             .filter(|u| u.scheme() != "ring")
             .collect();
         assert!(
-            listeners
-                .iter()
-                .all(|u| u.scheme() == "quic-hy2" && u.port() == Some(11014)),
-            "expected only quic-hy2:11014 listener, got {listeners:?}"
+            listeners.iter().all(
+                |u| matches!(u.scheme(), "quic-hy2" | "tls-stealth") && u.port() == Some(11014)
+            ),
+            "expected only stealth :11014 listeners, got {listeners:?}"
         );
     }
 
@@ -1046,6 +1116,7 @@ async fn linux_three_node_auto_quic_hy2_mesh_with_overlay_ping() {
     drop_insts(vec![inst_a, inst_b, inst_c]).await;
 }
 
+#[cfg(feature = "quic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ipv6_only_bare_listener_succeeds_when_ipv4_unavailable() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1128,7 +1199,7 @@ async fn ipv6_only_bare_listener_succeeds_when_ipv4_unavailable() {
     let expanded =
         try_expand_default_listeners("0.0.0.0:11010".parse().unwrap(), &TransportPriority::auto())
             .unwrap();
-    assert_eq!(expanded, vec!["quic-hy2://0.0.0.0:11014"]);
+    assert_eq!(expanded, expected_stealth_listeners("0.0.0.0", 11014));
 
     // 1. Bare wildcard listener (`quic-hy2://0.0.0.0:0` + `enable_ipv6 = true` -> `(0.0.0.0, [::])`)
     //    must succeed startup via `[::]` when `0.0.0.0` fails permanently, and must not spam retries.
@@ -1255,6 +1326,7 @@ async fn ipv6_only_bare_listener_succeeds_when_ipv4_unavailable() {
     fail_inst.stop().await;
 }
 
+#[cfg(feature = "quic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss() {
     use crate::instance::host::{
@@ -1451,6 +1523,7 @@ async fn bootstrap_snapshot_persists_while_running_and_recovers_after_seed_loss(
     node_a_restarted.stop().await;
 }
 
+#[cfg(feature = "quic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrap_snapshot_restore_respects_stealth_first_filter() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1553,4 +1626,632 @@ async fn bootstrap_snapshot_restore_respects_stealth_first_filter() {
     tcp_accept_task.abort();
     node_b.stop().await;
     node_a.stop().await;
+}
+
+#[cfg(feature = "tls-stealth")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_node_tls_stealth_only_mesh_with_1x_aead_and_http_decoys() {
+    use rustls::pki_types::ServerName;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_rustls::TlsConnector;
+
+    use crate::tunnel::{
+        stealth_tls::build_tls13_client_config,
+        tls_stealth::{ALPN_H2, ALPN_HTTP11, AUTH_MAGIC, DECOY_404_BODY},
+    };
+
+    crate::utils::init_crypto_provider();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let mut node_a = start_loopback_node(
+        process_runtime.clone(),
+        build_loopback_toml(
+            "tls-stealth-a",
+            "tls-stealth-mesh",
+            "tls-stealth-secret",
+            "10.144.61.1/24",
+            vec!["tls-stealth://127.0.0.1:0".parse().unwrap()],
+            |flags| {
+                flags.transport_priority = "tls-stealth".to_owned();
+            },
+        ),
+    )
+    .await;
+
+    let mut node_b = start_loopback_node(
+        process_runtime,
+        build_loopback_toml(
+            "tls-stealth-b",
+            "tls-stealth-mesh",
+            "tls-stealth-secret",
+            "10.144.61.2/24",
+            vec!["tls-stealth://127.0.0.1:0".parse().unwrap()],
+            |flags| {
+                flags.transport_priority = "tls-stealth".to_owned();
+            },
+        ),
+    )
+    .await;
+
+    let tls_url = node_b.first_listener("tls-stealth");
+    let tls_addr: SocketAddr = format!("127.0.0.1:{}", tls_url.port().unwrap())
+        .parse()
+        .unwrap();
+
+    node_a.instance.add_connector(tls_url).unwrap();
+    wait_direct_conn_of_scheme(
+        &node_a,
+        node_b.peer_id(),
+        "tls-stealth",
+        Duration::from_secs(15),
+    )
+    .await;
+    wait_direct_conn_of_scheme(
+        &node_b,
+        node_a.peer_id(),
+        "tls-stealth",
+        Duration::from_secs(15),
+    )
+    .await;
+
+    // Verify 1x AEAD (`et-tls-auth-v1`) is negotiated on both peers for tls-stealth.
+    for (node, peer_id, label) in [
+        (&node_a, node_b.peer_id(), "node_a"),
+        (&node_b, node_a.peer_id(), "node_b"),
+    ] {
+        let snaps = node.instance.peer_snapshots().await;
+        let snap = snaps
+            .iter()
+            .find(|p| p.peer_id == peer_id)
+            .expect("peer snapshot missing");
+        assert!(
+            snap.conns.iter().any(|conn| {
+                conn.tunnel
+                    .as_ref()
+                    .is_some_and(|t| t.tunnel_type == "tls-stealth")
+                    && conn.features.iter().any(|f| f == "et-tls-auth-v1")
+            }),
+            "{label} must negotiate et-tls-auth-v1 on tls-stealth: {:?}",
+            snap.conns
+        );
+    }
+
+    assert_overlay_udp_exchange(
+        &node_a,
+        &mut node_b,
+        "10.144.61.1",
+        "10.144.61.2",
+        b"tls-stealth-a-to-b",
+    )
+    .await;
+    assert_overlay_udp_exchange(
+        &node_b,
+        &mut node_a,
+        "10.144.61.2",
+        "10.144.61.1",
+        b"tls-stealth-b-to-a",
+    )
+    .await;
+
+    let sni = ServerName::try_from(derive_auto_sni("tls-stealth-mesh", None)).unwrap();
+
+    // Live HTTP/1.1 active probe against node_b's tls-stealth listener.
+    {
+        let tcp = tokio::net::TcpStream::connect(tls_addr).await.unwrap();
+        let connector = TlsConnector::from(Arc::new(
+            build_tls13_client_config(vec![ALPN_HTTP11.to_vec()]).unwrap(),
+        ));
+        let mut tls = connector.connect(sni.clone(), tcp).await.unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(ALPN_HTTP11));
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: edge.example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp).await.unwrap();
+        assert!(resp.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+        assert!(resp.ends_with(DECOY_404_BODY));
+        assert!(
+            !resp.windows(4).any(|w| {
+                w == AUTH_MAGIC
+                    || w == b"ETQ1"
+                    || w == 0xd1e1_a5e1u32.to_be_bytes()
+                    || w == 0xd1e1_a5e1u32.to_le_bytes()
+            }),
+            "HTTP/1.1 decoy leaked EasyTier bytes"
+        );
+    }
+
+    // Live HTTP/2 active probe against node_b's tls-stealth listener.
+    {
+        let tcp = tokio::net::TcpStream::connect(tls_addr).await.unwrap();
+        let connector = TlsConnector::from(Arc::new(
+            build_tls13_client_config(vec![ALPN_H2.to_vec()]).unwrap(),
+        ));
+        let mut tls = connector.connect(sni, tcp).await.unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(ALPN_H2));
+
+        let mut probe = Vec::from(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_slice());
+        // Empty SETTINGS frame
+        probe.extend_from_slice(&[0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        // HEADERS frame on stream 1 (`:method: GET`, `:path: /`, `:scheme: https`)
+        probe.extend_from_slice(&[
+            0x00, 0x00, 0x03, 0x01, 0x05, 0x00, 0x00, 0x00, 0x01, 0x82, 0x84, 0x87,
+        ]);
+        tls.write_all(&probe).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp).await.unwrap();
+        assert!(
+            !resp.windows(4).any(|w| {
+                w == AUTH_MAGIC
+                    || w == b"ETQ1"
+                    || w == 0xd1e1_a5e1u32.to_be_bytes()
+                    || w == 0xd1e1_a5e1u32.to_le_bytes()
+            }),
+            "HTTP/2 decoy leaked EasyTier bytes"
+        );
+
+        let mut cursor = 0usize;
+        let mut saw_settings_ack = false;
+        let mut saw_headers_404 = false;
+        let mut saw_data_404 = false;
+        let mut saw_goaway = false;
+        while cursor + 9 <= resp.len() {
+            let h = &resp[cursor..cursor + 9];
+            let len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | (h[2] as usize);
+            let ftype = h[3];
+            let flags = h[4];
+            let sid = u32::from_be_bytes([h[5] & 0x7f, h[6], h[7], h[8]]);
+            cursor += 9;
+            assert!(cursor + len <= resp.len());
+            let payload = &resp[cursor..cursor + len];
+            cursor += len;
+            match ftype {
+                0x04 if (flags & 0x01) == 0x01 => saw_settings_ack = true,
+                0x01 if sid == 1 && payload.first() == Some(&0x8d) => saw_headers_404 = true,
+                0x00 if sid == 1 && payload == DECOY_404_BODY => saw_data_404 = true,
+                0x07 if sid == 0 && payload.len() == 8 => saw_goaway = true,
+                _ => {}
+            }
+        }
+        assert_eq!(cursor, resp.len());
+        assert!(saw_settings_ack && saw_headers_404 && saw_data_404 && saw_goaway);
+    }
+
+    node_b.stop().await;
+    node_a.stop().await;
+}
+
+#[cfg(all(feature = "tls-stealth", feature = "smoltcp"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_node_tls_stealth_l4_mux_port_forward_chunked_transfer() {
+    use easytier_core::config::toml::PortForwardConfig;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+
+    crate::utils::init_crypto_provider();
+    let process_runtime = CoreProcessRuntime::new();
+
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let pf_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pf_port = pf_probe.local_addr().unwrap().port();
+    drop(pf_probe);
+
+    let make_no_tun_node = |name: &str,
+                            ipv4: &str,
+                            listeners: Vec<url::Url>,
+                            port_forwards: Vec<PortForwardConfig>| {
+        let cfg = build_loopback_toml(
+            name,
+            "tls-stealth-l4mux-mesh",
+            "tls-stealth-l4mux-secret",
+            ipv4,
+            listeners,
+            |flags| {
+                flags.no_tun = true;
+                flags.use_smoltcp = true;
+                flags.transport_priority = "tls-stealth".to_owned();
+            },
+        );
+        cfg.set_port_forwards(port_forwards);
+        cfg
+    };
+
+    let start_l4_node = |cfg: TomlConfig| {
+        let process_runtime = process_runtime.clone();
+        async move {
+            let global_ctx = Arc::new(GlobalCtx::new(cfg.clone()));
+            let (packet_tx, _packet_rx) = mpsc::channel(64);
+            let mut adapters =
+                runtime_core_host_adapters(global_ctx, process_runtime, Arc::new(packet_tx));
+            adapters.config.l4_mux_enabled = true;
+            adapters.proxy_cidr_monitor_enabled = false;
+            let instance = NativeCoreInstance::from_toml(cfg, adapters).unwrap();
+            instance.start().await.unwrap();
+            instance
+        }
+    };
+
+    let node_a = start_l4_node(make_no_tun_node(
+        "tls-l4-a",
+        "198.18.70.1/24",
+        Vec::new(),
+        vec![PortForwardConfig {
+            bind_addr: format!("127.0.0.1:{pf_port}").parse().unwrap(),
+            dst_addr: format!("198.18.70.2:{echo_port}").parse().unwrap(),
+            proto: "tcp".to_owned(),
+        }],
+    ))
+    .await;
+    let node_b = start_l4_node(make_no_tun_node(
+        "tls-l4-b",
+        "198.18.70.2/24",
+        vec!["tls-stealth://127.0.0.1:0".parse().unwrap()],
+        Vec::new(),
+    ))
+    .await;
+
+    let tls_b = node_b
+        .running_listeners()
+        .into_iter()
+        .find(|u| u.scheme() == "tls-stealth")
+        .unwrap();
+    node_a.add_connector(tls_b).unwrap();
+
+    let peer_b = node_b.peer_id();
+    wait_for_condition_named(
+        || async {
+            let direct_tls = node_a.peer_snapshots().await.into_iter().any(|p| {
+                p.peer_id == peer_b
+                    && p.conns.iter().any(|c| {
+                        c.tunnel
+                            .as_ref()
+                            .is_some_and(|t| t.tunnel_type == "tls-stealth")
+                    })
+            });
+            let l4_route = node_a.route_snapshots().await.into_iter().any(|r| {
+                r.peer_id == peer_b
+                    && r.cost == 1
+                    && r.feature_flag.as_ref().is_some_and(|f| f.l4_mux)
+            });
+            direct_tls && l4_route
+        },
+        Duration::from_secs(15),
+        "tls-stealth L4Mux route",
+    )
+    .await;
+
+    // Transfer 40 KiB (> 2 * L4_MUX_MAX_DATA_CHUNK = 16_256B) to exercise single-record chunking.
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", pf_port))
+        .await
+        .unwrap();
+    let payload: Vec<u8> = (0..40_960usize).map(|i| (i % 251) as u8).collect();
+    stream.write_all(&payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(echoed, payload);
+    assert!(node_a.l4_mux_metrics().streams_opened >= 1);
+
+    drop(stream);
+    echo_task.abort();
+    node_b.stop().await;
+    node_a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stealth_fallback_posture_listeners_and_zero_hazard_warning() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct WarnCounter(Arc<AtomicUsize>);
+    impl tracing::Subscriber for WarnCounter {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    crate::utils::init_crypto_provider();
+    let fallback_priority = TransportPriority::parse("stealth-fallback").unwrap();
+    let port_expanded =
+        try_expand_default_listeners("127.0.0.1:21010".parse().unwrap(), &fallback_priority)
+            .unwrap();
+    for expected in expected_stealth_listeners("127.0.0.1", 21014) {
+        assert!(
+            port_expanded.contains(&expected),
+            "stealth-fallback must expand {expected}: {port_expanded:?}"
+        );
+    }
+    assert!(port_expanded.contains(&"tcp://127.0.0.1:21010".to_owned()));
+    assert!(port_expanded.contains(&"udp://127.0.0.1:21010".to_owned()));
+
+    let warns = Arc::new(AtomicUsize::new(0));
+    let dispatch = tracing::Dispatch::new(WarnCounter(warns.clone()));
+    let mut flags = crate::proto::common::Flags {
+        transport_priority: "stealth-fallback".to_owned(),
+        ..Default::default()
+    };
+    let parsed_urls: Vec<url::Url> = port_expanded.iter().map(|s| s.parse().unwrap()).collect();
+    tracing::dispatcher::with_default(&dispatch, || {
+        easytier_core::config::warn_stealth_posture_hazards(&flags, &parsed_urls, Some("secret"));
+    });
+    assert_eq!(
+        warns.load(Ordering::Relaxed),
+        0,
+        "stealth-fallback must emit zero hazard warnings for :11010/:21010 listeners"
+    );
+    flags.transport_priority = "auto".to_owned();
+    tracing::dispatcher::with_default(&dispatch, || {
+        easytier_core::config::warn_stealth_posture_hazards(&flags, &parsed_urls, Some("secret"));
+    });
+    assert!(
+        warns.load(Ordering::Relaxed) >= 1,
+        "stealth-first must warn on unmasked :21010 listeners"
+    );
+
+    let process_runtime = CoreProcessRuntime::new();
+    let live_listeners: Vec<url::Url> =
+        try_expand_default_listeners("127.0.0.1:0".parse().unwrap(), &fallback_priority)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+    let node = start_loopback_node(
+        process_runtime,
+        build_loopback_toml(
+            "fallback-node",
+            "fallback-mesh",
+            "fallback-secret",
+            "10.144.62.1/24",
+            live_listeners,
+            |flags| {
+                flags.transport_priority = "stealth-fallback".to_owned();
+            },
+        ),
+    )
+    .await;
+
+    let running = node.network_listeners();
+    assert!(running.iter().any(|u| u.scheme() == "tcp"));
+    assert!(running.iter().any(|u| u.scheme() == "udp"));
+    #[cfg(feature = "quic")]
+    assert!(running.iter().any(|u| u.scheme() == "quic-hy2"));
+    #[cfg(feature = "tls-stealth")]
+    assert!(running.iter().any(|u| u.scheme() == "tls-stealth"));
+
+    node.stop().await;
+}
+
+#[cfg(all(feature = "quic", feature = "tls-stealth"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn happy_eyeballs_connects_tls_stealth_when_quic_hy2_udp_blackholed_e2e() {
+    use async_trait::async_trait;
+    use easytier_core::{
+        listener::{
+            ExternalListenerFactory, ExternalListenerRequest, transport::AcceptedTransport,
+        },
+        socket::SocketListener,
+    };
+
+    use crate::{
+        instance::listeners::RuntimeExternalListenerFactory, socket::tcp::RuntimeTcpSocket,
+    };
+
+    #[derive(Debug)]
+    struct BlackholeUdpListener {
+        url: url::Url,
+        socket: Option<UdpSocket>,
+    }
+
+    #[async_trait]
+    impl SocketListener for BlackholeUdpListener {
+        type Accepted = AcceptedTransport<RuntimeTcpSocket>;
+
+        async fn listen(&mut self) -> anyhow::Result<()> {
+            let sock = UdpSocket::bind("127.0.0.1:0").await?;
+            let port = sock.local_addr()?.port();
+            self.url.set_port(Some(port)).ok();
+            self.socket = Some(sock);
+            Ok(())
+        }
+
+        async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+            std::future::pending().await
+        }
+
+        fn local_url(&self) -> url::Url {
+            self.url.clone()
+        }
+    }
+
+    struct BlackholeQuicHy2Factory {
+        inner: RuntimeExternalListenerFactory,
+    }
+
+    impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>> for BlackholeQuicHy2Factory {
+        fn supports_scheme(&self, scheme: &str) -> bool {
+            self.inner.supports_scheme(scheme)
+        }
+
+        fn create(
+            &self,
+            request: ExternalListenerRequest,
+        ) -> Box<dyn SocketListener<Accepted = AcceptedTransport<RuntimeTcpSocket>>> {
+            if request.url.scheme() == "quic-hy2" {
+                return Box::new(BlackholeUdpListener {
+                    url: request.url,
+                    socket: None,
+                });
+            }
+            self.inner.create(request)
+        }
+    }
+
+    crate::utils::init_crypto_provider();
+    let process_runtime = CoreProcessRuntime::new();
+
+    for priority in ["auto", "stealth-fallback"] {
+        let hub = start_loopback_node(
+            process_runtime.clone(),
+            build_loopback_toml(
+                "he-hub",
+                "he-mesh",
+                "he-secret",
+                "10.144.63.1/24",
+                Vec::new(),
+                |flags| {
+                    flags.transport_priority = priority.to_owned();
+                },
+            ),
+        )
+        .await;
+
+        let mut target_listeners = vec![
+            "quic-hy2://127.0.0.1:0".parse().unwrap(),
+            "tls-stealth://127.0.0.1:0".parse().unwrap(),
+        ];
+        if priority == "stealth-fallback" {
+            target_listeners.push("tcp://127.0.0.1:0".parse().unwrap());
+        }
+
+        let target_toml = build_loopback_toml(
+            "he-target",
+            "he-mesh",
+            "he-secret",
+            "10.144.63.2/24",
+            target_listeners,
+            |flags| {
+                flags.transport_priority = priority.to_owned();
+            },
+        );
+        let target_ctx = Arc::new(GlobalCtx::new(target_toml));
+        let (target_pkt_tx, target_pkt_rx) = mpsc::channel(64);
+        let mut target_adapters = runtime_core_host_adapters(
+            target_ctx.clone(),
+            process_runtime.clone(),
+            Arc::new(target_pkt_tx),
+        );
+        target_adapters.proxy_cidr_monitor_enabled = false;
+        target_adapters.external_listener_factory = Some(Arc::new(BlackholeQuicHy2Factory {
+            inner: RuntimeExternalListenerFactory::new(target_ctx.clone()),
+        }));
+        let mut target_core_cfg = test_core_instance_config(&target_ctx);
+        target_core_cfg.connectivity.startup_plan.gateway = false;
+        target_core_cfg.connectivity.stun.udp_servers.clear();
+        target_core_cfg.connectivity.stun.tcp_servers.clear();
+        target_core_cfg.connectivity.stun.udp_v6_servers.clear();
+        target_core_cfg.connectivity.direct.testing = true;
+        let target_inst = NativeCoreInstance::new(target_core_cfg, target_adapters).unwrap();
+        target_inst.start().await.unwrap();
+        let mut target = LoopbackCoreNode {
+            instance: target_inst,
+            packet_rx: target_pkt_rx,
+        };
+
+        let client = start_loopback_node(
+            process_runtime.clone(),
+            build_loopback_toml(
+                "he-client",
+                "he-mesh",
+                "he-secret",
+                "10.144.63.3/24",
+                Vec::new(),
+                |flags| {
+                    flags.transport_priority = priority.to_owned();
+                },
+            ),
+        )
+        .await;
+
+        target.instance.add_connector(hub.ring_url()).unwrap();
+        client.instance.add_connector(hub.ring_url()).unwrap();
+
+        wait_direct_conn_of_scheme(
+            &client,
+            target.peer_id(),
+            "tls-stealth",
+            Duration::from_secs(15),
+        )
+        .await;
+
+        // Even under stealth-fallback, Happy-Eyeballs connects tls-stealth without falling back to tcp://.
+        let target_snap = client
+            .instance
+            .peer_snapshots()
+            .await
+            .into_iter()
+            .find(|p| p.peer_id == target.peer_id())
+            .unwrap();
+        assert!(
+            target_snap.conns.iter().any(|c| {
+                c.tunnel
+                    .as_ref()
+                    .is_some_and(|t| t.tunnel_type == "tls-stealth")
+            }),
+            "priority '{priority}' must connect via tls-stealth: {:?}",
+            target_snap.conns
+        );
+        if priority == "auto" {
+            assert!(
+                target_snap.conns.iter().all(|c| {
+                    c.tunnel
+                        .as_ref()
+                        .is_some_and(|t| t.tunnel_type == "tls-stealth")
+                }),
+                "priority 'auto' must only connect via tls-stealth: {:?}",
+                target_snap.conns
+            );
+        } else {
+            assert!(
+                !target_snap
+                    .conns
+                    .iter()
+                    .any(|c| c.tunnel.as_ref().is_some_and(|t| t.tunnel_type == "tcp")),
+                "priority '{priority}' must NOT fall back to tcp:// when tls-stealth succeeds: {:?}",
+                target_snap.conns
+            );
+        }
+
+        assert_overlay_udp_exchange(
+            &client,
+            &mut target,
+            "10.144.63.3",
+            "10.144.63.2",
+            b"happy-eyeballs-udp-blackhole-ok",
+        )
+        .await;
+
+        client.stop().await;
+        target.stop().await;
+        hub.stop().await;
+    }
 }

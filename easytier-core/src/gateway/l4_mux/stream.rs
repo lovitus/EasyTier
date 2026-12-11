@@ -25,8 +25,8 @@ use crate::{
 };
 
 use super::codec::{
-    L4_MUX_MAX_DATA_CHUNK, L4MuxData, L4MuxErrorCode, L4MuxFin, L4MuxRst, L4MuxTcpFrame,
-    L4MuxWindowUpdate,
+    L4_MUX_MAX_DATA_CHUNK, L4_MUX_MAX_RX_DATA_CHUNK, L4MuxData, L4MuxErrorCode, L4MuxFin, L4MuxRst,
+    L4MuxTcpFrame, L4MuxWindowUpdate,
 };
 
 #[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
@@ -235,7 +235,7 @@ impl L4MuxStreamInner {
     }
 
     pub(crate) fn handle_data(&self, data: L4MuxData) {
-        if data.payload.len() > L4_MUX_MAX_DATA_CHUNK {
+        if data.payload.len() > L4_MUX_MAX_RX_DATA_CHUNK {
             self.abort_with_rst(L4MuxErrorCode::WindowViolation);
             return;
         }
@@ -1343,5 +1343,21 @@ mod tests {
                 error_code: L4MuxErrorCode::NormalAbort,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn test_l4_mux_rx_accepts_legacy_16384_data_chunk() {
+        let (mut stream, handle, _rx, _lc) = make_test_stream(65_536);
+        handle.inner.handle_data(L4MuxData {
+            stream_id: 1,
+            from_responder: true,
+            window_delta: 0,
+            payload: Bytes::from(vec![0x5A; L4_MUX_MAX_RX_DATA_CHUNK]),
+        });
+        let mut buf = vec![0u8; L4_MUX_MAX_RX_DATA_CHUNK];
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut buf)
+            .await
+            .unwrap();
+        assert!(buf.iter().all(|b| *b == 0x5A));
     }
 }

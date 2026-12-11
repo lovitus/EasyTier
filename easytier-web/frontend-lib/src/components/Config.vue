@@ -287,6 +287,7 @@ function removeVpnPortalClient(index: number) {
 const transportPriorityPresetLabelKey: Record<(typeof TRANSPORT_PRIORITY_PRESETS)[number], string> = {
   auto: 'transport_priority_preset_auto',
   'stealth-first': 'transport_priority_preset_stealth_first',
+  'stealth-fallback': 'transport_priority_preset_stealth_fallback',
   'speed-first': 'transport_priority_preset_speed_first',
   'compatibility-first': 'transport_priority_preset_compatibility_first',
 }

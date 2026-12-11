@@ -32,10 +32,13 @@ enum DialResult {
 
 struct DialHost {
     results: HashMap<IpAddr, DialResult>,
+    port_results: Mutex<HashMap<u16, DialResult>>,
     attempts: tokio::sync::mpsc::UnboundedSender<(SocketAddr, tokio::time::Instant)>,
     active: Arc<AtomicUsize>,
     external_quic_hy2: Mutex<Option<DialResult>>,
     external_attempts: tokio::sync::mpsc::UnboundedSender<Url>,
+    external_timed_attempts:
+        Option<tokio::sync::mpsc::UnboundedSender<(Url, tokio::time::Instant)>>,
     external_remote: Option<Arc<PeerManagerCore>>,
 }
 
@@ -57,7 +60,14 @@ impl VirtualTcpSocketFactory for DialHost {
         self.attempts
             .send((options.remote_addr, tokio::time::Instant::now()))
             .unwrap();
-        match self.results[&options.remote_addr.ip()] {
+        let result = self
+            .port_results
+            .lock()
+            .unwrap()
+            .get(&options.remote_addr.port())
+            .copied()
+            .unwrap_or_else(|| self.results[&options.remote_addr.ip()]);
+        match result {
             DialResult::Success => Ok(TestTcpSocket(tokio::io::duplex(1024).0)),
             DialResult::Failure => anyhow::bail!("unreachable test address"),
             DialResult::Pending => std::future::pending().await,
@@ -104,6 +114,9 @@ impl ManualConnectorHost for DialHost {
             return Ok(None);
         }
         let _ = self.external_attempts.send(url.clone());
+        if let Some(tx) = &self.external_timed_attempts {
+            let _ = tx.send((url.clone(), tokio::time::Instant::now()));
+        }
         match mode {
             DialResult::Success => {
                 let (client, server) = create_ring_tunnel_pair();
@@ -175,20 +188,43 @@ struct PeerProtocol {
 #[async_trait]
 impl ClientProtocolUpgrader<TestTcpSocket> for PeerProtocol {
     fn supports_scheme(&self, scheme: &str) -> bool {
-        matches!(scheme, "tcp" | "ws")
+        matches!(scheme, "tcp" | "ws" | "tls-stealth")
     }
 
     async fn upgrade_client(
         &self,
         _connected: ConnectedTransport<TestTcpSocket>,
-        _requested_url: Url,
+        requested_url: Url,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
         let (client, server) = create_ring_tunnel_pair();
+        let scheme = requested_url.scheme().to_owned();
+        let (c_r, c_w) = client.split();
+        let (s_r, s_w) = server.split();
+        let client_wrapped: Box<dyn Tunnel> = Box::new(crate::tunnel::wrapper::TunnelWrapper::new(
+            c_r,
+            c_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: scheme.clone(),
+                local_addr: None,
+                remote_addr: Some(requested_url.clone().into()),
+                resolved_remote_addr: None,
+            }),
+        ));
+        let server_wrapped: Box<dyn Tunnel> = Box::new(crate::tunnel::wrapper::TunnelWrapper::new(
+            s_r,
+            s_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: scheme,
+                local_addr: None,
+                remote_addr: Some(requested_url.into()),
+                resolved_remote_addr: None,
+            }),
+        ));
         let remote = self.remote.clone();
         self.tasks.lock().unwrap().spawn(async move {
-            remote.add_tunnel_as_server(server).await.unwrap();
+            remote.add_tunnel_as_server(server_wrapped).await.unwrap();
         });
-        Ok(client)
+        Ok(client_wrapped)
     }
 }
 
@@ -254,10 +290,12 @@ fn connector_with_default_protocol(
         ]
         .into_iter()
         .collect(),
+        port_results: Mutex::new(HashMap::new()),
         attempts,
         active: Arc::new(AtomicUsize::new(0)),
         external_quic_hy2: Mutex::new(None),
         external_attempts,
+        external_timed_attempts: None,
         external_remote: Some(protocol.remote.clone()),
     });
     let dns = Arc::new(TestDns);
@@ -643,10 +681,12 @@ async fn external_tunnel_dialing_and_cooldown_guarded_priority_upgrade() {
         ]
         .into_iter()
         .collect(),
+        port_results: Mutex::new(HashMap::new()),
         attempts: tcp_attempts,
         active: Arc::new(AtomicUsize::new(0)),
         external_quic_hy2: Mutex::new(Some(DialResult::Failure)),
         external_attempts,
+        external_timed_attempts: None,
         external_remote: Some(protocol.remote.clone()),
     });
     let dns = Arc::new(TestDns);
@@ -804,10 +844,12 @@ async fn stealth_first_filters_unmasked_direct_schemes_and_suppresses_hole_punch
         results: [(PUBLIC_IP.into(), DialResult::Success)]
             .into_iter()
             .collect(),
+        port_results: Mutex::new(HashMap::new()),
         attempts: tcp_attempts,
         active: Arc::new(AtomicUsize::new(0)),
         external_quic_hy2: Mutex::new(Some(DialResult::Failure)),
         external_attempts,
+        external_timed_attempts: None,
         external_remote: Some(protocol.remote.clone()),
     });
     let dns = Arc::new(TestDns);
@@ -908,6 +950,212 @@ async fn stealth_first_filters_unmasked_direct_schemes_and_suppresses_hole_punch
     .await
     .unwrap();
     assert_eq!(test_host.udp_binds.load(Ordering::Relaxed), 0);
+
+    stop(&data, &protocol).await;
+}
+
+type StealthRaceHarness = (
+    Arc<DirectConnectorData<DialHost>>,
+    Arc<PeerProtocol>,
+    Attempts,
+    tokio::sync::mpsc::UnboundedReceiver<(Url, tokio::time::Instant)>,
+);
+
+fn stealth_race_connector(
+    transport_priority: &str,
+    quic_hy2_result: DialResult,
+    port_results: HashMap<u16, DialResult>,
+) -> StealthRaceHarness {
+    let (tcp_attempts, tcp_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (external_attempts, _ext_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (external_timed_attempts, ext_timed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let remote_pm = peer_manager_with_priority(transport_priority, "");
+    let protocol = Arc::new(PeerProtocol {
+        remote: remote_pm.clone(),
+        tasks: Mutex::new(JoinSet::new()),
+    });
+    let host = Arc::new(DialHost {
+        results: [(PUBLIC_IP.into(), DialResult::Success)]
+            .into_iter()
+            .collect(),
+        port_results: Mutex::new(port_results),
+        attempts: tcp_attempts,
+        active: Arc::new(AtomicUsize::new(0)),
+        external_quic_hy2: Mutex::new(Some(quic_hy2_result)),
+        external_attempts,
+        external_timed_attempts: Some(external_timed_attempts),
+        external_remote: Some(protocol.remote.clone()),
+    });
+    let dns = Arc::new(TestDns);
+    let stun = Arc::new(StunInfoCollector::new(
+        host.clone(),
+        dns.clone(),
+        SocketContext::default(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ));
+    let data = Arc::new(DirectConnectorData {
+        peer_manager: peer_manager_with_priority(transport_priority, ""),
+        host,
+        protected_tcp_ports: Arc::new(ProtectedTcpPortRegistry::default()),
+        stun,
+        running_listeners: Arc::new(NoLocalListeners),
+        dns,
+        protocol: protocol.clone(),
+        options: DirectConnectorOptions::default(),
+        listener_blacklist: ExpiringSet::default(),
+        peer_blacklist: ExpiringSet::default(),
+        upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
+    });
+    (data, protocol, tcp_rx, ext_timed_rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn stealth_happy_eyeballs_starts_tls_stealth_after_400ms_when_quic_hy2_stalls() {
+    let (data, protocol, mut tcp_rx, mut ext_rx) = stealth_race_connector(
+        "auto",
+        DialResult::Pending,
+        [(11014, DialResult::Success)].into_iter().collect(),
+    );
+    let peer_id = protocol.remote.my_peer_id();
+    let list = GetIpListResponse {
+        public_ipv4: Some(PUBLIC_IP.into()),
+        listeners: vec![
+            Url::parse("quic-hy2://0.0.0.0:11014").unwrap().into(),
+            Url::parse("tls-stealth://0.0.0.0:11014").unwrap().into(),
+        ],
+        ..Default::default()
+    };
+
+    let started = tokio::time::Instant::now();
+    data.try_direct_connect_with_ip_list(peer_id, list)
+        .await
+        .unwrap();
+    let total_elapsed = tokio::time::Instant::now() - started;
+
+    let (hy2_url, hy2_at) = ext_rx.try_recv().unwrap();
+    assert_eq!(hy2_url.scheme(), "quic-hy2");
+    assert_eq!(hy2_at, started);
+    assert!(ext_rx.try_recv().is_err());
+
+    let (tls_addr, tls_at) = tcp_rx.try_recv().unwrap();
+    assert_eq!(tls_addr, SocketAddr::new(PUBLIC_IP.into(), 11014));
+    let stagger_delay = tls_at - started;
+    assert_eq!(stagger_delay, STEALTH_HAPPY_EYEBALLS_DELAY);
+    assert!(
+        (Duration::from_millis(350)..=Duration::from_millis(550)).contains(&stagger_delay),
+        "Happy-Eyeballs delay {stagger_delay:?} outside [350ms, 550ms]"
+    );
+    assert!(
+        total_elapsed < Duration::from_secs(1),
+        "tls-stealth must connect without waiting for QUIC timeout: {total_elapsed:?}"
+    );
+    assert!(tcp_rx.try_recv().is_err());
+    assert!(data.peer_manager.has_directly_connected_conn(peer_id));
+
+    tokio::task::yield_now().await;
+    assert_eq!(data.host.active.load(Ordering::Relaxed), 0);
+    stop(&data, &protocol).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stealth_happy_eyeballs_starts_tls_stealth_immediately_when_quic_hy2_fails() {
+    let (data, protocol, mut tcp_rx, mut ext_rx) = stealth_race_connector(
+        "auto",
+        DialResult::Failure,
+        [(11014, DialResult::Success)].into_iter().collect(),
+    );
+    let peer_id = protocol.remote.my_peer_id();
+    let list = GetIpListResponse {
+        public_ipv4: Some(PUBLIC_IP.into()),
+        listeners: vec![
+            Url::parse("quic-hy2://0.0.0.0:11014").unwrap().into(),
+            Url::parse("tls-stealth://0.0.0.0:11014").unwrap().into(),
+        ],
+        ..Default::default()
+    };
+
+    let started = tokio::time::Instant::now();
+    data.try_direct_connect_with_ip_list(peer_id, list)
+        .await
+        .unwrap();
+
+    let (hy2_url, hy2_at) = ext_rx.try_recv().unwrap();
+    assert_eq!(hy2_url.scheme(), "quic-hy2");
+    assert_eq!(hy2_at, started);
+
+    let (tls_addr, tls_at) = tcp_rx.try_recv().unwrap();
+    assert_eq!(tls_addr, SocketAddr::new(PUBLIC_IP.into(), 11014));
+    assert!(
+        tls_at - started < Duration::from_millis(50),
+        "immediate quic-hy2 failure must launch tls-stealth without 400ms sleep: {:?}",
+        tls_at - started
+    );
+    assert!(data.peer_manager.has_directly_connected_conn(peer_id));
+
+    stop(&data, &protocol).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stealth_fallback_never_dials_tcp_before_both_quic_hy2_and_tls_stealth_exhaust() {
+    let (data, protocol, mut tcp_rx, mut ext_rx) = stealth_race_connector(
+        "stealth-fallback",
+        DialResult::Pending,
+        [(11014, DialResult::Pending), (11010, DialResult::Success)]
+            .into_iter()
+            .collect(),
+    );
+    let peer_id = protocol.remote.my_peer_id();
+    let list = GetIpListResponse {
+        public_ipv4: Some(PUBLIC_IP.into()),
+        listeners: vec![
+            Url::parse("quic-hy2://0.0.0.0:11014").unwrap().into(),
+            Url::parse("tls-stealth://0.0.0.0:11014").unwrap().into(),
+            Url::parse("tcp://0.0.0.0:11010").unwrap().into(),
+        ],
+        ..Default::default()
+    };
+
+    let started = tokio::time::Instant::now();
+    let attempt_data = data.clone();
+    let task = tokio::spawn(async move {
+        attempt_data
+            .try_direct_connect_with_ip_list(peer_id, list)
+            .await
+    });
+
+    // t = 0: quic-hy2 starts; neither tls-stealth nor tcp has been dialed yet.
+    let (hy2_url, hy2_at) = ext_rx.recv().await.unwrap();
+    assert_eq!(hy2_url.scheme(), "quic-hy2");
+    assert_eq!(hy2_at, started);
+    assert!(tcp_rx.try_recv().is_err());
+
+    // t = 400ms: tls-stealth starts racing; tcp (rank >= 2) must still NOT be dialed!
+    let (tls_addr, tls_at) = tcp_rx.recv().await.unwrap();
+    assert_eq!(tls_addr, SocketAddr::new(PUBLIC_IP.into(), 11014));
+    assert_eq!(tls_at - started, STEALTH_HAPPY_EYEBALLS_DELAY);
+    assert!(tcp_rx.try_recv().is_err());
+
+    // Advance past quic-hy2's 3s DIRECT_CONNECT_TIMEOUT (t = 3_100ms) while tls-stealth is still
+    // in flight until t = 3_400ms -> tcp:// MUST NOT dial until BOTH stealth schemes finish!
+    tokio::time::advance(Duration::from_millis(2_700)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        tcp_rx.try_recv().is_err(),
+        "tcp:// must NOT be dialed while tls-stealth is still running"
+    );
+    assert!(!task.is_finished());
+
+    // Once tls-stealth also times out at t = 3_400ms, Phase B dials tcp://11010 and connects.
+    let (tcp_addr, tcp_at) = tcp_rx.recv().await.unwrap();
+    assert_eq!(tcp_addr, SocketAddr::new(PUBLIC_IP.into(), 11010));
+    assert_eq!(
+        tcp_at - started,
+        STEALTH_HAPPY_EYEBALLS_DELAY + DIRECT_CONNECT_TIMEOUT
+    );
+    task.await.unwrap().unwrap();
+    assert!(data.peer_manager.has_directly_connected_conn(peer_id));
 
     stop(&data, &protocol).await;
 }

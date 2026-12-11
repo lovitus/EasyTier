@@ -183,6 +183,7 @@ where
     for (scheme, kind) in [
         ("ws", ListenerKind::TcpStream),
         ("wss", ListenerKind::TcpStream),
+        ("tls-stealth", ListenerKind::TcpStream),
         ("wg", ListenerKind::UdpSession),
         ("quic", ListenerKind::UdpSession),
     ] {
@@ -655,5 +656,80 @@ mod tests {
             }
             other => panic!("expected udp transport config, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn prepare_listener_plan_registers_tls_stealth_tcp_listener_with_ipv6_shadow() {
+        struct TlsStealthProtocol {
+            enabled: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl ServerProtocolUpgrader<()> for TlsStealthProtocol {
+            fn supports_scheme(&self, scheme: &str) -> bool {
+                self.enabled && scheme == "tls-stealth"
+            }
+
+            async fn upgrade_tcp(
+                &self,
+                _socket: (),
+                _local_url: Url,
+            ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+                unreachable!()
+            }
+
+            async fn upgrade_udp(
+                &self,
+                _session: crate::socket::udp::UdpSession,
+                _local_url: Url,
+                _admission: Option<crate::connectivity::protocol::ServerProtocolAdmission>,
+            ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+                unreachable!()
+            }
+
+            async fn upgrade_byte_stream(
+                &self,
+                _socket: (),
+                _local_url: Url,
+                _remote_url: Option<Url>,
+            ) -> anyhow::Result<crate::connectivity::protocol::ServerProtocolUpgrade> {
+                unreachable!()
+            }
+        }
+
+        let self_id = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000043").unwrap();
+        let config = ListenerRuntimeConfig {
+            urls: vec!["tls-stealth://0.0.0.0:11014".parse().unwrap()],
+            enable_ipv6: true,
+            socket_context: SocketContext::default(),
+        };
+
+        let enabled_plan = prepare_listener_plan::<(), ()>(
+            Some(&config),
+            self_id,
+            Some(&TlsStealthProtocol { enabled: true }),
+            None,
+        )
+        .unwrap();
+        assert!(enabled_plan.failures.is_empty());
+        assert_eq!(enabled_plan.transports.len(), 3);
+        assert_eq!(
+            enabled_plan.transports[1].url(),
+            &"tls-stealth://0.0.0.0:11014".parse::<Url>().unwrap()
+        );
+        assert_eq!(
+            enabled_plan.transports[2].url(),
+            &"tls-stealth://[::]:11014".parse::<Url>().unwrap()
+        );
+
+        let disabled_plan = prepare_listener_plan::<(), ()>(
+            Some(&config),
+            self_id,
+            Some(&TlsStealthProtocol { enabled: false }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(disabled_plan.transports.len(), 1);
+        assert_eq!(disabled_plan.failures.len(), 1);
     }
 }

@@ -24,7 +24,9 @@ use crate::{
             ClientProtocolUpgrader, ProtocolTransport, protocol_transport, protocol_uses_udp,
         },
         transport::{self, ConnectedTransport, TransportConnectKind, UdpSessionMode},
-        transport_priority::{TransportPriority, UpgradeCooldownTracker, fingerprint_local_ips},
+        transport_priority::{
+            TransportPriority, UpgradeCooldownTracker, fingerprint_local_ips, is_stealth_scheme,
+        },
     },
     foundation::expiring_set::ExpiringSet,
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
@@ -66,6 +68,7 @@ const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
 const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
+pub const STEALTH_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(400);
 const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
 const MAX_IPV6_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 const MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
@@ -783,17 +786,39 @@ where
         }
 
         self.refresh_upgrade_context().await;
-        available_listeners.sort_by_key(|listener| {
-            let legacy_tie = if listener.scheme() == self.options.default_protocol {
+        let legacy_tie = |scheme: &str| {
+            if scheme == self.options.default_protocol {
                 3u8
-            } else if listener.scheme() == "udp" {
+            } else if scheme == "udp" {
                 2u8
             } else {
                 1u8
-            };
-            let rank = priority.effective_rank(listener.scheme());
-            (usize::MAX - rank, legacy_tie)
+            }
+        };
+        available_listeners.sort_by(|a, b| {
+            let key_a = (
+                priority.effective_rank(a.scheme()),
+                std::cmp::Reverse(legacy_tie(a.scheme())),
+                a.scheme(),
+            );
+            let key_b = (
+                priority.effective_rank(b.scheme()),
+                std::cmp::Reverse(legacy_tie(b.scheme())),
+                b.scheme(),
+            );
+            key_a.cmp(&key_b)
         });
+
+        let mut scheme_groups: Vec<Vec<Url>> = Vec::new();
+        for listener in available_listeners {
+            if let Some(last_group) = scheme_groups.last_mut()
+                && last_group[0].scheme() == listener.scheme()
+            {
+                last_group.push(listener);
+            } else {
+                scheme_groups.push(vec![listener]);
+            }
+        }
 
         let interface_ipv4s: HashSet<Ipv4Addr> = ip_list
             .interface_ipv4s
@@ -802,63 +827,100 @@ where
             .map(Ipv4Addr::from)
             .collect();
 
-        while !available_listeners.is_empty() {
+        let stealth_group_count = scheme_groups
+            .iter()
+            .take_while(|group| group.first().is_some_and(|u| is_stealth_scheme(u.scheme())))
+            .count();
+
+        let mut groups_iter = scheme_groups.into_iter();
+        if stealth_group_count >= 2 {
+            // Phase A: Stealth-internal Happy-Eyeballs staggered racing across contiguous
+            // leading stealth groups (e.g. quic-hy2 <-> tls-stealth). Never dial unmasked
+            // groups (rank >= stealth_group_count) before Phase A exhausts.
+            let stealth_groups: Vec<Vec<Url>> =
+                (&mut groups_iter).take(stealth_group_count).collect();
+            let mut tasks = JoinSet::new();
+            let mut stealth_iter = stealth_groups.into_iter();
+            if let Some(first_group) = stealth_iter.next() {
+                self.spawn_scheme_group_tasks(
+                    dst_peer_id,
+                    first_group,
+                    &ip_list,
+                    &interface_ipv4s,
+                    true,
+                    &mut tasks,
+                )
+                .await;
+            }
+
+            for next_group in stealth_iter {
+                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                    tasks.abort_all();
+                    return Ok(());
+                }
+                if !tasks.is_empty() {
+                    let stagger_sleep =
+                        crate::foundation::time::sleep(STEALTH_HAPPY_EYEBALLS_DELAY);
+                    tokio::pin!(stagger_sleep);
+                    while !tasks.is_empty() {
+                        tokio::select! {
+                            res = tasks.join_next() => {
+                                if res.is_none() {
+                                    break;
+                                }
+                                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                                    tasks.abort_all();
+                                    return Ok(());
+                                }
+                            }
+                            _ = &mut stagger_sleep => {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                    tasks.abort_all();
+                    return Ok(());
+                }
+                self.spawn_scheme_group_tasks(
+                    dst_peer_id,
+                    next_group,
+                    &ip_list,
+                    &interface_ipv4s,
+                    true,
+                    &mut tasks,
+                )
+                .await;
+            }
+
+            while let Some(_res) = tasks.join_next().await {
+                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                    tasks.abort_all();
+                    return Ok(());
+                }
+            }
             if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
                 return Ok(());
             }
+        }
 
-            let listener = available_listeners.last().expect("non-empty listener list");
-            let current_scheme = listener.scheme().to_owned();
-            let mut candidates = Vec::new();
+        // Phase B (or single-stealth / compatibility sequential dialing): run remaining
+        // scheme groups in priority order.
+        for group in groups_iter {
+            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                return Ok(());
+            }
             let mut tasks = JoinSet::new();
-            let mut domain_listeners = Vec::new();
-            while available_listeners
-                .last()
-                .is_some_and(|listener| listener.scheme() == current_scheme)
-            {
-                let listener = available_listeners.pop().expect("listener should exist");
-                if matches!(listener.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err())
-                {
-                    domain_listeners.push(listener);
-                    continue;
-                }
-                self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
-                    .await;
-            }
-            self.listener_blacklist.cleanup();
-            let prefer_interface = candidates.iter().any(|url| {
-                is_interface_candidate(url, &interface_ipv4s)
-                    && !self
-                        .listener_blacklist
-                        .contains(&ListenerBlacklistKey(dst_peer_id, url.to_string()))
-            });
-            let fallback_at = prefer_interface
-                .then(|| crate::foundation::time::Instant::now() + DIRECT_CONNECT_FALLBACK_DELAY);
-            self.spawn_direct_connect_tasks(
+            self.spawn_scheme_group_tasks(
                 dst_peer_id,
-                candidates,
+                group,
+                &ip_list,
                 &interface_ipv4s,
-                fallback_at,
+                false,
                 &mut tasks,
-            );
-            // Slow DNS must not hold numeric candidates outside the window.
-            // Domains are fallback candidates because their eventual dial can
-            // resolve to a different address than this observation.
-            for listener in domain_listeners {
-                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
-                    break;
-                }
-                let mut candidates = Vec::new();
-                self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
-                    .await;
-                self.spawn_direct_connect_tasks(
-                    dst_peer_id,
-                    candidates,
-                    &interface_ipv4s,
-                    fallback_at,
-                    &mut tasks,
-                );
-            }
+            )
+            .await;
             let _ = tasks.join_all().await;
             if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
                 return Ok(());
@@ -867,12 +929,112 @@ where
         Ok(())
     }
 
+    async fn spawn_scheme_group_tasks(
+        self: &Arc<Self>,
+        dst_peer_id: PeerId,
+        group: Vec<Url>,
+        ip_list: &GetIpListResponse,
+        interface_ipv4s: &HashSet<Ipv4Addr>,
+        single_attempt: bool,
+        tasks: &mut JoinSet<anyhow::Result<()>>,
+    ) {
+        let mut candidates = Vec::new();
+        let mut domain_listeners = Vec::new();
+        for listener in group {
+            if matches!(listener.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err())
+            {
+                domain_listeners.push(listener);
+                continue;
+            }
+            self.collect_direct_connect_candidates(ip_list, &listener, &mut candidates)
+                .await;
+        }
+        self.listener_blacklist.cleanup();
+        let prefer_interface = candidates.iter().any(|url| {
+            is_interface_candidate(url, interface_ipv4s)
+                && !self
+                    .listener_blacklist
+                    .contains(&ListenerBlacklistKey(dst_peer_id, url.to_string()))
+        });
+        let fallback_at = prefer_interface
+            .then(|| crate::foundation::time::Instant::now() + DIRECT_CONNECT_FALLBACK_DELAY);
+        self.spawn_direct_connect_tasks(
+            dst_peer_id,
+            candidates,
+            interface_ipv4s,
+            fallback_at,
+            single_attempt,
+            tasks,
+        );
+        if single_attempt {
+            // In Phase A Happy-Eyeballs racing, slow DNS must not delay the
+            // 400ms stagger timer for the next stealth scheme group.
+            for listener in domain_listeners {
+                let data = self.clone();
+                let ip_list = ip_list.clone();
+                let interface_ipv4s = interface_ipv4s.clone();
+                tasks.spawn(async move {
+                    if data.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                        return Ok(());
+                    }
+                    let mut candidates = Vec::new();
+                    data.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
+                        .await;
+                    let mut sub_tasks = JoinSet::new();
+                    data.spawn_direct_connect_tasks(
+                        dst_peer_id,
+                        candidates,
+                        &interface_ipv4s,
+                        fallback_at,
+                        true,
+                        &mut sub_tasks,
+                    );
+                    let mut last_err = None;
+                    while let Some(res) = sub_tasks.join_next().await {
+                        if data.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                            sub_tasks.abort_all();
+                            return Ok(());
+                        }
+                        if let Ok(Err(err)) = res {
+                            last_err = Some(err);
+                        }
+                    }
+                    match last_err {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    }
+                });
+            }
+        } else {
+            // Slow DNS must not hold numeric candidates outside the window.
+            // Domains are fallback candidates because their eventual dial can
+            // resolve to a different address than this observation.
+            for listener in domain_listeners {
+                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                    break;
+                }
+                let mut candidates = Vec::new();
+                self.collect_direct_connect_candidates(ip_list, &listener, &mut candidates)
+                    .await;
+                self.spawn_direct_connect_tasks(
+                    dst_peer_id,
+                    candidates,
+                    interface_ipv4s,
+                    fallback_at,
+                    false,
+                    tasks,
+                );
+            }
+        }
+    }
+
     fn spawn_direct_connect_tasks(
         self: &Arc<Self>,
         dst_peer_id: PeerId,
         candidates: Vec<Url>,
         interface_ipv4s: &HashSet<Ipv4Addr>,
         fallback_at: Option<crate::foundation::time::Instant>,
+        single_attempt: bool,
         tasks: &mut JoinSet<anyhow::Result<()>>,
     ) {
         for url in candidates {
@@ -885,7 +1047,12 @@ where
                 }
                 // The existing URL guard skips dialing if another candidate
                 // authenticated during the interface candidate's head start.
-                data.try_connect_to_url(dst_peer_id, url.to_string()).await
+                if single_attempt {
+                    data.try_connect_to_url_once(dst_peer_id, url.to_string())
+                        .await
+                } else {
+                    data.try_connect_to_url(dst_peer_id, url.to_string()).await
+                }
             });
         }
     }
@@ -985,6 +1152,22 @@ where
         }
     }
 
+    async fn try_connect_to_url_once(
+        self: Arc<Self>,
+        dst_peer_id: PeerId,
+        url: String,
+    ) -> anyhow::Result<()> {
+        if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            return Ok(());
+        }
+        self.listener_blacklist.cleanup();
+        let key = ListenerBlacklistKey(dst_peer_id, url.clone());
+        if self.listener_blacklist.contains(&key) {
+            anyhow::bail!("direct listener URL is blacklisted");
+        }
+        self.connect_to_url_once(dst_peer_id, &url).await
+    }
+
     async fn try_connect_to_url(
         self: Arc<Self>,
         dst_peer_id: PeerId,
@@ -1075,7 +1258,7 @@ where
             let mut resolved_url = normalized;
             if let Some(domain) = resolved_url
                 .domain()
-                .filter(|host| host.parse::<IpAddr>().is_err())
+                .filter(|host| is_usable_sni_domain(host))
                 .map(str::to_owned)
                 && !resolved_url
                     .query_pairs()
@@ -1103,7 +1286,7 @@ where
         }
 
         let transport = DirectTransport::from_url(&url)?;
-        let normalized = convert_idn_to_ascii(url.clone())?;
+        let mut normalized = convert_idn_to_ascii(url.clone())?;
         let default_port = mapped_listener_port(&normalized)
             .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
         let remote_addr = resolve_remote_addr(
@@ -1115,6 +1298,16 @@ where
             self.options.socket_context(transport, IpVersion::Both),
         )
         .await?;
+        if let Some(domain) = normalized
+            .domain()
+            .filter(|host| is_usable_sni_domain(host))
+            .map(str::to_owned)
+            && !normalized
+                .query_pairs()
+                .any(|(k, _)| k.eq_ignore_ascii_case("sni"))
+        {
+            normalized.query_pairs_mut().append_pair("sni", &domain);
+        }
         let bind_addrs = if self.options.bind_device
             && self.options.allow_interface_bind
             && transport.supports_interface_bind()
@@ -1138,7 +1331,7 @@ where
                 bind_addrs,
                 self.options.tcp_bind.clone(),
                 self.options.udp_bind.clone(),
-                url,
+                normalized,
             )
             .await?;
             self.admit(tunnel, dst_peer_id).await
@@ -1722,6 +1915,15 @@ fn resolve_literal_url(url: &Url, ip_version: IpVersion) -> anyhow::Result<Socke
     }
 }
 
+fn is_usable_sni_domain(domain: &str) -> bool {
+    let trimmed = domain.trim().trim_end_matches('.');
+    let bytes = trimmed.as_bytes();
+    !(trimmed.is_empty()
+        || trimmed.parse::<IpAddr>().is_ok()
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || (bytes.len() >= 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".local")))
+}
+
 fn is_interface_candidate(url: &Url, interface_ipv4s: &HashSet<Ipv4Addr>) -> bool {
     // Non-special schemes such as tcp can expose an IPv4 literal as a domain.
     url.host_str()
@@ -2049,6 +2251,169 @@ mod tests {
             captured[1].as_str(),
             "quic-hy2://198.51.100.5:11014?sni=xn--bcher-kva.example"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_ordinary_seam_a_injects_sni_and_uses_punycode_domain() {
+        use std::sync::Mutex as StdMutex;
+
+        use crate::connectivity::manual::{ManualConnectorHost, ManualInterfaceAddrs};
+        use crate::host::dns::{DnsQuery, DnsResolver};
+        use crate::socket::tcp::{TcpConnectOptions, VirtualTcpSocketFactory};
+
+        struct FixedDns;
+
+        #[async_trait]
+        impl DnsResolver for FixedDns {
+            async fn resolve(&self, _query: DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
+                Ok(vec!["198.51.100.5".parse().unwrap()])
+            }
+        }
+
+        struct CaptureSeamAHost;
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for CaptureSeamAHost {
+            type Socket = TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                Ok(TestTcpSocket(tokio::io::duplex(64).0))
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for CaptureSeamAHost {
+            type Socket = TestUdpSocket;
+
+            async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                TestHost::default().bind_udp(options).await
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for CaptureSeamAHost {
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                Ok("127.0.0.1:0".parse().unwrap())
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                Ok(ManualInterfaceAddrs {
+                    interface_ipv4s: Vec::new(),
+                    interface_ipv6s: Vec::new(),
+                    public_ipv6: None,
+                })
+            }
+        }
+
+        #[async_trait]
+        impl DirectConnectorHost for CaptureSeamAHost {
+            async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
+                GetIpListResponse::default()
+            }
+
+            fn mapped_listeners(&self) -> Vec<Url> {
+                Vec::new()
+            }
+
+            fn is_local_ip(&self, _ip: &IpAddr) -> bool {
+                false
+            }
+
+            async fn preferred_ipv6_source(
+                &self,
+                _ip: Ipv6Addr,
+                _context: SocketContext,
+            ) -> Option<PreferredIpv6Source> {
+                None
+            }
+        }
+
+        struct CaptureSeamAProtocol {
+            urls: StdMutex<Vec<Url>>,
+        }
+
+        #[async_trait]
+        impl ClientProtocolUpgrader<TestTcpSocket> for CaptureSeamAProtocol {
+            fn supports_scheme(&self, scheme: &str) -> bool {
+                scheme == "tls-stealth"
+            }
+
+            async fn upgrade_client(
+                &self,
+                _connected: ConnectedTransport<TestTcpSocket>,
+                requested_url: Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                self.urls.lock().unwrap().push(requested_url);
+                anyhow::bail!("captured seam-a url")
+            }
+        }
+
+        let (packet_tx, _packet_rx) = host_packet_channel();
+        let peer_manager = Arc::new(
+            PeerManagerCore::new_portable_for_test(
+                PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime),
+                packet_tx,
+            )
+            .unwrap(),
+        );
+        let protocol = Arc::new(CaptureSeamAProtocol {
+            urls: StdMutex::new(Vec::new()),
+        });
+        let unused = Arc::new(UnusedStunAndProtocol);
+        let data = DirectConnectorData {
+            peer_manager,
+            host: Arc::new(CaptureSeamAHost),
+            protected_tcp_ports: Arc::default(),
+            stun: unused,
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(FixedDns),
+            protocol: protocol.clone(),
+            options: DirectConnectorOptions::default(),
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+            upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
+        };
+
+        let _ = data
+            .connect_ordinary(
+                2,
+                "tls-stealth://edge.example.com:11014?SNI=custom.example"
+                    .parse()
+                    .unwrap(),
+            )
+            .await;
+
+        let _ = data
+            .connect_ordinary(2, "tls-stealth://bücher.example:11014".parse().unwrap())
+            .await;
+
+        let _ = data
+            .connect_ordinary(2, "tls-stealth://localhost:11014".parse().unwrap())
+            .await;
+
+        let _ = data
+            .connect_ordinary(2, "tls-stealth://printer.LOCAL:11014".parse().unwrap())
+            .await;
+
+        let captured = protocol.urls.lock().unwrap().clone();
+        assert_eq!(captured.len(), 4);
+        assert_eq!(
+            captured[0].as_str(),
+            "tls-stealth://edge.example.com:11014?SNI=custom.example"
+        );
+        assert_eq!(
+            captured[1].as_str(),
+            "tls-stealth://xn--bcher-kva.example:11014?sni=xn--bcher-kva.example"
+        );
+        assert_eq!(captured[2].as_str(), "tls-stealth://localhost:11014");
+        assert_eq!(captured[3].as_str(), "tls-stealth://printer.local:11014");
     }
 
     #[tokio::test]

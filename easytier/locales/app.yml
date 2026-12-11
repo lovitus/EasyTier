@@ -79,13 +79,13 @@ core_clap:
   listeners:
     en: |+
         listeners to accept connections, allow format:
-        port number: <11010>. In default stealth-first posture, binds quic-hy2 on port+4 (11014). With --transport-priority compatibility-first, expands tcp/udp (11010), ws/wg (11011), wss/quic (11012), faketcp (11013), and quic-hy2 (11014)
-        url: <quic-hy2://0.0.0.0:11014>. Scheme can be quic-hy2, tcp, udp, ring, wg, ws, wss, quic, faketcp
+        port number: <11010>. In default stealth-first posture, binds quic-hy2 (UDP) and tls-stealth (TCP) on port+4 (11014). With --transport-priority stealth-fallback, expands stealth (11014) plus legacy tcp/udp (11010), ws/wg (11011), wss/quic (11012), and faketcp (11013). With --transport-priority compatibility-first, expands legacy protocols first plus stealth (11014)
+        url: <quic-hy2://0.0.0.0:11014>. Scheme can be quic-hy2, tls-stealth, tcp, udp, ring, wg, ws, wss, quic, faketcp
         proto & port pair: <proto:port>. e.g. wg:11011, means listen on 11011 with wireguard protocol. url and proto:port can occur multiple times.
     zh-CN: |+
       监听器用于接受连接，允许以下格式：
-      端口号：<11010>。在默认的 stealth-first 模式下仅监听 port+4 的 quic-hy2（11014）；启用 --transport-priority compatibility-first 时展开 tcp/udp（11010）、ws/wg（11011）、wss/quic（11012）、faketcp（11013）和 quic-hy2（11014）。
-      url：<quic-hy2://0.0.0.0:11014>，协议支持 quic-hy2、tcp、udp、ring、wg、ws、wss、quic、faketcp。
+      端口号：<11010>。在默认的 stealth-first 模式下仅监听 port+4 的 quic-hy2（UDP 11014）与 tls-stealth（TCP 11014）；启用 --transport-priority stealth-fallback 时先监听 stealth（11014）并附带兼容协议 tcp/udp（11010）、ws/wg（11011）、wss/quic（11012）、faketcp（11013）；启用 --transport-priority compatibility-first 时优先展开兼容协议并附带 stealth（11014）。
+      url：<quic-hy2://0.0.0.0:11014>，协议支持 quic-hy2、tls-stealth、tcp、udp、ring、wg、ws、wss、quic、faketcp。
       协议和端口对：<proto:port>，例如 wg:11011，表示使用 WireGuard 协议在 11011 端口监听。URL 和 协议端口对 可以多次出现。
   no_listener:
     en: "do not listen on any port, only connect to peers"
@@ -121,20 +121,20 @@ core_clap:
     en: "default protocol to use when connecting to peers"
     zh-CN: "连接到对等节点时使用的默认协议"
   transport_priority:
-    en: "transport profile or ordered scheme list for direct connections and default listener posture: presets 'auto' / 'stealth-first' (default, quic-hy2 only), 'speed-first', 'compatibility-first' (upstream multi-protocol + STUN/hole-punch), or comma-separated schemes (e.g. 'quic-hy2,tcp,udp')"
-    zh-CN: "直连传输策略预设或有序协议列表：预设支持 'auto' / 'stealth-first'（默认，仅启用 quic-hy2）、'speed-first'、'compatibility-first'（上游多协议兼容与 STUN/打洞），或逗号分隔协议列表（例如 'quic-hy2,tcp,udp'）"
+    en: "transport profile or ordered scheme list for direct connections and default listener posture: presets 'auto' / 'stealth-first' (default, quic-hy2 + tls-stealth), 'stealth-fallback' (stealth first with legacy protocol + STUN/hole-punch fallback), 'speed-first', 'compatibility-first' (upstream multi-protocol + STUN/hole-punch), or comma-separated schemes (e.g. 'quic-hy2,tls-stealth,tcp,udp')"
+    zh-CN: "直连传输策略预设或有序协议列表：预设支持 'auto' / 'stealth-first'（默认，仅启用 quic-hy2 与 tls-stealth）、'stealth-fallback'（隐蔽协议优先，保留传统协议与 STUN/打洞降级兼容）、'speed-first'、'compatibility-first'（上游多协议兼容与 STUN/打洞），或逗号分隔协议列表（例如 'quic-hy2,tls-stealth,tcp,udp'）"
   stealth_mode:
     en: "quic-hy2 anti-DPI stealth profile: '' / 'auto' / 'h3' (TLS 1.3 HTTP/3 ALPN with 404 active-probe decoy) or 'salamander' (adds 8-byte BLAKE2b UDP payload obfuscation)"
     zh-CN: "quic-hy2 抗 DPI 隐身模式：'' / 'auto' / 'h3'（TLS 1.3 HTTP/3 ALPN 及 404 主动探测诱饵响应）或 'salamander'（额外启用 8 字节 BLAKE2b UDP 载荷混淆）"
   stealth_sni:
-    en: "optional TLS SNI server name sent when dialing quic-hy2 peers (overridden by URL ?sni=; defaults to URL domain host or deterministic network-name-derived auto-SNI)"
-    zh-CN: "直连 quic-hy2 节点时使用的可选 TLS SNI 域名（可被 URL ?sni= 覆盖；未设置时使用 URL 域名或基于网络名称自动派生的确定性 auto-SNI）"
+    en: "optional TLS SNI server name sent when dialing quic-hy2 or tls-stealth peers (overridden by URL ?sni=; defaults to URL domain host or deterministic network-name-derived auto-SNI)"
+    zh-CN: "直连 quic-hy2 或 tls-stealth 节点时使用的可选 TLS SNI 域名（可被 URL ?sni= 覆盖；未设置时使用 URL 域名或基于网络名称自动派生的确定性 auto-SNI）"
   stealth_cert_path:
-    en: "optional path to a PEM-encoded X.509 certificate chain for quic-hy2 listeners (must be paired with --stealth-key-path; defaults to an ephemeral ECDSA P-256 certificate)"
-    zh-CN: "可选的 quic-hy2 监听器 PEM 格式 X.509 证书链文件路径（需与 --stealth-key-path 成对配置；默认自动生成临时 ECDSA P-256 证书）"
+    en: "optional path to a PEM-encoded X.509 certificate chain for quic-hy2 and tls-stealth listeners (must be paired with --stealth-key-path; defaults to an ephemeral ECDSA P-256 certificate)"
+    zh-CN: "可选的 quic-hy2 与 tls-stealth 监听器 PEM 格式 X.509 证书链文件路径（需与 --stealth-key-path 成对配置；默认自动生成临时 ECDSA P-256 证书）"
   stealth_key_path:
-    en: "optional path to a PEM-encoded private key for quic-hy2 listeners (must be paired with --stealth-cert-path)"
-    zh-CN: "可选的 quic-hy2 监听器 PEM 格式私钥文件路径（需与 --stealth-cert-path 成对配置）"
+    en: "optional path to a PEM-encoded private key for quic-hy2 and tls-stealth listeners (must be paired with --stealth-cert-path)"
+    zh-CN: "可选的 quic-hy2 与 tls-stealth 监听器 PEM 格式私钥文件路径（需与 --stealth-cert-path 成对配置）"
   quic_tx_mbps:
     en: "target quic-hy2 transmit rate in Mbps: 0 uses tuned BBR congestion control (default); >0 enables storm-safe Hysteria2 Brutal congestion control capped by peer rx limit"
     zh-CN: "quic-hy2 目标发送速率（Mbps）：0 使用调优后的 BBR 拥塞控制（默认）；大于 0 时启用受对端接收上限约束的防风暴 Hysteria2 Brutal 拥塞控制"

@@ -19,6 +19,12 @@ pub const HYSTERESIS_MIN_DELTA_US: u64 = 150_000;
 /// Multiplicative RTT slack (3x minimum peer RTT) before a higher-priority path is degraded.
 pub const HYSTERESIS_MULTIPLIER: u64 = 3;
 
+/// Sliding-window ping loss percentage threshold (`>= 5%`) before a path is treated as degraded.
+pub const SEVERE_LOSS_RATE_PERCENT: u32 = 5;
+
+/// Consecutive missed pongs threshold (`>= 2`) before a path is treated as actively stalled.
+pub const SEVERE_CONSECUTIVE_PING_LOSSES: u32 = 2;
+
 /// Minimum healthy lifetime of a higher-priority direct connection before pruning superseded
 /// lower-priority direct connections.
 pub const SUPERSEDED_DIRECT_CONN_PRUNE_AGE: Duration = Duration::from_secs(15);
@@ -37,16 +43,59 @@ const MAX_UPGRADE_COOLDOWN_ENTRIES: usize = 4096;
 
 /// Normalized transport schemes recognized by `TransportPriority`.
 pub const VALID_TRANSPORT_SCHEMES: &[&str] = &[
-    "quic-hy2", "quic", "wss", "ws", "tcp", "udp", "wg", "faketcp",
+    "quic-hy2",
+    "tls-stealth",
+    "quic",
+    "wss",
+    "ws",
+    "tcp",
+    "udp",
+    "wg",
+    "faketcp",
 ];
 
 const SPEED_FIRST_RANKS: &[&str] = &[
-    "quic-hy2", "udp", "tcp", "quic", "wg", "wss", "ws", "faketcp",
+    "quic-hy2",
+    "tls-stealth",
+    "udp",
+    "tcp",
+    "quic",
+    "wg",
+    "wss",
+    "ws",
+    "faketcp",
+];
+
+const STEALTH_FALLBACK_RANKS: &[&str] = &[
+    "quic-hy2",
+    "tls-stealth",
+    "tcp",
+    "udp",
+    "quic",
+    "wss",
+    "ws",
+    "wg",
+    "faketcp",
 ];
 
 const COMPATIBILITY_FIRST_RANKS: &[&str] = &[
-    "tcp", "udp", "quic", "wss", "ws", "wg", "faketcp", "quic-hy2",
+    "tcp",
+    "udp",
+    "quic",
+    "wss",
+    "ws",
+    "wg",
+    "faketcp",
+    "quic-hy2",
+    "tls-stealth",
 ];
+
+/// Returns `true` when `scheme` (after stripping discovery prefixes such as `txt-` or
+/// `srv-`) names a built-in stealth transport (`quic-hy2` or `tls-stealth`).
+pub fn is_stealth_scheme(scheme: &str) -> bool {
+    let normalized = normalize_tunnel_scheme(scheme);
+    normalized.eq_ignore_ascii_case("quic-hy2") || normalized.eq_ignore_ascii_case("tls-stealth")
+}
 
 /// Returns `true` when `scheme` (after stripping discovery prefixes such as `txt-` or
 /// `srv-`) matches a supported EasyTier transport scheme.
@@ -60,11 +109,14 @@ pub fn is_valid_transport_scheme(scheme: &str) -> bool {
 /// Wire stealth posture derived from `flags.transport_priority`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TransportPosture {
-    /// Default posture: bare `-l <port>` expands only to `quic-hy2`, outbound STUN
-    /// omits the `0xdeadbeef` TID marker, and passive STUN / hole-punch responders
-    /// are suppressed.
+    /// Default posture: bare `-l <port>` expands only to stealth schemes (`quic-hy2` +
+    /// `tls-stealth`), outbound STUN omits the `0xdeadbeef` TID marker, and passive STUN /
+    /// hole-punch responders are suppressed.
     #[default]
     StealthFirst,
+    /// Stealth-first dialing and ranking with backward-compatible legacy listeners
+    /// (`:11010`, etc.), `0xdeadbeef` STUN, and UDP/TCP hole-punching enabled as fallback.
+    StealthFallback,
     /// Explicit upstream `v2.6.x`/`v2.7.x` compatibility posture: unmasked vanilla
     /// listeners, `0xdeadbeef` STUN, and UDP/TCP hole-punching are enabled when the
     /// corresponding scheme is allowed.
@@ -106,8 +158,11 @@ impl TransportPriority {
     pub fn auto() -> Self {
         Self {
             posture: TransportPosture::StealthFirst,
-            allowed_auto_dial: AllowedAutoDial::Only(vec!["quic-hy2".to_owned()]),
-            ordered_ranks: vec!["quic-hy2".to_owned()],
+            allowed_auto_dial: AllowedAutoDial::Only(vec![
+                "quic-hy2".to_owned(),
+                "tls-stealth".to_owned(),
+            ]),
+            ordered_ranks: vec!["quic-hy2".to_owned(), "tls-stealth".to_owned()],
             is_compatibility_preset: false,
             is_speed_preset: false,
         }
@@ -116,6 +171,22 @@ impl TransportPriority {
     /// Strict stealth-first preset (`"stealth-first"` / `"stealth"`).
     pub fn stealth_first() -> Self {
         Self::auto()
+    }
+
+    /// Stealth-fallback preset (`"stealth-fallback"` / `"fallback"`): prioritizes
+    /// `quic-hy2` and `tls-stealth` while keeping legacy listeners (`:11010` etc.),
+    /// `0xdeadbeef` STUN, and hole-punching enabled for fallback/interop.
+    pub fn stealth_fallback() -> Self {
+        Self {
+            posture: TransportPosture::StealthFallback,
+            allowed_auto_dial: AllowedAutoDial::All,
+            ordered_ranks: STEALTH_FALLBACK_RANKS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            is_compatibility_preset: false,
+            is_speed_preset: false,
+        }
     }
 
     /// Speed-first preset (`"speed-first"` / `"speed"`): preserves stealth-first
@@ -155,6 +226,7 @@ impl TransportPriority {
 
         match trimmed.to_ascii_lowercase().as_str() {
             "auto" | "stealth-first" | "stealth" => return Ok(Self::stealth_first()),
+            "stealth-fallback" | "fallback" => return Ok(Self::stealth_fallback()),
             "speed-first" | "speed" => return Ok(Self::speed_first()),
             "compatibility-first" | "compatibility" | "compat" | "legacy" => {
                 return Ok(Self::compatibility_first());
@@ -166,14 +238,14 @@ impl TransportPriority {
             tracing::warn!(
                 target: "easytier::connectivity::transport_priority",
                 transport_priority = %trimmed,
-                "scoped transport_priority syntax ('wan:/lan:') is deprecated; flattening into an ordered scheme list. Use presets (auto, stealth-first, speed-first, compatibility-first) or a comma-separated list such as 'quic-hy2,tcp,udp'"
+                "scoped transport_priority syntax ('wan:/lan:') is deprecated; flattening into an ordered scheme list. Use presets (auto, stealth-first, stealth-fallback, speed-first, compatibility-first) or a comma-separated list such as 'quic-hy2,tcp,udp'"
             );
             parse_legacy_scoped_list(trimmed)?
         } else {
             parse_validated_scheme_list(trimmed, trimmed)?
         };
 
-        let stealth_only = ordered_ranks.len() == 1 && ordered_ranks[0] == "quic-hy2";
+        let stealth_only = ordered_ranks.iter().all(|s| is_stealth_scheme(s));
         let posture = if stealth_only {
             TransportPosture::StealthFirst
         } else {
@@ -187,6 +259,10 @@ impl TransportPriority {
             is_compatibility_preset: false,
             is_speed_preset: false,
         })
+    }
+
+    pub fn is_stealth_scheme(scheme: &str) -> bool {
+        is_stealth_scheme(scheme)
     }
 
     /// Parses `raw`, logging a warning and falling back to [`TransportPriority::auto`]
@@ -230,6 +306,10 @@ impl TransportPriority {
         self.posture == TransportPosture::StealthFirst
     }
 
+    pub fn is_stealth_fallback(&self) -> bool {
+        self.posture == TransportPosture::StealthFallback
+    }
+
     pub fn is_compatibility_preset(&self) -> bool {
         self.is_compatibility_preset
     }
@@ -264,7 +344,10 @@ impl TransportPriority {
     /// Returns `true` when the passive UDP STUN `0xdeadbeef` responder may answer
     /// incoming probes.
     pub fn allows_stun_responder(&self) -> bool {
-        self.posture == TransportPosture::Compatibility && self.allows_auto_dial("udp")
+        matches!(
+            self.posture,
+            TransportPosture::Compatibility | TransportPosture::StealthFallback
+        ) && self.allows_auto_dial("udp")
     }
 
     /// Returns `true` when `UdpSessionLayer` may process incoming unmasked IPv4/raw
@@ -286,24 +369,30 @@ impl TransportPriority {
     }
 
     /// Returns `true` when outbound UDP hole-punch attempts may be initiated (allowed in
-    /// compatibility mode when `udp` is enabled, or in `speed-first` when `udp` is a
-    /// candidate).
+    /// compatibility or stealth-fallback mode when `udp` is enabled, or in `speed-first`
+    /// when `udp` is a candidate).
     pub fn allows_udp_hole_punch(&self) -> bool {
-        (self.posture == TransportPosture::Compatibility || self.is_speed_preset)
+        (matches!(
+            self.posture,
+            TransportPosture::Compatibility | TransportPosture::StealthFallback
+        ) || self.is_speed_preset)
             && self.allows_auto_dial("udp")
     }
 
     /// Returns `true` when unmasked TCP hole punching is permitted.
     pub fn allows_tcp_hole_punch(&self) -> bool {
-        self.posture == TransportPosture::Compatibility && self.allows_auto_dial("tcp")
+        matches!(
+            self.posture,
+            TransportPosture::Compatibility | TransportPosture::StealthFallback
+        ) && self.allows_auto_dial("tcp")
     }
 
-    /// Returns `true` if automatic dialing or posture can emit unmasked non-`quic-hy2`
+    /// Returns `true` if automatic dialing or posture can emit unmasked non-stealth
     /// traffic.
     pub fn allows_unmasked_auto_dial(&self) -> bool {
         match &self.allowed_auto_dial {
             AllowedAutoDial::All => true,
-            AllowedAutoDial::Only(allowed) => allowed.iter().any(|s| s != "quic-hy2"),
+            AllowedAutoDial::Only(allowed) => allowed.iter().any(|s| !is_stealth_scheme(s)),
         }
     }
 
@@ -322,13 +411,7 @@ impl TransportPriority {
     }
 
     /// Computes a deterministic ordering key `(tier, priority_rank, latency_us)` for
-    /// active peer connections.
-    ///
-    /// - Tier 0: measured and non-degraded (`latency_us <= max(min * 3, min + 150_000)`),
-    ///   ordered by `(rank, latency_us)`.
-    /// - Tier 1: measured but severely degraded, ordered by `(rank, latency_us)`.
-    /// - Tier 2: unmeasured regular connections, ordered by `(rank, 0)`.
-    /// - Tier 3: unmeasured hole-punched connections, ordered by `(rank, 0)`.
+    /// active peer connections without link-loss penalties.
     pub fn conn_selection_key(
         &self,
         scheme: &str,
@@ -336,24 +419,74 @@ impl TransportPriority {
         is_hole_punched: bool,
         min_positive_latency_us: u64,
     ) -> (u8, usize, u64) {
+        self.conn_selection_key_with_health(
+            scheme,
+            latency_us,
+            is_hole_punched,
+            min_positive_latency_us,
+            0,
+            0,
+        )
+    }
+
+    /// Computes a deterministic ordering key `(tier, priority_rank, penalized_latency_us)`
+    /// accounting for both RTT hysteresis and ping-loss / stall health.
+    ///
+    /// - Tier 0: measured (`latency_us > 0`) and healthy (`!is_conn_health_degraded`),
+    ///   ordered by `(rank, latency_us)`.
+    /// - Tier 1: measured and degraded, ordered by `(rank, latency_us + loss_rate_percent * 10_000)`.
+    /// - Tier 2: unmeasured healthy regular connections, ordered by `(rank, 0)`.
+    /// - Tier 3: unmeasured healthy hole-punched connections, ordered by `(rank, 0)`.
+    /// - Tier 4: unmeasured lossy (`loss >= 5%` or `consecutive >= 2`) connections,
+    ///   ordered by `(rank, loss_rate_percent * 10_000)`.
+    pub fn conn_selection_key_with_health(
+        &self,
+        scheme: &str,
+        latency_us: u64,
+        is_hole_punched: bool,
+        min_positive_latency_us: u64,
+        loss_rate_percent: u32,
+        consecutive_losses: u32,
+    ) -> (u8, usize, u64) {
+        let lossy = loss_rate_percent >= SEVERE_LOSS_RATE_PERCENT
+            || consecutive_losses >= SEVERE_CONSECUTIVE_PING_LOSSES;
         if self.ordered_ranks.is_empty() {
-            let tier = if latency_us > 0 {
-                0
-            } else if is_hole_punched {
-                3
-            } else {
-                2
-            };
-            return (tier, usize::MAX, latency_us);
+            if latency_us > 0 {
+                if lossy {
+                    return (
+                        1,
+                        usize::MAX,
+                        latency_us.saturating_add(u64::from(loss_rate_percent) * 10_000),
+                    );
+                }
+                return (0, usize::MAX, latency_us);
+            }
+            if lossy {
+                return (4, usize::MAX, u64::from(loss_rate_percent) * 10_000);
+            }
+            let tier = if is_hole_punched { 3 } else { 2 };
+            return (tier, usize::MAX, 0);
         }
 
         let rank = self.effective_rank(scheme);
+        let degraded = is_conn_health_degraded(
+            latency_us,
+            min_positive_latency_us,
+            loss_rate_percent,
+            consecutive_losses,
+        );
         if latency_us > 0 {
-            if is_latency_severely_degraded(latency_us, min_positive_latency_us) {
-                (1, rank, latency_us)
+            if degraded {
+                (
+                    1,
+                    rank,
+                    latency_us.saturating_add(u64::from(loss_rate_percent) * 10_000),
+                )
             } else {
                 (0, rank, latency_us)
             }
+        } else if lossy {
+            (4, rank, u64::from(loss_rate_percent) * 10_000)
         } else if is_hole_punched {
             (3, rank, 0)
         } else {
@@ -467,6 +600,20 @@ pub fn is_latency_severely_degraded(latency_us: u64, min_positive_latency_us: u6
         .saturating_mul(HYSTERESIS_MULTIPLIER)
         .max(min_positive_latency_us.saturating_add(HYSTERESIS_MIN_DELTA_US));
     latency_us > threshold
+}
+
+/// Returns `true` when a connection is degraded due to high RTT, sliding-window ping
+/// loss (`>= SEVERE_LOSS_RATE_PERCENT`), or consecutive missed pongs
+/// (`>= SEVERE_CONSECUTIVE_PING_LOSSES`).
+pub fn is_conn_health_degraded(
+    latency_us: u64,
+    min_positive_latency_us: u64,
+    loss_rate_percent: u32,
+    consecutive_losses: u32,
+) -> bool {
+    is_latency_severely_degraded(latency_us, min_positive_latency_us)
+        || loss_rate_percent >= SEVERE_LOSS_RATE_PERCENT
+        || consecutive_losses >= SEVERE_CONSECUTIVE_PING_LOSSES
 }
 
 pub fn fingerprint_local_ips(v4: &[Ipv4Addr], v6: &[std::net::Ipv6Addr]) -> u64 {
@@ -658,9 +805,11 @@ mod tests {
                 TransportPosture::StealthFirst,
                 "raw={raw}"
             );
-            assert_eq!(parsed.ordered_ranks(), &["quic-hy2"]);
+            assert_eq!(parsed.ordered_ranks(), &["quic-hy2", "tls-stealth"]);
             assert!(parsed.allows_auto_dial("quic-hy2"));
+            assert!(parsed.allows_auto_dial("tls-stealth"));
             assert!(parsed.allows_auto_dial("txt-quic-hy2"));
+            assert!(parsed.allows_auto_dial("srv-tls-stealth"));
             assert!(!parsed.allows_auto_dial("tcp"));
             assert!(!parsed.allows_auto_dial("udp"));
             assert!(!parsed.allows_auto_dial("quic"));
@@ -669,6 +818,38 @@ mod tests {
             assert!(parsed.uses_stealth_stun_tid());
             assert!(!parsed.allows_udp_hole_punch());
             assert!(!parsed.allows_tcp_hole_punch());
+            assert!(!parsed.allows_unmasked_auto_dial());
+            assert!(parsed.is_stealth_first());
+            assert!(!parsed.is_stealth_fallback());
+        }
+
+        for raw in ["stealth-fallback", "STEALTH-FALLBACK", "fallback"] {
+            let fallback = TransportPriority::parse(raw).unwrap();
+            assert_eq!(fallback.posture(), TransportPosture::StealthFallback);
+            assert!(fallback.is_stealth_fallback());
+            assert!(!fallback.is_stealth_first());
+            assert_eq!(fallback.allowed_auto_dial(), &AllowedAutoDial::All);
+            assert_eq!(
+                fallback.ordered_ranks(),
+                &[
+                    "quic-hy2",
+                    "tls-stealth",
+                    "tcp",
+                    "udp",
+                    "quic",
+                    "wss",
+                    "ws",
+                    "wg",
+                    "faketcp"
+                ]
+            );
+            assert!(fallback.allows_stun_responder());
+            assert!(fallback.allows_v4_hole_punch_probe());
+            assert!(!fallback.uses_stealth_stun_tid());
+            assert!(fallback.allows_passive_udp_hole_punch());
+            assert!(fallback.allows_udp_hole_punch());
+            assert!(fallback.allows_tcp_hole_punch());
+            assert!(fallback.allows_unmasked_auto_dial());
         }
 
         let speed = TransportPriority::parse("speed-first").unwrap();
@@ -677,7 +858,15 @@ mod tests {
         assert_eq!(
             speed.ordered_ranks(),
             &[
-                "quic-hy2", "udp", "tcp", "quic", "wg", "wss", "ws", "faketcp"
+                "quic-hy2",
+                "tls-stealth",
+                "udp",
+                "tcp",
+                "quic",
+                "wg",
+                "wss",
+                "ws",
+                "faketcp"
             ]
         );
         assert!(speed.allows_auto_dial("udp"));
@@ -704,7 +893,10 @@ mod tests {
         let stealth_with_default = TransportPriority::parse("auto")
             .unwrap()
             .with_compatibility_default_protocol("tcp");
-        assert_eq!(stealth_with_default.ordered_ranks(), &["quic-hy2"]);
+        assert_eq!(
+            stealth_with_default.ordered_ranks(),
+            &["quic-hy2", "tls-stealth"]
+        );
 
         let csv_stealth = TransportPriority::parse(" QUIC-HY2 ").unwrap();
         assert_eq!(csv_stealth.posture(), TransportPosture::StealthFirst);
@@ -712,6 +904,19 @@ mod tests {
             csv_stealth.allowed_auto_dial(),
             &AllowedAutoDial::Only(vec!["quic-hy2".to_owned()])
         );
+        assert!(!csv_stealth.allows_unmasked_auto_dial());
+
+        for csv_raw in ["tls-stealth", "quic-hy2,tls-stealth"] {
+            let parsed = TransportPriority::parse(csv_raw).unwrap();
+            assert_eq!(parsed.posture(), TransportPosture::StealthFirst);
+            assert!(!parsed.allows_unmasked_auto_dial());
+            assert!(!parsed.allows_stun_responder());
+        }
+
+        assert!(is_stealth_scheme("quic-hy2"));
+        assert!(is_stealth_scheme("tls-stealth"));
+        assert!(is_stealth_scheme("txt-TLS-STEALTH"));
+        assert!(!is_stealth_scheme("tcp"));
 
         let csv_multi = TransportPriority::parse(" QUIC-HY2 , quic , tcp , quic-hy2 ").unwrap();
         assert_eq!(csv_multi.posture(), TransportPosture::Compatibility);
@@ -779,6 +984,38 @@ mod tests {
         // High-latency transoceanic link: TCP 120ms, threshold = max(360ms, 270ms) = 360ms.
         assert!(!is_latency_severely_degraded(350_000, 120_000));
         assert!(is_latency_severely_degraded(360_001, 120_000));
+
+        // Lossy primary with low RTT (25ms, 15% loss) must yield to healthy secondary (40ms, 0% loss).
+        let stealth_policy = TransportPriority::parse("quic-hy2,tls-stealth").unwrap();
+        let lossy_hy2 =
+            stealth_policy.conn_selection_key_with_health("quic-hy2", 25_000, false, 25_000, 15, 0);
+        let healthy_tls = stealth_policy.conn_selection_key_with_health(
+            "tls-stealth",
+            40_000,
+            false,
+            25_000,
+            0,
+            0,
+        );
+        assert!(
+            healthy_tls < lossy_hy2,
+            "healthy tls-stealth ({healthy_tls:?}) must outrank lossy quic-hy2 ({lossy_hy2:?})"
+        );
+        assert!(is_conn_health_degraded(25_000, 25_000, 5, 0));
+        assert!(is_conn_health_degraded(25_000, 25_000, 0, 2));
+        assert!(!is_conn_health_degraded(25_000, 25_000, 4, 1));
+
+        // Unmeasured 100%-lossy rank-0 connection (Tier 4) must lose to unmeasured healthy rank-1 (Tier 2).
+        let unmeasured_lossy_hy2 =
+            stealth_policy.conn_selection_key_with_health("quic-hy2", 0, false, 0, 100, 3);
+        let unmeasured_healthy_tls =
+            stealth_policy.conn_selection_key_with_health("tls-stealth", 0, false, 0, 0, 0);
+        assert_eq!(unmeasured_lossy_hy2.0, 4);
+        assert_eq!(unmeasured_healthy_tls.0, 2);
+        assert!(
+            unmeasured_healthy_tls < unmeasured_lossy_hy2,
+            "unmeasured healthy tls-stealth ({unmeasured_healthy_tls:?}) must beat unmeasured lossy quic-hy2 ({unmeasured_lossy_hy2:?})"
+        );
     }
 
     #[test]

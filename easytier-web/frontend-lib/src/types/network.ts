@@ -44,6 +44,7 @@ export type { Acl, AclChain, AclRule, AclV1, GroupIdentity, GroupInfo, NetworkPe
 
 export const PEER_PROTOCOLS: { [proto: string]: number } = {
   'quic-hy2': 11014,
+  'tls-stealth': 11014,
   tcp: 11010,
   udp: 11010,
   wg: 11011,
@@ -60,6 +61,7 @@ export const PEER_PROTOCOLS: { [proto: string]: number } = {
 export const TRANSPORT_PRIORITY_PRESETS = [
   'auto',
   'stealth-first',
+  'stealth-fallback',
   'speed-first',
   'compatibility-first',
 ] as const

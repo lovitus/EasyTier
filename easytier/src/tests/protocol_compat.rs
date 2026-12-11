@@ -311,6 +311,9 @@ async fn all_upstream_schemes_smoke() {
         run_scheme_roundtrip_smoke("quic", Some("quic://127.0.0.1:0"), "compatibility-first").await;
         run_scheme_roundtrip_smoke("quic-hy2", Some("quic-hy2://127.0.0.1:0"), "auto").await;
     }
+
+    #[cfg(feature = "tls-stealth")]
+    run_scheme_roundtrip_smoke("tls-stealth", Some("tls-stealth://127.0.0.1:0"), "auto").await;
 }
 
 #[cfg(all(target_os = "linux", feature = "faketcp", feature = "quic"))]

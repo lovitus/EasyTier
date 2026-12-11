@@ -189,6 +189,10 @@ mod tests {
         assert_eq!(upgrader.supports_scheme("wg"), cfg!(feature = "wireguard"));
         assert_eq!(upgrader.supports_scheme("quic"), cfg!(feature = "quic"));
         assert_eq!(
+            upgrader.supports_scheme("tls-stealth"),
+            cfg!(feature = "tls-stealth")
+        );
+        assert_eq!(
             upgrader.supports_scheme("faketcp"),
             cfg!(feature = "faketcp")
         );
@@ -206,6 +210,14 @@ mod tests {
             cfg!(feature = "websocket").then_some(std::num::NonZeroUsize::MIN)
         );
         assert_eq!(
+            server_external.supports_scheme("tls-stealth"),
+            cfg!(feature = "tls-stealth")
+        );
+        assert_eq!(
+            server_external.max_pending_tcp_upgrades("tls-stealth"),
+            cfg!(feature = "tls-stealth").then_some(std::num::NonZeroUsize::new(64).unwrap())
+        );
+        assert_eq!(
             server_external.supports_scheme("wg"),
             cfg!(feature = "wireguard")
         );
@@ -220,8 +232,69 @@ mod tests {
         assert!(server.supports_scheme("ring"));
         assert_eq!(server.supports_scheme("unix"), cfg!(unix));
         assert_eq!(server.supports_scheme("ws"), cfg!(feature = "websocket"));
+        assert_eq!(
+            server.supports_scheme("tls-stealth"),
+            cfg!(feature = "tls-stealth")
+        );
         assert_eq!(server.supports_scheme("wg"), cfg!(feature = "wireguard"));
         assert_eq!(server.supports_scheme("quic"), cfg!(feature = "quic"));
+    }
+
+    #[cfg(feature = "tls-stealth")]
+    #[tokio::test]
+    async fn runtime_tls_stealth_seam_a_upgraders_roundtrip_and_limits() {
+        use easytier_core::packet::ZCPacket;
+        use futures::{SinkExt, StreamExt};
+
+        crate::utils::init_crypto_provider();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url: url::Url = format!("tls-stealth://{addr}").parse().unwrap();
+        let global_ctx = get_mock_global_ctx();
+        let server = runtime_server_protocol_upgrader(global_ctx.clone());
+        let client = runtime_client_protocol_upgrader(global_ctx);
+
+        assert_eq!(
+            client.connect_timeout("tls-stealth"),
+            Some(crate::tunnel::tls_stealth::TLS_STEALTH_CONNECT_TIMEOUT)
+        );
+        assert_eq!(
+            server.max_pending_tcp_upgrades("tls-stealth"),
+            Some(std::num::NonZeroUsize::new(64).unwrap())
+        );
+
+        let server_url = url.clone();
+        let server_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let ServerProtocolUpgrade::Tunnel(tunnel) = server
+                .upgrade_tcp(RuntimeTcpSocket::new(socket), server_url)
+                .await
+                .unwrap()
+            else {
+                panic!("tls-stealth must upgrade directly to a tunnel");
+            };
+            crate::tunnel::common::tests::_tunnel_echo_server(tunnel, true).await;
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let tunnel = client
+                .upgrade_client(ConnectedTransport::Tcp(RuntimeTcpSocket::new(socket)), url)
+                .await
+                .unwrap();
+            let (mut recv, mut send) = tunnel.split();
+            send.send(ZCPacket::new_with_payload(b"runtime tls-stealth seam"))
+                .await
+                .unwrap();
+            let packet = recv.next().await.unwrap().unwrap();
+            assert_eq!(packet.payload(), b"runtime tls-stealth seam".as_slice());
+            send.close().await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(feature = "websocket")]

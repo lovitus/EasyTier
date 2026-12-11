@@ -17,7 +17,7 @@ mod credential_tests;
 #[cfg(feature = "upnp")]
 mod upnp_test;
 
-#[cfg(feature = "quic")]
+#[cfg(any(feature = "quic", feature = "tls-stealth"))]
 mod stealth_auto_mesh;
 
 #[cfg(all(feature = "smoltcp", feature = "socks5", feature = "quic"))]

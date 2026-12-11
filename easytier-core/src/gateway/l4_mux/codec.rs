@@ -7,7 +7,8 @@ use crate::packet::{PacketType, ZCPacket, ZCPacketType};
 
 pub const L4_MUX_HEADER_LEN: usize = 16;
 pub const L4_MUX_VERSION: u8 = 1;
-pub const L4_MUX_MAX_DATA_CHUNK: usize = 16_384;
+pub const L4_MUX_MAX_DATA_CHUNK: usize = 16_256;
+pub const L4_MUX_MAX_RX_DATA_CHUNK: usize = 16_384;
 pub const L4_MUX_UDP_MAX_PAYLOAD: usize = 1_340;
 pub const L4_MUX_UDP_MAX_DATAGRAM: usize = 65_507;
 pub const L4_MUX_UDP_FRAG_HEADER_LEN: usize = 4;
@@ -573,7 +574,7 @@ impl L4MuxTcpFrame {
                 }))
             }
             Some(L4MuxMsgType::Data) => {
-                if payload.len() > L4_MUX_MAX_DATA_CHUNK {
+                if payload.len() > L4_MUX_MAX_RX_DATA_CHUNK {
                     return Err(L4MuxCodecError::DataChunkTooLarge(payload.len()));
                 }
                 Ok(Self::Data(L4MuxData {
@@ -1059,6 +1060,78 @@ mod tests {
         assert!(matches!(
             oversized.encode_to_bytes(),
             Err(L4MuxCodecError::DataChunkTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn max_data_chunk_fits_single_tls13_plaintext_record_with_all_headers() {
+        assert_eq!(L4_MUX_MAX_DATA_CHUNK, 16_256);
+        let max_1x_aead_record = L4_MUX_MAX_DATA_CHUNK
+            + L4_MUX_HEADER_LEN
+            + crate::packet::PEER_MANAGER_HEADER_SIZE
+            + crate::packet::TCP_TUNNEL_HEADER_SIZE;
+        assert!(max_1x_aead_record <= 16_384);
+
+        let standard_aead_tail_bytes = 28;
+        let max_2x_aead_record = max_1x_aead_record + standard_aead_tail_bytes;
+        assert!(max_2x_aead_record <= 16_384);
+    }
+
+    #[test]
+    fn legacy_v4_0_0_4_rx_16384_data_chunk_decodes_while_tx_caps_at_16256() {
+        assert_eq!(L4_MUX_MAX_RX_DATA_CHUNK, 16_384);
+
+        let oversized_tx = L4MuxTcpFrame::Data(L4MuxData {
+            stream_id: 7,
+            from_responder: false,
+            window_delta: 0,
+            payload: Bytes::from(vec![0xCD; L4_MUX_MAX_DATA_CHUNK + 1]),
+        });
+        assert!(matches!(
+            oversized_tx.encode_to_bytes(),
+            Err(L4MuxCodecError::DataChunkTooLarge(16_257))
+        ));
+
+        let mut legacy_wire = BytesMut::with_capacity(L4_MUX_HEADER_LEN + L4_MUX_MAX_RX_DATA_CHUNK);
+        L4MuxHeader {
+            version: L4_MUX_VERSION,
+            msg_type: L4MuxMsgType::Data as u8,
+            flags: L4_MUX_FLAG_FROM_RESPONDER,
+            stream_id: 7,
+            window_delta_or_err_or_epoch: 1024,
+            payload_len: L4_MUX_MAX_RX_DATA_CHUNK as u16,
+            reserved_or_port: 0,
+        }
+        .encode_into(&mut legacy_wire);
+        legacy_wire.extend_from_slice(&vec![0xEF; L4_MUX_MAX_RX_DATA_CHUNK]);
+
+        let decoded = L4MuxTcpFrame::decode_bytes(legacy_wire.freeze()).unwrap();
+        match decoded {
+            L4MuxTcpFrame::Data(data) => {
+                assert_eq!(data.stream_id, 7);
+                assert!(data.from_responder);
+                assert_eq!(data.window_delta, 1024);
+                assert_eq!(data.payload.len(), 16_384);
+            }
+            other => panic!("expected L4MuxTcpFrame::Data, got {other:?}"),
+        }
+
+        let mut too_large_rx =
+            BytesMut::with_capacity(L4_MUX_HEADER_LEN + L4_MUX_MAX_RX_DATA_CHUNK + 1);
+        L4MuxHeader {
+            version: L4_MUX_VERSION,
+            msg_type: L4MuxMsgType::Data as u8,
+            flags: 0,
+            stream_id: 7,
+            window_delta_or_err_or_epoch: 0,
+            payload_len: (L4_MUX_MAX_RX_DATA_CHUNK + 1) as u16,
+            reserved_or_port: 0,
+        }
+        .encode_into(&mut too_large_rx);
+        too_large_rx.extend_from_slice(&vec![0xEF; L4_MUX_MAX_RX_DATA_CHUNK + 1]);
+        assert!(matches!(
+            L4MuxTcpFrame::decode_bytes(too_large_rx.freeze()),
+            Err(L4MuxCodecError::DataChunkTooLarge(16_385))
         ));
     }
 }

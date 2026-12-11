@@ -502,7 +502,7 @@ mod tests {
         for scheme in ["udp", "wg", "quic", "quic-hy2"] {
             assert!(protocol_uses_udp(scheme));
         }
-        for scheme in ["tcp", "ws", "wss", "faketcp"] {
+        for scheme in ["tcp", "ws", "wss", "faketcp", "tls-stealth"] {
             assert!(!protocol_uses_udp(scheme));
         }
     }

@@ -89,11 +89,16 @@ pub(crate) fn compact_runtime_core_host_config() -> CoreInstanceHostConfig {
     config.tcp_hole_punching_enabled = false;
     config.l4_mux_enabled = false;
     config.ignore_unsupported_config = true;
-    config.endpoint_protocols = if cfg!(feature = "quic") {
-        vec!["quic-hy2".to_owned(), "tcp".to_owned(), "udp".to_owned()]
-    } else {
-        vec!["tcp".to_owned(), "udp".to_owned()]
-    };
+    let mut protocols = Vec::new();
+    if cfg!(feature = "quic") {
+        protocols.push("quic-hy2".to_owned());
+    }
+    if cfg!(feature = "tls-stealth") {
+        protocols.push("tls-stealth".to_owned());
+    }
+    protocols.push("tcp".to_owned());
+    protocols.push("udp".to_owned());
+    config.endpoint_protocols = protocols;
     config
 }
 

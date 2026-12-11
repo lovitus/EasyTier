@@ -336,6 +336,7 @@ default = [
     "socks5",
     "kcp",
     "quic",
+    "tls-stealth",
     "faketcp",
     "magic-dns",
     "zstd",
@@ -359,6 +360,7 @@ full = [
     "socks5",
     "kcp",
     "quic",
+    "tls-stealth",
     "faketcp",
     "magic-dns",
     "zstd",
@@ -385,6 +387,14 @@ quic = [
     "dep:hmac",
     "dep:sha2",
     "easytier-proto/quic",
+]
+tls-stealth = [
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:rcgen",
+    "dep:blake2",
+    "dep:hmac",
+    "dep:sha2",
 ]
 kcp = ["wrapped-transport", "easytier-core/proxy-packet", "dep:kcp-sys"]
 mimalloc = ["dep:mimalloc"]

@@ -14,6 +14,7 @@ pub fn init_crypto_provider() {
     #[cfg(any(
         feature = "endpoint-discovery",
         feature = "quic",
+        feature = "tls-stealth",
         feature = "websocket"
     ))]
     {

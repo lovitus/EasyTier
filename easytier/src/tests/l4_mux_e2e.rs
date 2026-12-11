@@ -1284,6 +1284,9 @@ async fn l4_mux_socks5_transfer_succeeds_over_tcp_ws_quic_and_quic_hy2() {
     let (tcp_echo_port, tcp_echo_task) = spawn_tcp_echo_server().await;
 
     let mut schemes = vec!["tcp", "quic", "quic-hy2"];
+    if cfg!(feature = "tls-stealth") {
+        schemes.push("tls-stealth");
+    }
     if cfg!(feature = "websocket") {
         schemes.extend(["ws", "wss"]);
     }
@@ -1291,7 +1294,7 @@ async fn l4_mux_socks5_transfer_succeeds_over_tcp_ws_quic_and_quic_hy2() {
     for scheme in schemes {
         let socks_port = reserve_free_tcp_port().await;
         let socks_addr: SocketAddr = format!("127.0.0.1:{socks_port}").parse().unwrap();
-        let priority = if scheme == "quic-hy2" {
+        let priority = if matches!(scheme, "quic-hy2" | "tls-stealth") {
             "auto"
         } else {
             "compatibility-first"

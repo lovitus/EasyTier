@@ -36,6 +36,21 @@ use crate::peers::{
     route::{ArcRoute, NextHopPolicy},
 };
 
+/// Returns `true` when `version` identifies a legacy EasyTier `v3.0.x` peer whose
+/// `PeerFeatureFlag` protobuf field tag `12` meant `stealth_supported` rather than `l4_mux`.
+pub(crate) fn is_legacy_v3_peer_version(version: &str) -> bool {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    major == 3 && minor == 0
+}
+
 pub struct PeerMap {
     context: ArcPeerContext,
     my_peer_id: PeerId,
@@ -184,10 +199,18 @@ impl PeerMap {
         if peer_id == self.my_peer_id {
             return false;
         }
-        self.get_route_peer_info(peer_id)
-            .await
-            .and_then(|info| info.feature_flag)
-            .is_some_and(|flag| flag.l4_mux)
+        let Some(info) = self.get_route_peer_info(peer_id).await else {
+            return false;
+        };
+        if is_legacy_v3_peer_version(&info.easytier_version) {
+            tracing::debug!(
+                peer_id,
+                easytier_version = %info.easytier_version,
+                "suppressing l4_mux for legacy v3.0.x peer whose PeerFeatureFlag tag 12 means stealth_supported"
+            );
+            return false;
+        }
+        info.feature_flag.is_some_and(|flag| flag.l4_mux)
     }
 
     pub async fn send_msg_directly(&self, msg: ZCPacket, dst_peer_id: PeerId) -> Result<(), Error> {
@@ -698,5 +721,124 @@ mod tests {
     #[test]
     fn sub_millisecond_lan_latency_is_still_reported() {
         assert_eq!(min_measured_latency_us([400]), Some(400));
+    }
+
+    #[test]
+    fn legacy_v3_peer_version_classifier_matches_only_3_0_x() {
+        for v3 in [
+            "3.0.16-4-391c191c",
+            "3.0.12",
+            "3.0.0",
+            "v3.0.16",
+            " V3.0.1+abc ",
+            "3.0",
+        ] {
+            assert!(is_legacy_v3_peer_version(v3), "expected true for {v3}");
+        }
+        for non_v3_0 in [
+            "",
+            "test",
+            "2.7.1",
+            "2.7.1-ci",
+            "3.1.0",
+            "4.0.0-5-abc",
+            "v4.0.0",
+        ] {
+            assert!(
+                !is_legacy_v3_peer_version(non_v3_0),
+                "expected false for {non_v3_0}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_supports_l4_mux_suppresses_legacy_v3_tag_12_and_allows_v4() {
+        use crate::proto::common::PeerFeatureFlag;
+
+        struct VersionedPeerRoute {
+            peers: HashMap<PeerId, RoutePeerInfo>,
+        }
+
+        #[async_trait::async_trait]
+        impl Route for VersionedPeerRoute {
+            async fn open(&self, _interface: RouteInterfaceBox) -> Result<u8, ()> {
+                Ok(0)
+            }
+
+            async fn close(&self) {}
+
+            async fn get_next_hop(&self, _peer_id: PeerId) -> Option<PeerId> {
+                None
+            }
+
+            async fn list_routes(&self) -> Vec<CoreRoute> {
+                Vec::new()
+            }
+
+            async fn list_proxy_cidrs(&self) -> BTreeSet<cidr::Ipv4Cidr> {
+                BTreeSet::new()
+            }
+
+            async fn list_proxy_cidrs_v6(&self) -> BTreeSet<cidr::Ipv6Cidr> {
+                BTreeSet::new()
+            }
+
+            async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
+                self.peers.get(&peer_id).cloned()
+            }
+
+            async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
+                quanta::Instant::now()
+            }
+
+            fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+                Arc::new(Vec::new())
+            }
+        }
+
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = PeerMap::new(sender, context, 1);
+
+        let flag_with_tag12 = PeerFeatureFlag {
+            l4_mux: true,
+            ..Default::default()
+        };
+        let mut route_peers = HashMap::new();
+        route_peers.insert(
+            2,
+            RoutePeerInfo {
+                peer_id: 2,
+                easytier_version: "3.0.16-4-391c191c".to_owned(),
+                feature_flag: Some(flag_with_tag12),
+                ..Default::default()
+            },
+        );
+        route_peers.insert(
+            3,
+            RoutePeerInfo {
+                peer_id: 3,
+                easytier_version: "4.0.0-5-abc".to_owned(),
+                feature_flag: Some(flag_with_tag12),
+                ..Default::default()
+            },
+        );
+        route_peers.insert(
+            4,
+            RoutePeerInfo {
+                peer_id: 4,
+                easytier_version: String::new(),
+                feature_flag: Some(flag_with_tag12),
+                ..Default::default()
+            },
+        );
+        peers
+            .add_route(Arc::new(VersionedPeerRoute { peers: route_peers }))
+            .await;
+
+        assert!(!peers.peer_supports_l4_mux(1).await);
+        assert!(!peers.peer_supports_l4_mux(2).await);
+        assert!(peers.peer_supports_l4_mux(3).await);
+        assert!(peers.peer_supports_l4_mux(4).await);
     }
 }

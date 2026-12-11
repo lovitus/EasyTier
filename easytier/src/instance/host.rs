@@ -69,6 +69,7 @@ fn is_persistable_peer_scheme(scheme: &str) -> bool {
             | "wg"
             | "quic"
             | "quic-hy2"
+            | "tls-stealth"
             | "faketcp"
             | "http"
             | "https"

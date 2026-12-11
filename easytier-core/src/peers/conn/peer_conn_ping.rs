@@ -172,6 +172,7 @@ pub struct PeerConnPinger {
     ctrl_sender: broadcast::Sender<ZCPacket>,
     latency_stats: Arc<WindowLatency>,
     loss_rate_stats: Arc<AtomicU32>,
+    loss_counter: Arc<AtomicU32>,
     throughput_stats: Arc<Throughput>,
     context: ArcPeerContext,
     network_name: String,
@@ -197,6 +198,7 @@ impl PeerConnPinger {
         ctrl_sender: broadcast::Sender<ZCPacket>,
         latency_stats: Arc<WindowLatency>,
         loss_rate_stats: Arc<AtomicU32>,
+        loss_counter: Arc<AtomicU32>,
         throughput_stats: Arc<Throughput>,
         context: ArcPeerContext,
         network_name: String,
@@ -211,6 +213,7 @@ impl PeerConnPinger {
             latency_stats,
             ctrl_sender,
             loss_rate_stats,
+            loss_counter,
             throughput_stats,
             context,
             network_name,
@@ -293,7 +296,8 @@ impl PeerConnPinger {
         // one with 1% precision
         let loss_rate_stats_1 = WindowLatency::new(100);
         // disconnect the connection if lost 5 pingpong consecutively
-        let loss_counter = Arc::new(AtomicU32::new(0));
+        self.loss_counter.store(0, Ordering::Relaxed);
+        let loss_counter = self.loss_counter.clone();
 
         let (trigger_sender, mut trigger_receiver) = tokio::sync::mpsc::channel(1);
         let mut controller_tasks = JoinSet::new();
@@ -374,6 +378,9 @@ impl PeerConnPinger {
                 my_node_id
             );
 
+            self.loss_rate_stats
+                .store((loss_rate_1 * 100.0).round() as u32, Ordering::Relaxed);
+
             if loss_counter.load(Ordering::Relaxed) >= 5 {
                 tracing::warn!(
                     ?ret,
@@ -384,9 +391,6 @@ impl PeerConnPinger {
                 );
                 break;
             }
-
-            self.loss_rate_stats
-                .store((loss_rate_1 * 100.0) as u32, Ordering::Relaxed);
         }
     }
 }
@@ -450,6 +454,7 @@ mod tests {
             sender,
             ctrl_sender.clone(),
             Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
             Arc::new(AtomicU32::new(0)),
             Arc::new(Throughput::new()),
             Arc::new(NoopPeerContext::default()),
@@ -552,6 +557,7 @@ mod tests {
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
             Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
             throughput.clone(),
             Arc::new(NoopPeerContext::default()),
             "test".to_owned(),
@@ -610,6 +616,7 @@ mod tests {
             local_tunnel.get_sink(),
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
             Arc::new(AtomicU32::new(0)),
             Arc::new(Throughput::new()),
             Arc::new(NoopPeerContext::default()),

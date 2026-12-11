@@ -27,7 +27,7 @@ use crate::peers::{
 use crate::{
     config::PeerId,
     connectivity::transport_priority::{
-        SUPERSEDED_DIRECT_CONN_PRUNE_AGE, TransportPriority, is_latency_severely_degraded,
+        SUPERSEDED_DIRECT_CONN_PRUNE_AGE, TransportPriority, is_conn_health_degraded,
     },
     foundation::small_map_shard_amount,
     foundation::time::Instant as TimeInstant,
@@ -82,17 +82,28 @@ fn load_cached_priority(
     cache.load().priority.clone()
 }
 
+fn is_conn_degraded(conn: &PeerConn, min_positive_latency_us: u64) -> bool {
+    is_conn_health_degraded(
+        conn.get_stats().latency_us,
+        min_positive_latency_us,
+        conn.loss_rate_percent(),
+        conn.consecutive_ping_losses(),
+    )
+}
+
 fn conn_selection_key(
     conn: &PeerConn,
     priority: &TransportPriority,
     min_positive_latency_us: u64,
 ) -> (u8, usize, u64) {
     let latency = conn.get_stats().latency_us;
-    priority.conn_selection_key(
+    priority.conn_selection_key_with_health(
         conn.tunnel_scheme(),
         latency,
         conn.is_hole_punched(),
         min_positive_latency_us,
+        conn.loss_rate_percent(),
+        conn.consecutive_ping_losses(),
     )
 }
 
@@ -129,8 +140,7 @@ pub(crate) fn collect_superseded_direct_conns(
             }
             let mature = now.saturating_duration_since(conn.established_at())
                 >= SUPERSEDED_DIRECT_CONN_PRUNE_AGE;
-            let degraded =
-                is_latency_severely_degraded(conn.get_stats().latency_us, min_latency_us);
+            let degraded = is_conn_degraded(conn, min_latency_us);
             (mature && !degraded).then_some(rank)
         })
         .min();
@@ -406,7 +416,7 @@ impl Peer {
             && !conn.is_closed()
             && (self.conns.len() <= 1
                 || priority.ordered_ranks().is_empty()
-                || !is_latency_severely_degraded(conn.get_stats().latency_us, min_latency_us))
+                || !is_conn_degraded(&conn, min_latency_us))
         {
             return Some(conn);
         }
@@ -440,7 +450,7 @@ impl Peer {
             && conn.is_reliable_scheme()
             && (self.conns.len() <= 1
                 || priority.ordered_ranks().is_empty()
-                || !is_latency_severely_degraded(conn.get_stats().latency_us, min_latency_us))
+                || !is_conn_degraded(&conn, min_latency_us))
         {
             return Some(conn);
         }
@@ -607,9 +617,7 @@ impl Peer {
                 if conn.is_closed() || conn.is_hole_punched() {
                     return None;
                 }
-                let degraded =
-                    is_latency_severely_degraded(conn.get_stats().latency_us, min_latency_us);
-                if degraded {
+                if is_conn_degraded(conn, min_latency_us) {
                     return None;
                 }
                 Some(priority.effective_rank(conn.tunnel_scheme()))
@@ -1164,6 +1172,172 @@ mod tests {
                 hy2_established + Duration::from_secs(30),
             )
             .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn lossy_primary_stops_pruning_healthy_tls_stealth_backup_and_fails_over() {
+        let flags = easytier_proto::common::Flags {
+            transport_priority: "quic-hy2,tls-stealth".to_owned(),
+            ..Default::default()
+        };
+        let ctx = Arc::new(NoopPeerContext::default().with_flags(flags));
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender.clone(), ctx.clone());
+
+        let (tls_id, _tls_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender.clone(),
+            "tls-stealth",
+            "tls-stealth://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            40_000,
+        )
+        .await;
+        let (hy2_id, _hy2_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender,
+            "quic-hy2",
+            "quic-hy2://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            25_000,
+        )
+        .await;
+
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), hy2_id);
+        let priority = TransportPriority::parse("quic-hy2,tls-stealth").unwrap();
+        let hy2_established = peer.conns.get(&hy2_id).unwrap().established_at();
+
+        // Low-RTT quic-hy2 (25ms) suffering 10% ping loss must NOT prune healthy tls-stealth
+        // (40ms) and select_conn() must immediately fail over to tls-stealth.
+        peer.conns.get(&hy2_id).unwrap().record_loss_for_test(10, 0);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), tls_id);
+        assert!(
+            collect_superseded_direct_conns(
+                &peer.conns,
+                &priority,
+                hy2_established + SUPERSEDED_DIRECT_CONN_PRUNE_AGE,
+            )
+            .is_empty()
+        );
+
+        // Consecutive ping losses >= 2 (even with 0% historical rate) also trigger failover
+        // and stop pruning.
+        peer.default_conn
+            .store(Some(peer.conns.get(&hy2_id).unwrap().value().clone()));
+        peer.conns.get(&hy2_id).unwrap().record_loss_for_test(0, 2);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), tls_id);
+        assert!(
+            collect_superseded_direct_conns(
+                &peer.conns,
+                &priority,
+                hy2_established + SUPERSEDED_DIRECT_CONN_PRUNE_AGE,
+            )
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_stealth_one_hop_data_uses_1x_aead_and_retains_2x_on_relay_and_empty_secret() {
+        let flags = easytier_proto::common::Flags {
+            transport_priority: "tls-stealth,tcp".to_owned(),
+            ..Default::default()
+        };
+        let identity = crate::config::NetworkIdentity::new(
+            "default".to_owned(),
+            "shared-tls-stealth-secret".to_owned(),
+        );
+        let ctx = Arc::new(NoopPeerContext::new(identity).with_flags(flags));
+        let (sender, mut receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender.clone(), ctx.clone());
+
+        let (tls_id, _tls_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender.clone(),
+            "tls-stealth",
+            "tls-stealth://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            10_000,
+        )
+        .await;
+        assert!(
+            peer.conns
+                .get(&tls_id)
+                .unwrap()
+                .is_transport_authenticated_aead()
+        );
+        assert!(peer.conns.get(&tls_id).unwrap().is_reliable_scheme());
+
+        let cipher = crate::tunnel::encrypt::xor::XorCipher::new(&[0x3c; 16]);
+        let mut one_hop_data = ZCPacket::new_with_payload(b"tls-stealth-1x-aead");
+        one_hop_data.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(
+            peer.try_send_msg_with_encryptor(one_hop_data, Some(&cipher))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (rx_pkt, rx_ingress) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert!(!rx_pkt.peer_manager_header().unwrap().is_encrypted());
+        assert!(rx_ingress.is_transport_authenticated_direct_from(1));
+
+        // Relayed packet retains inner AEAD even over tls-stealth.
+        let mut relayed_data = ZCPacket::new_with_payload(b"tls-stealth-multihop");
+        relayed_data.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        relayed_data
+            .mut_peer_manager_header()
+            .unwrap()
+            .forward_counter = 2;
+        assert!(
+            peer.try_send_msg_with_encryptor(relayed_data, Some(&cipher))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (rx_relayed, _) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert!(rx_relayed.peer_manager_header().unwrap().is_encrypted());
+
+        // Empty network_secret must keep 2x AEAD (never skip inner cipher).
+        let empty_ctx = Arc::new(NoopPeerContext::default());
+        let (empty_tx, _empty_rx) = create_packet_recv_chan();
+        let empty_peer = Peer::new(2, empty_tx.clone(), empty_ctx.clone());
+        let (empty_tls_id, _empty_tls_server) = add_typed_connection(
+            &empty_peer,
+            empty_ctx.clone(),
+            empty_ctx,
+            empty_tx,
+            "tls-stealth",
+            "tls-stealth://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            10_000,
+        )
+        .await;
+        assert!(
+            !empty_peer
+                .conns
+                .get(&empty_tls_id)
+                .unwrap()
+                .is_transport_authenticated_aead()
         );
     }
 
