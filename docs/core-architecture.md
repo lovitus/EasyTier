@@ -113,7 +113,8 @@ The native crate owns:
   option operations;
 - UPnP and NAT-PMP operations;
 - Unix and FakeTCP resources;
-- WebSocket/WSS, QUIC, WireGuard, and KCP concrete engines;
+- WebSocket/WSS, QUIC (`quic://` + `quic-hy2://`), `tls-stealth://`, WireGuard,
+  and KCP concrete engines;
 - native Magic DNS serving and system DNS integration;
 - CLI, web, GUI, FFI, and native management presentation.
 
@@ -241,25 +242,43 @@ Core owns:
 - listener planning, optional/required listener policy, retry, accept
   scheduling, running-listener registry, and orderly shutdown.
 
-Native protocol Adapters own WebSocket/WSS, QUIC, WireGuard, and KCP engines.
-In addition to vanilla `quic://` (`ETQ1`), the native crate provides `quic-hy2://`
-(`easytier/src/tunnel/quic_hy2/`), an HTTP/3-compatible QUIC transport (default
-port offset `+4` -> `11014`, default listener under `auto` / `stealth-first`
-posture) with zero-maintenance deterministic auto-SNI and ephemeral ECDSA P-256
-certificates (plus optional `--stealth-sni` and PEM `--stealth-cert-path` /
-`--stealth-key-path` overrides), TLS 1.3 exporter-bound mutual authentication,
-RFC 9114 active-probe `404` decoy handling, optional zero-allocation 8-byte
-Salamander UDP obfuscation (`-8`-byte MTU/PMTU clamping) with universal GSO
-fallback on `EIO`/`EINVAL`/`EMSGSIZE` across both `h3` and `salamander`, and
-Quinn BBR / storm-safe Brutal congestion control. Core `connectivity/` and
-`peers/` own simplified `TransportPriority` preset/list resolution (`auto`,
-`stealth-first`, `speed-first`, `compatibility-first`, or ordered CSV schemes),
-`TransportPosture` gating (`StealthFirst` vs `Compatibility`), `DirectConnector`
-scheme filtering, and selection hysteresis, as well as the `PeerConn` 1-hop
+Native protocol Adapters own WebSocket/WSS, QUIC, `tls-stealth://`, WireGuard,
+and KCP engines. In addition to vanilla `quic://` (`ETQ1`), the native crate
+provides dual TLS 1.3 stealth transports on default port offset `+4` -> `11014`:
+- `quic-hy2://` (`easytier/src/tunnel/quic_hy2/`), an HTTP/3-compatible QUIC
+  transport (`ALPN = "h3"`) with zero-maintenance deterministic auto-SNI and
+  auto-rotating ephemeral ECDSA P-256 certificates (plus optional `--stealth-sni`
+  and hot-reloaded PEM `--stealth-cert-path` / `--stealth-key-path` overrides),
+  TLS 1.3 exporter-bound mutual authentication (`easytier-quic-hy2-v1`), RFC 9114
+  active-probe `404` decoy handling, optional zero-allocation 8-byte Salamander
+  UDP obfuscation (`-8`-byte MTU/PMTU clamping) with universal GSO fallback on
+  `EIO`/`EINVAL`/`EMSGSIZE` across both `h3` and `salamander`, and Quinn BBR /
+  `hybrid-stream` / storm-safe Brutal congestion control; and
+- `tls-stealth://` (`easytier/src/tunnel/tls_stealth.rs`), a TCP TLS 1.3
+  transport (`ALPN = "h2", "http/1.1"`) sharing deterministic auto-SNI and
+  auto-rotating / hot-reloaded certificates, TLS 1.3 exporter-bound mutual
+  HMAC-SHA256 authentication (`easytier-tls-stealth-v1`, note that L7
+  TLS-terminating CDNs/reverse-proxies in front of `tls-stealth://` are
+  unsupported because TLS termination breaks outer EKM binding), lock-free
+  full-duplex OS `read`/`writev` (`RuntimeTcpSocket::poll_write_vectored`),
+  best-effort Linux tunnel `TCP_CONGESTION = "bbr"`, a two-stage Slowloris-immune
+  pre-auth admission supervisor (`256` cap + high-watermark FIFO silent-waiter
+  eviction), RFC 9113 HTTP/2 (`SETTINGS` + `GOAWAY`/`404`) & RFC 9110 HTTP/1.1
+  (`400`/`404`/`408`) active-probe decoys, and optional Trojan-style transparent
+  bidirectional splicing of unauthenticated probes to a local web server via
+  `--stealth-fallback-addr <host:port>` or `?fallback=<host:port>`.
+
+Core `connectivity/` and `peers/` own simplified `TransportPriority` preset/list
+resolution (`auto` / `stealth-fallback`, `stealth-first`, `speed-first`,
+`compatibility-first`, or ordered CSV schemes), 3-state `TransportPosture` gating
+(`StealthFallback` default `auto`, `StealthFirst` strict `:11014`-only lockdown,
+and `Compatibility` full upstream multi-scheme), `DirectConnector` scheme
+filtering, `400ms` Happy-Eyeballs `quic-hy2` -> `tls-stealth` failover, and
+selection hysteresis + degraded-flow rebinding, as well as the `PeerConn` 1-hop
 `transport_authenticated_aead` policy that skips redundant inner software AEAD
-only on direct 1-hop `Data` frames over mutually secret-authenticated
-`quic-hy2` links while enforcing end-to-end inner encryption on relayed and
-control traffic.
+only on direct 1-hop `Data`, `L4MuxTcp`, and `L4MuxUdp` frames over mutually
+secret-authenticated `quic-hy2` or `tls-stealth` links while enforcing end-to-end
+inner encryption on relayed and control traffic.
 Unix and FakeTCP are socket resources that feed a core protocol upgrader; they
 are not independent owners of EasyTier peer state.
 
@@ -275,11 +294,15 @@ state; it must not advertise or partially activate the unavailable transport.
 `connectivity/` owns:
 
 - manual connection and endpoint discovery policy;
-- `TransportPriority` preset/list resolution, `TransportPosture` gating
-  (`StealthFirst` suppressing `0xdeadbeef` STUN & unmasked hole-punching and
-  filtering `DirectConnector` schemes vs `Compatibility` restoring upstream
-  unmasked discovery/hole-punching), and upgrade hysteresis;
-- direct candidate selection;
+- `TransportPriority` preset/list resolution, 3-state `TransportPosture` gating
+  (`StealthFallback` default `auto` prioritizing `quic-hy2` -> `400ms`
+  Happy-Eyeballs `tls-stealth` while keeping `:11010` TCP/UDP + `0xdeadbeef` STUN
+  + hole-punching enabled; `StealthFirst` suppressing `:11010`, `0xdeadbeef` STUN
+  & unmasked hole-punching and filtering `DirectConnector` schemes; `Compatibility`
+  restoring full upstream unmasked discovery/hole-punching), and upgrade hysteresis;
+- direct candidate selection (including 60s Phase-A stealth cooldown on
+  unreachable `:11014` targets and multi-NIC TCP connect racing before single-winner
+  TLS upgrade);
 - retry, backoff, blacklists, and listener reuse;
 - STUN requests, responses, probing, NAT inference, and published endpoint
   state;

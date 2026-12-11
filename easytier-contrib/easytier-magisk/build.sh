@@ -22,7 +22,7 @@ filename="easytier_magisk_${version}.zip"
 echo "${version}"
 
 if [ ! -f "./easytier-core" ] || [ ! -f "./easytier-cli" ] || [ ! -f "./easytier-web" ]; then
-    wget -O "easytier_last.zip" "https://github.com/EasyTier/EasyTier/releases/download/${version}/easytier-linux-aarch64-${version}.zip"
+    wget -O "easytier_last.zip" "https://github.com/lovitus/EasyTier/releases/download/${version}/easytier-linux-aarch64-${version}.zip"
     unzip -o easytier_last.zip -d ./
     mv ./easytier-linux-aarch64/* ./
     rm -rf ./easytier_last.zip

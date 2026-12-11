@@ -8,7 +8,6 @@ use std::{
     future::Future,
     hash::{Hash as _, Hasher as _},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::Path,
     pin::Pin,
     sync::{
         Arc,
@@ -35,9 +34,7 @@ use futures::{
     Sink, Stream, StreamExt,
     stream::{self, FuturesUnordered, SelectAll},
 };
-use quinn::{
-    Connection, ConnectionError, Endpoint, Incoming, RecvStream, SendStream, default_runtime,
-};
+use quinn::{Connection, ConnectionError, Endpoint, RecvStream, SendStream, default_runtime};
 use rand::seq::SliceRandom as _;
 use tokio::{
     sync::{
@@ -63,11 +60,12 @@ use self::{
         BoundStealthUdpOptions, StealthMode, bind_quinn_stealth_socket, derive_salamander_psk,
     },
     tls::{
-        build_client_config, build_client_quic_crypto, build_server_config,
-        build_server_quic_crypto, client_authenticate_stream0, derive_auth_secret_key,
-        resolve_client_sni, server_authenticate_connection,
+        ALPN_H3, build_client_config, build_client_quic_crypto, build_server_config,
+        client_authenticate_stream0, derive_auth_secret_key, resolve_client_sni,
+        server_authenticate_connection,
     },
 };
+use crate::tunnel::stealth_tls::ServerTlsConfigCache;
 
 pub const QUIC_HY2_SCHEME: &str = "quic-hy2";
 pub const QUIC_HY2_PORT_OFFSET: u16 = 4;
@@ -684,6 +682,64 @@ impl ListenerConnectionCounter for ActiveCountCounter {
     }
 }
 
+struct CachedServerTlsConfig {
+    server_sni: String,
+    cert_path: String,
+    key_path: String,
+    tls_cache: ServerTlsConfigCache,
+    quic_crypto: parking_lot::Mutex<Arc<quinn::crypto::rustls::QuicServerConfig>>,
+}
+
+impl CachedServerTlsConfig {
+    fn new(server_sni: String, cert_path: String, key_path: String) -> anyhow::Result<Self> {
+        let tls_cache = ServerTlsConfigCache::new();
+        let (tls_cfg, _) =
+            tls_cache.get_or_reload(&server_sni, &cert_path, &key_path, &[ALPN_H3.to_vec()])?;
+        let quic_crypto = Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
+                .context("failed to create QuicServerConfig from TLS 1.3 config")?,
+        );
+        Ok(Self {
+            server_sni,
+            cert_path,
+            key_path,
+            tls_cache,
+            quic_crypto: parking_lot::Mutex::new(quic_crypto),
+        })
+    }
+
+    fn current_quic_crypto(
+        &self,
+    ) -> (
+        Arc<quinn::crypto::rustls::QuicServerConfig>,
+        bool, /* reloaded */
+    ) {
+        match self.tls_cache.get_or_reload(
+            &self.server_sni,
+            &self.cert_path,
+            &self.key_path,
+            &[ALPN_H3.to_vec()],
+        ) {
+            Ok((tls_cfg, true)) => {
+                if let Ok(rebuilt) = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg) {
+                    let rebuilt = Arc::new(rebuilt);
+                    *self.quic_crypto.lock() = rebuilt.clone();
+                    return (rebuilt, true);
+                }
+                (self.quic_crypto.lock().clone(), false)
+            }
+            Ok((_, false)) => (self.quic_crypto.lock().clone(), false),
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "quic-hy2 server TLS reload failed; retaining active QuicServerConfig"
+                );
+                (self.quic_crypto.lock().clone(), false)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_accept_loop(
     endpoint: Endpoint,
@@ -694,13 +750,12 @@ async fn run_accept_loop(
     is_ipv6: bool,
     stealth_mode: StealthMode,
     profile: QuicHy2Profile,
-    server_crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
+    server_tls_cache: Arc<CachedServerTlsConfig>,
     active_conns: Arc<AtomicUsize>,
     completed_tx: Sender<Box<dyn Tunnel>>,
 ) {
     let handshakes = Arc::new(Semaphore::new(QUIC_HY2_MAX_CONCURRENT_HANDSHAKES));
     let mut tasks = JoinSet::new();
-    let mut pending_incoming: Option<Incoming> = None;
 
     loop {
         tokio::select! {
@@ -711,23 +766,33 @@ async fn run_accept_loop(
                     break;
                 }
             }
-            incoming = endpoint.accept(), if pending_incoming.is_none() => {
-                match incoming {
-                    Some(inc) => pending_incoming = Some(inc),
-                    None => break,
-                }
-            }
-            permit = handshakes.clone().acquire_owned(), if pending_incoming.is_some() => {
-                let Ok(permit) = permit else {
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else {
                     break;
                 };
-                let incoming = pending_incoming.take().unwrap();
+                let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+                    tracing::debug!(
+                        remote_addr = ?incoming.remote_address(),
+                        "quic-hy2 concurrent handshake cap reached; refusing incoming connection"
+                    );
+                    incoming.refuse();
+                    continue;
+                };
+                let (server_crypto, reloaded) = server_tls_cache.current_quic_crypto();
+                if reloaded {
+                    let default_transport =
+                        build_hy2_transport_config(is_ipv6, None, stealth_mode, profile);
+                    endpoint.set_server_config(Some(build_server_config(
+                        server_crypto.clone(),
+                        default_transport,
+                    )));
+                }
                 let remote_addr = incoming.remote_address();
                 let brutal_state = (server_tx_mbps > 0)
                     .then(|| BrutalSharedState::from_mbps(server_tx_mbps, active_conns.clone()));
                 let per_conn_transport =
                     build_hy2_transport_config(is_ipv6, brutal_state.clone(), stealth_mode, profile);
-                let per_conn_server_cfg = Arc::new(build_server_config(server_crypto.clone(), per_conn_transport));
+                let per_conn_server_cfg = Arc::new(build_server_config(server_crypto, per_conn_transport));
 
                 match incoming.accept_with(per_conn_server_cfg) {
                     Ok(connecting) => {
@@ -892,16 +957,17 @@ impl SocketListener for QuicHy2TunnelListener {
             &self.options.stealth_sni,
             &self.options.network_name,
         );
-        let cert_path = (!self.options.stealth_cert_path.trim().is_empty())
-            .then(|| Path::new(self.options.stealth_cert_path.trim()));
-        let key_path = (!self.options.stealth_key_path.trim().is_empty())
-            .then(|| Path::new(self.options.stealth_key_path.trim()));
-        let server_crypto = build_server_quic_crypto(&server_sni, cert_path, key_path)?;
+        let server_tls_cache = Arc::new(CachedServerTlsConfig::new(
+            server_sni,
+            self.options.stealth_cert_path.clone(),
+            self.options.stealth_key_path.clone(),
+        )?);
+        let (server_crypto, _) = server_tls_cache.current_quic_crypto();
         let tx_mbps = resolve_mbps_param(&self.listen_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.listen_url, "rx_mbps", self.options.quic_rx_mbps);
         let default_transport =
             build_hy2_transport_config(actual_local.is_ipv6(), None, stealth_mode, profile);
-        let server_config = build_server_config(server_crypto.clone(), default_transport);
+        let server_config = build_server_config(server_crypto, default_transport);
 
         let runtime = default_runtime().ok_or_else(|| {
             anyhow::anyhow!("no async runtime available for QuicHy2TunnelListener")
@@ -925,7 +991,7 @@ impl SocketListener for QuicHy2TunnelListener {
             actual_local.is_ipv6(),
             stealth_mode,
             profile,
-            server_crypto,
+            server_tls_cache,
             self.active_conns.clone(),
             completed_tx,
         )));
@@ -2368,5 +2434,90 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_hy2_listener_hot_reloads_renewed_pem_certificate_on_disk() {
+        use std::{io::Write as _, time::SystemTime};
+
+        use rcgen::generate_simple_self_signed;
+        use rustls::pki_types::CertificateDer;
+        use tempfile::NamedTempFile;
+
+        crate::utils::init_crypto_provider();
+        let cert_v1 = generate_simple_self_signed(vec!["hy2-acme.example.net".to_owned()]).unwrap();
+        let cert_v2 = generate_simple_self_signed(vec![
+            "hy2-acme.example.net".to_owned(),
+            "renewed.hy2-acme.example.net".to_owned(),
+        ])
+        .unwrap();
+        let der_v1 = cert_v1.cert.der().as_ref().to_vec();
+        let der_v2 = cert_v2.cert.der().as_ref().to_vec();
+        assert_ne!(der_v1, der_v2);
+
+        let mut cert_file = NamedTempFile::new().unwrap();
+        cert_file.write_all(cert_v1.cert.pem().as_bytes()).unwrap();
+        cert_file.flush().unwrap();
+        let mut key_file = NamedTempFile::new().unwrap();
+        key_file
+            .write_all(cert_v1.signing_key.serialize_pem().as_bytes())
+            .unwrap();
+        key_file.flush().unwrap();
+
+        let mut server_opts = QuicHy2Options::new("hy2-pem-reload", "hy2-pem-secret");
+        server_opts.bind_device = false;
+        server_opts.stealth_sni = "hy2-acme.example.net".to_owned();
+        server_opts.stealth_cert_path = cert_file.path().display().to_string();
+        server_opts.stealth_key_path = key_file.path().display().to_string();
+
+        let mut listener =
+            QuicHy2TunnelListener::new("quic-hy2://127.0.0.1:0".parse().unwrap(), server_opts);
+        listener.listen().await.unwrap();
+        let server_addr: SocketAddr = format!("127.0.0.1:{}", listener.local_url().port().unwrap())
+            .parse()
+            .unwrap();
+
+        let fetch_presented_der = |addr: SocketAddr| async move {
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let transport =
+                build_hy2_transport_config(false, None, StealthMode::H3, QuicHy2Profile::Baseline);
+            let client_cfg = build_client_config(client_crypto, transport);
+            let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            ep.set_default_client_config(client_cfg);
+            let conn = ep
+                .connect(addr, "hy2-acme.example.net")
+                .unwrap()
+                .await
+                .unwrap();
+            let id_any = conn.peer_identity().unwrap();
+            let certs = id_any
+                .downcast_ref::<Vec<CertificateDer<'static>>>()
+                .unwrap();
+            let leaf = certs[0].as_ref().to_vec();
+            conn.close(0u32.into(), b"probe");
+            ep.close(0u32.into(), b"probe");
+            leaf
+        };
+
+        assert_eq!(fetch_presented_der(server_addr).await, der_v1);
+
+        // Renew PEM files on disk and bump mtime so the running listener hot-reloads them.
+        std::fs::write(cert_file.path(), cert_v2.cert.pem().as_bytes()).unwrap();
+        std::fs::write(
+            key_file.path(),
+            cert_v2.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let bumped = SystemTime::now() + Duration::from_secs(10);
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(cert_file.path())
+            .and_then(|f| f.set_modified(bumped));
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(key_file.path())
+            .and_then(|f| f.set_modified(bumped));
+
+        assert_eq!(fetch_presented_der(server_addr).await, der_v2);
     }
 }

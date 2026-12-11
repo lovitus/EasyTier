@@ -1,12 +1,16 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::Context as _;
 use blake2::{Blake2b, digest::consts::U32};
-use chrono::{Datelike as _, Duration as ChronoDuration, Utc};
-use rand::RngCore as _;
+use parking_lot::Mutex;
+use rand::{Rng as _, RngCore as _};
 use rcgen::{
-    CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber,
-    date_time_ymd,
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
+    PKCS_ECDSA_P256_SHA256, SerialNumber, date_time_ymd,
 };
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime, pem::PemObject as _,
@@ -14,6 +18,13 @@ use rustls::pki_types::{
 use sha2::Digest as _;
 
 type Blake2b256 = Blake2b<U32>;
+
+/// Rotate cached ephemeral self-signed P-256 certificates every 30 days (well within their 90-day
+/// X.509 validity window) so long-running daemons never serve an expired leaf certificate.
+pub const EPHEMERAL_CERT_ROTATION_INTERVAL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const EPHEMERAL_NOT_BEFORE_MIN_BACKDATE_SECS: u64 = 2 * 60 * 60;
+const EPHEMERAL_NOT_BEFORE_MAX_BACKDATE_SECS: u64 = 48 * 60 * 60;
+const EPHEMERAL_VALIDITY_SECS: u64 = 90 * 24 * 60 * 60;
 
 /// Deterministically derives a neutral RFC 1035 multi-label DNS hostname from
 /// `network_name` using `BLAKE2b-256("easytier-auto-sni-v1:" || len || network_name)`.
@@ -165,17 +176,29 @@ pub fn generate_ephemeral_p256_cert(
     dn.push(DnType::CommonName, effective_sni);
     params.distinguished_name = dn;
 
+    let mut rng = rand::thread_rng();
     let mut serial = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut serial);
+    rng.fill_bytes(&mut serial);
     serial[0] &= 0x7f;
     serial[0] |= 0x01;
     params.serial_number = Some(SerialNumber::from_slice(&serial));
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
-    let now = Utc::now();
-    let start = now - ChronoDuration::days(7);
-    let end = now + ChronoDuration::days(83);
-    params.not_before = date_time_ymd(start.year(), start.month() as u8, start.day() as u8);
-    params.not_after = date_time_ymd(end.year(), end.month() as u8, end.day() as u8);
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_else(|_| Duration::from_secs(1_700_000_000))
+        .as_secs();
+    let backdate_secs = rng
+        .gen_range(EPHEMERAL_NOT_BEFORE_MIN_BACKDATE_SECS..=EPHEMERAL_NOT_BEFORE_MAX_BACKDATE_SECS);
+    let mut start_unix = now_unix.saturating_sub(backdate_secs);
+    // Avoid deterministic 00:00:00Z midnight timestamps on ephemeral certificates.
+    if start_unix.is_multiple_of(86_400) {
+        start_unix = start_unix.saturating_sub(137);
+    }
+    let end_unix = start_unix + EPHEMERAL_VALIDITY_SECS;
+    let unix_epoch = date_time_ymd(1970, 1, 1);
+    params.not_before = unix_epoch + Duration::from_secs(start_unix);
+    params.not_after = unix_epoch + Duration::from_secs(end_unix);
 
     let cert = params
         .self_signed(&key_pair)
@@ -254,6 +277,163 @@ pub fn build_tls13_server_config(
     Ok(tls_config)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PemMtimeStamp {
+    pub cert_mtime: Option<SystemTime>,
+    pub cert_len: u64,
+    pub key_mtime: Option<SystemTime>,
+    pub key_len: u64,
+}
+
+pub fn read_pem_mtime_stamp(cert_path: &Path, key_path: &Path) -> anyhow::Result<PemMtimeStamp> {
+    let cert_meta = std::fs::metadata(cert_path).with_context(|| {
+        format!(
+            "failed to stat stealth cert PEM file '{}'",
+            cert_path.display()
+        )
+    })?;
+    let key_meta = std::fs::metadata(key_path).with_context(|| {
+        format!(
+            "failed to stat stealth key PEM file '{}'",
+            key_path.display()
+        )
+    })?;
+    Ok(PemMtimeStamp {
+        cert_mtime: cert_meta.modified().ok(),
+        cert_len: cert_meta.len(),
+        key_mtime: key_meta.modified().ok(),
+        key_len: key_meta.len(),
+    })
+}
+
+pub struct CachedServerTlsConfig {
+    sni: String,
+    cert_path: String,
+    key_path: String,
+    alpn_protocols: Vec<Vec<u8>>,
+    loaded_at: Instant,
+    pem_stamp: Option<PemMtimeStamp>,
+    config: Arc<rustls::ServerConfig>,
+}
+
+#[derive(Default)]
+pub struct ServerTlsConfigCache {
+    inner: Mutex<Option<CachedServerTlsConfig>>,
+}
+
+impl ServerTlsConfigCache {
+    pub const fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    pub fn get_or_reload(
+        &self,
+        effective_sni: &str,
+        cert_path: &str,
+        key_path: &str,
+        alpn_protocols: &[Vec<u8>],
+    ) -> anyhow::Result<(Arc<rustls::ServerConfig>, bool)> {
+        self.get_or_reload_at(
+            effective_sni,
+            cert_path,
+            key_path,
+            alpn_protocols,
+            Instant::now(),
+            EPHEMERAL_CERT_ROTATION_INTERVAL,
+        )
+    }
+
+    pub fn get_or_reload_at(
+        &self,
+        effective_sni: &str,
+        cert_path: &str,
+        key_path: &str,
+        alpn_protocols: &[Vec<u8>],
+        now: Instant,
+        rotation_interval: Duration,
+    ) -> anyhow::Result<(Arc<rustls::ServerConfig>, bool)> {
+        let trimmed_cert = cert_path.trim();
+        let trimmed_key = key_path.trim();
+        let (cert_opt, key_opt) = match (trimmed_cert.is_empty(), trimmed_key.is_empty()) {
+            (true, true) => (None, None),
+            (false, false) => (Some(Path::new(trimmed_cert)), Some(Path::new(trimmed_key))),
+            _ => {
+                anyhow::bail!(
+                    "stealth_cert_path and stealth_key_path must both be configured together"
+                )
+            }
+        };
+
+        let current_pem_stamp = match (cert_opt, key_opt) {
+            (Some(c), Some(k)) => Some(read_pem_mtime_stamp(c, k)?),
+            _ => None,
+        };
+
+        let mut guard = self.inner.lock();
+        if let Some(cached) = guard.as_ref()
+            && cached.sni == effective_sni
+            && cached.cert_path == trimmed_cert
+            && cached.key_path == trimmed_key
+            && cached.alpn_protocols == alpn_protocols
+        {
+            let fresh = match (cached.pem_stamp, current_pem_stamp) {
+                (None, None) => {
+                    now.checked_duration_since(cached.loaded_at)
+                        .unwrap_or_default()
+                        < rotation_interval
+                }
+                (Some(prev), Some(curr)) => prev == curr,
+                _ => false,
+            };
+            if fresh {
+                return Ok((cached.config.clone(), false));
+            }
+        }
+
+        let built = match build_tls13_server_config(
+            effective_sni,
+            cert_opt,
+            key_opt,
+            alpn_protocols.to_vec(),
+        ) {
+            Ok(cfg) => Arc::new(cfg),
+            Err(err) => {
+                // If an external ACME renewer updated cert.pem milliseconds before key.pem,
+                // retain the previous working TLS config without updating pem_stamp so the
+                // next handshake retries cleanly once both files settle.
+                if let Some(cached) = guard.as_ref()
+                    && current_pem_stamp.is_some()
+                    && cached.cert_path == trimmed_cert
+                    && cached.key_path == trimmed_key
+                    && cached.alpn_protocols == alpn_protocols
+                {
+                    tracing::warn!(
+                        ?err,
+                        cert_path = trimmed_cert,
+                        key_path = trimmed_key,
+                        "transient failure hot-reloading renewed stealth PEM files; keeping previous active certificate"
+                    );
+                    return Ok((cached.config.clone(), false));
+                }
+                return Err(err);
+            }
+        };
+
+        *guard = Some(CachedServerTlsConfig {
+            sni: effective_sni.to_owned(),
+            cert_path: trimmed_cert.to_owned(),
+            key_path: trimmed_key.to_owned(),
+            alpn_protocols: alpn_protocols.to_vec(),
+            loaded_at: now,
+            pem_stamp: current_pem_stamp,
+            config: built.clone(),
+        });
+        Ok((built, true))
+    }
+}
+
 pub fn build_tls13_client_config(
     alpn_protocols: Vec<Vec<u8>>,
 ) -> anyhow::Result<rustls::ClientConfig> {
@@ -268,4 +448,193 @@ pub fn build_tls13_client_config(
     tls_config.enable_sni = true;
     tls_config.enable_early_data = false;
     Ok(tls_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use rcgen::generate_simple_self_signed;
+    use tempfile::NamedTempFile;
+
+    use super::*;
+
+    /// DER-encoded `id-kp-serverAuth` OID (`1.3.6.1.5.5.7.3.1`).
+    const OID_SERVER_AUTH_DER: [u8; 10] =
+        [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+    fn extract_utctime_fields(der: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i + 2 < der.len() {
+            if der[i] == 0x17
+                && der[i + 1] == 13
+                && i + 15 <= der.len()
+                && let Ok(s) = std::str::from_utf8(&der[i + 2..i + 15])
+                && s.ends_with('Z')
+                && s[..12].bytes().all(|b| b.is_ascii_digit())
+            {
+                out.push(s.to_owned());
+                i += 15;
+                continue;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn ephemeral_p256_cert_has_server_auth_eku_and_jittered_non_midnight_90d_validity() {
+        crate::utils::init_crypto_provider();
+        for _ in 0..8 {
+            let (certs, _key) = generate_ephemeral_p256_cert("edge.example.com").unwrap();
+            assert_eq!(certs.len(), 1);
+            let der = certs[0].as_ref();
+            assert!(
+                der.windows(OID_SERVER_AUTH_DER.len())
+                    .any(|w| w == OID_SERVER_AUTH_DER),
+                "ephemeral cert must contain ExtendedKeyUsage::ServerAuth OID"
+            );
+
+            let times = extract_utctime_fields(der);
+            assert_eq!(
+                times.len(),
+                2,
+                "expected [not_before, not_after] UTCTime in DER, got {times:?}"
+            );
+            let not_before_str = &times[0];
+            let not_after_str = &times[1];
+            // UTCTime format is YYMMDDHHMMSSZ -> HHMMSS is slice [6..12].
+            assert_ne!(
+                &not_before_str[6..12],
+                "000000",
+                "not_before must not sit at deterministic 00:00:00Z midnight: {not_before_str}"
+            );
+            assert_eq!(
+                &not_before_str[6..12],
+                &not_after_str[6..12],
+                "+90d validity should preserve exact non-midnight time-of-day"
+            );
+
+            let parse_utctime = |raw: &str| -> chrono::NaiveDateTime {
+                chrono::NaiveDateTime::parse_from_str(raw, "%y%m%d%H%M%SZ").unwrap()
+            };
+            let nb = parse_utctime(not_before_str);
+            let na = parse_utctime(not_after_str);
+            assert_eq!((na - nb).num_seconds(), EPHEMERAL_VALIDITY_SECS as i64);
+
+            let now = chrono::Utc::now().naive_utc();
+            let backdated_secs = (now - nb).num_seconds();
+            assert!(
+                (7_000..=175_000).contains(&backdated_secs),
+                "not_before backdate {backdated_secs}s outside expected 2..48h window"
+            );
+        }
+    }
+
+    #[test]
+    fn server_tls_config_cache_rotates_ephemeral_after_30_days_and_hot_reloads_pem_mtime() {
+        crate::utils::init_crypto_provider();
+        let cache = ServerTlsConfigCache::new();
+        let alpn = vec![b"h2".to_vec()];
+        let t0 = Instant::now();
+
+        // 1. Ephemeral certificate cache hit within 30 days, auto-rotation at >= 30 days.
+        let (ephem_1, rebuilt_1) = cache
+            .get_or_reload_at(
+                "ephem.example.net",
+                "",
+                "",
+                &alpn,
+                t0,
+                EPHEMERAL_CERT_ROTATION_INTERVAL,
+            )
+            .unwrap();
+        assert!(rebuilt_1);
+
+        let (ephem_2, rebuilt_2) = cache
+            .get_or_reload_at(
+                "ephem.example.net",
+                "",
+                "",
+                &alpn,
+                t0 + Duration::from_secs(29 * 24 * 3600),
+                EPHEMERAL_CERT_ROTATION_INTERVAL,
+            )
+            .unwrap();
+        assert!(!rebuilt_2);
+        assert!(Arc::ptr_eq(&ephem_1, &ephem_2));
+
+        let (ephem_3, rebuilt_3) = cache
+            .get_or_reload_at(
+                "ephem.example.net",
+                "",
+                "",
+                &alpn,
+                t0 + EPHEMERAL_CERT_ROTATION_INTERVAL + Duration::from_secs(1),
+                EPHEMERAL_CERT_ROTATION_INTERVAL,
+            )
+            .unwrap();
+        assert!(rebuilt_3, "ephemeral cert must rotate after 30 days");
+        assert!(!Arc::ptr_eq(&ephem_1, &ephem_3));
+
+        // 2. PEM file mtime hot-reload on renewal.
+        let cert_v1 = generate_simple_self_signed(vec!["acme.example.net".to_owned()]).unwrap();
+        let cert_v2 = generate_simple_self_signed(vec![
+            "acme.example.net".to_owned(),
+            "www.acme.example.net".to_owned(),
+        ])
+        .unwrap();
+
+        let mut cert_file = NamedTempFile::new().unwrap();
+        cert_file.write_all(cert_v1.cert.pem().as_bytes()).unwrap();
+        cert_file.flush().unwrap();
+        let mut key_file = NamedTempFile::new().unwrap();
+        key_file
+            .write_all(cert_v1.signing_key.serialize_pem().as_bytes())
+            .unwrap();
+        key_file.flush().unwrap();
+
+        let cert_path_str = cert_file.path().display().to_string();
+        let key_path_str = key_file.path().display().to_string();
+
+        let (pem_cfg_1, pem_rebuilt_1) = cache
+            .get_or_reload("acme.example.net", &cert_path_str, &key_path_str, &alpn)
+            .unwrap();
+        assert!(pem_rebuilt_1);
+
+        let (pem_cfg_same, pem_rebuilt_same) = cache
+            .get_or_reload("acme.example.net", &cert_path_str, &key_path_str, &alpn)
+            .unwrap();
+        assert!(!pem_rebuilt_same);
+        assert!(Arc::ptr_eq(&pem_cfg_1, &pem_cfg_same));
+
+        // Simulate ACME renewal writing updated cert + key onto the exact same paths.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(cert_file.path(), cert_v2.cert.pem().as_bytes()).unwrap();
+        std::fs::write(
+            key_file.path(),
+            cert_v2.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        // Explicitly bump mtime as well for coarse-granularity filesystems.
+        let bumped = SystemTime::now() + Duration::from_secs(10);
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(cert_file.path())
+            .and_then(|f| f.set_modified(bumped));
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(key_file.path())
+            .and_then(|f| f.set_modified(bumped));
+
+        let (pem_cfg_2, pem_rebuilt_2) = cache
+            .get_or_reload("acme.example.net", &cert_path_str, &key_path_str, &alpn)
+            .unwrap();
+        assert!(
+            pem_rebuilt_2,
+            "PEM cert renewal on disk must trigger hot-reload"
+        );
+        assert!(!Arc::ptr_eq(&pem_cfg_1, &pem_cfg_2));
+    }
 }

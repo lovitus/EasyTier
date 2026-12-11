@@ -28,6 +28,7 @@ use crate::{
     config::PeerId,
     connectivity::transport_priority::{
         SUPERSEDED_DIRECT_CONN_PRUNE_AGE, TransportPriority, is_conn_health_degraded,
+        is_conn_loss_degraded,
     },
     foundation::small_map_shard_amount,
     foundation::time::Instant as TimeInstant,
@@ -463,24 +464,40 @@ impl Peer {
     }
 
     fn select_flow_conn(&self, key: FlowKey) -> Option<ArcPeerConn> {
-        let mut flows = self.flow_bindings.lock();
-        let bucket = flows.bucket(key);
-        if let Some(binding) = flows.buckets.get_mut(&bucket)
-            && binding.last_active.elapsed() < FlowBindings::IDLE_TIMEOUT
-        {
-            let bound = self
-                .conns
-                .get(&binding.conn_id)
-                .map(|conn| conn.value().clone());
-            if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
-                binding.last_active = Instant::now();
-                return Some(conn);
+        let now = Instant::now();
+        let bucket = {
+            let mut flows = self.flow_bindings.lock();
+            let bucket = flows.bucket(key);
+            if let Some(binding) = flows.buckets.get_mut(&bucket)
+                && binding.last_active.elapsed() < FlowBindings::IDLE_TIMEOUT
+            {
+                let bound = self
+                    .conns
+                    .get(&binding.conn_id)
+                    .map(|conn| conn.value().clone());
+                if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
+                    // Preserve active 5-tuple flow affinity on slow-but-lossless links to avoid
+                    // packet reordering under bufferbloat, while immediately migrating off
+                    // tunnels suffering severe ping loss or consecutive missed pongs.
+                    let degraded = self.conns.len() > 1
+                        && is_conn_loss_degraded(
+                            conn.loss_rate_percent(),
+                            conn.consecutive_ping_losses(),
+                        );
+                    if !degraded {
+                        binding.last_active = now;
+                        return Some(conn);
+                    }
+                }
             }
-        }
+            bucket
+        };
         let conn = self.select_conn()?;
         // A collision joins the bucket's active binding rather than evicting an
-        // existing flow. This bounds memory without migrating flows under load.
-        flows.bind(bucket, conn.get_conn_id(), Instant::now());
+        // existing flow, unless the previously bound connection closed or degraded.
+        self.flow_bindings
+            .lock()
+            .bind(bucket, conn.get_conn_id(), Instant::now());
         Some(conn)
     }
 
@@ -1238,6 +1255,99 @@ mod tests {
                 hy2_established + SUPERSEDED_DIRECT_CONN_PRUNE_AGE,
             )
             .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn active_five_tuple_flow_rebinds_off_degraded_primary_tunnel() {
+        let flags = easytier_proto::common::Flags {
+            transport_priority: "quic-hy2,tls-stealth".to_owned(),
+            ..Default::default()
+        };
+        let identity = crate::config::NetworkIdentity::new(
+            "default".to_owned(),
+            "flow-failover-secret".to_owned(),
+        );
+        let ctx = Arc::new(NoopPeerContext::new(identity).with_flags(flags));
+        let (sender, mut receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender.clone(), ctx.clone());
+
+        let (tls_id, tls_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender.clone(),
+            "tls-stealth",
+            "tls-stealth://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            40_000,
+        )
+        .await;
+        let (hy2_id, hy2_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender,
+            "quic-hy2",
+            "quic-hy2://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            25_000,
+        )
+        .await;
+
+        let flow_key = FlowKey {
+            src: "10.144.0.1:52345".parse().unwrap(),
+            dst: "10.144.0.2:443".parse().unwrap(),
+            protocol: 6,
+        };
+
+        // 1. Healthy primary binds the 5-tuple flow bucket to quic-hy2.
+        let mut pkt1 = ZCPacket::new_with_payload(b"flow-pkt-1");
+        pkt1.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        pkt1.flow_key = Some(flow_key);
+        peer.send_msg(pkt1).await.unwrap();
+        let (_, ingress1) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert_eq!(
+            ingress1.peer_connection().unwrap().1,
+            hy2_server.get_conn_id()
+        );
+        assert_eq!(
+            peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
+            hy2_id
+        );
+
+        // 2. When quic-hy2 degrades (loss >= 5% / consecutive ping losses >= 2) without closing,
+        // the active 5-tuple flow immediately migrates and rebinds to healthy tls-stealth.
+        peer.conns.get(&hy2_id).unwrap().record_loss_for_test(20, 2);
+        assert!(!peer.conns.get(&hy2_id).unwrap().is_closed());
+
+        let mut pkt2 = ZCPacket::new_with_payload(b"flow-pkt-2");
+        pkt2.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        pkt2.flow_key = Some(flow_key);
+        peer.send_msg(pkt2).await.unwrap();
+        let (_, ingress2) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert_eq!(
+            ingress2.peer_connection().unwrap().1,
+            tls_server.get_conn_id(),
+            "active 5-tuple flow must fail over off degraded quic-hy2 onto healthy tls-stealth"
+        );
+        assert_eq!(
+            peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
+            tls_id
         );
     }
 

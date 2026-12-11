@@ -182,11 +182,94 @@ pub fn validate_flags(flags: &common_pb::Flags) -> anyhow::Result<()> {
         );
     }
 
+    validate_stealth_fallback_addr(&flags.stealth_fallback_addr)?;
+
     Ok(())
 }
 
-/// Emits high-visibility security/downgrade warnings when stealth-first posture is combined
-/// with an empty `network_secret` or mixed vanilla/stealth listeners.
+/// Validates an optional `<host>:<port>` fallback splice target (`SocketAddr` or
+/// `<hostname>:<port>` with non-empty host containing no whitespace/`/`/`?` and port `1..=65535`).
+pub fn validate_stealth_fallback_addr(raw: &str) -> anyhow::Result<()> {
+    let addr = raw.trim();
+    if addr.is_empty() {
+        return Ok(());
+    }
+    if addr.contains("://")
+        || addr.chars().any(char::is_whitespace)
+        || addr.contains(['/', '?', '#', '@'])
+    {
+        anyhow::bail!(
+            "invalid stealth_fallback_addr '{}'; expected <host>:<port> with port 1..=65535 (no URL scheme, whitespace, '/', or '?')",
+            addr
+        );
+    }
+
+    if let Ok(sock_addr) = addr.parse::<std::net::SocketAddr>() {
+        if sock_addr.port() == 0 {
+            anyhow::bail!(
+                "invalid stealth_fallback_addr '{}'; port must be in 1..=65535",
+                addr
+            );
+        }
+        return Ok(());
+    }
+
+    let (host, port_str) = if let Some(bracketed) = addr.strip_prefix('[') {
+        let Some((host, port_str)) = bracketed.split_once("]:") else {
+            anyhow::bail!(
+                "invalid stealth_fallback_addr '{}'; expected [ipv6]:<port> or <host>:<port>",
+                addr
+            );
+        };
+        if host.contains(['[', ']']) {
+            anyhow::bail!(
+                "invalid stealth_fallback_addr '{}'; malformed bracketed host",
+                addr
+            );
+        }
+        (host, port_str)
+    } else {
+        let Some((host, port_str)) = addr.rsplit_once(':') else {
+            anyhow::bail!(
+                "invalid stealth_fallback_addr '{}'; missing :<port> (expected <host>:<port>)",
+                addr
+            );
+        };
+        if host.contains([':', '[', ']']) {
+            anyhow::bail!(
+                "invalid stealth_fallback_addr '{}'; IPv6 literals must be bracketed as [ipv6]:<port>",
+                addr
+            );
+        }
+        (host, port_str)
+    };
+
+    if host.is_empty() || host.chars().any(char::is_control) {
+        anyhow::bail!(
+            "invalid stealth_fallback_addr '{}'; host must be non-empty",
+            addr
+        );
+    }
+    let Ok(port) = port_str.parse::<u16>() else {
+        anyhow::bail!(
+            "invalid stealth_fallback_addr '{}'; port '{}' is not in 1..=65535",
+            addr,
+            port_str
+        );
+    };
+    if port == 0 {
+        anyhow::bail!(
+            "invalid stealth_fallback_addr '{}'; port must be in 1..=65535",
+            addr
+        );
+    }
+
+    Ok(())
+}
+
+/// Emits high-visibility security/downgrade warnings when `StealthFirst` posture is combined
+/// with unmasked vanilla listeners, or when stealth listeners are active with an empty
+/// `network_secret`.
 pub fn warn_stealth_posture_hazards(
     flags: &common_pb::Flags,
     listeners: &[Url],
@@ -195,9 +278,6 @@ pub fn warn_stealth_posture_hazards(
     let priority = crate::connectivity::transport_priority::TransportPriority::parse_or_default(
         &flags.transport_priority,
     );
-    if !priority.is_stealth_first() {
-        return;
-    }
 
     let has_stealth = listeners
         .iter()
@@ -209,18 +289,19 @@ pub fn warn_stealth_posture_hazards(
             && !scheme.eq_ignore_ascii_case("unix")
     });
 
-    if has_unmasked {
+    if priority.is_stealth_first() && has_unmasked {
         tracing::warn!(
             target: "easytier::config",
             has_stealth,
-            "stealth-first posture is active while unmasked vanilla listeners are configured; active probes on non-stealth ports can reveal EasyTier signatures unless --transport-priority stealth-fallback or compatibility-first is selected"
+            "stealth-first posture is active while unmasked vanilla listeners are configured; active probes on non-stealth ports can reveal EasyTier signatures unless --transport-priority auto, stealth-fallback, or compatibility-first is selected"
         );
     }
 
-    if !listeners.is_empty() && network_secret.map(str::trim).unwrap_or("").is_empty() {
+    if has_stealth && network_secret.map(str::trim).unwrap_or("").is_empty() {
         tracing::warn!(
             target: "easytier::config",
-            "stealth-first posture is active with an empty network_secret; anyone who knows network_name can authenticate to stealth endpoints"
+            posture = ?priority.posture(),
+            "stealth listeners are active with an empty network_secret; anyone who knows network_name can authenticate to stealth endpoints"
         );
     }
 }
@@ -981,6 +1062,51 @@ mod tests {
                 "expected invalid quic_hy2_profile '{invalid_profile}'"
             );
         }
+
+        for valid_fallback in [
+            "",
+            "   ",
+            "127.0.0.1:8080",
+            " 127.0.0.1:443 ",
+            "[::1]:8080",
+            "[2001:db8::1]:8443",
+            "localhost:8080",
+            "nginx.example.com:80",
+        ] {
+            let f = common_pb::Flags {
+                stealth_fallback_addr: valid_fallback.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                validate_flags(&f).is_ok(),
+                "expected valid stealth_fallback_addr '{valid_fallback}'"
+            );
+        }
+
+        for invalid_fallback in [
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "[::1]",
+            "2001:db8::1:8080",
+            "http://127.0.0.1:8080",
+            "https://example.com:443",
+            "bad host:80",
+            "127.0.0.1:8080/path",
+            "127.0.0.1:8080?x=1",
+            ":8080",
+            "localhost:65536",
+            "localhost:abc",
+        ] {
+            let f = common_pb::Flags {
+                stealth_fallback_addr: invalid_fallback.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                validate_flags(&f).is_err(),
+                "expected invalid stealth_fallback_addr '{invalid_fallback}'"
+            );
+        }
     }
 
     #[test]
@@ -1019,7 +1145,15 @@ mod tests {
             fn exit(&self, _span: &tracing::span::Id) {}
         }
 
-        let flags = common_pb::Flags::default();
+        let default_auto_flags = common_pb::Flags::default();
+        let stealth_first_flags = common_pb::Flags {
+            transport_priority: "stealth-first".to_owned(),
+            ..Default::default()
+        };
+        let fallback_flags = common_pb::Flags {
+            transport_priority: "stealth-fallback".to_owned(),
+            ..Default::default()
+        };
         let ring_and_unix = vec![
             "ring://00000000-0000-0000-0000-000000000001"
                 .parse()
@@ -1028,31 +1162,55 @@ mod tests {
             "quic-hy2://0.0.0.0:11014".parse().unwrap(),
             "tls-stealth://0.0.0.0:11014".parse().unwrap(),
         ];
+        let default_four_listeners = vec![
+            "quic-hy2://0.0.0.0:11014".parse().unwrap(),
+            "tls-stealth://0.0.0.0:11014".parse().unwrap(),
+            "tcp://0.0.0.0:11010".parse().unwrap(),
+            "udp://0.0.0.0:11010".parse().unwrap(),
+        ];
         let warns = Arc::new(AtomicUsize::new(0));
         let dispatch = tracing::Dispatch::new(CountWarnSubscriber(warns.clone()));
+
+        // StealthFirst with ring + unix + stealth and non-empty secret -> 0 warnings.
         tracing::dispatcher::with_default(&dispatch, || {
-            warn_stealth_posture_hazards(&flags, &ring_and_unix, Some("secret"));
+            warn_stealth_posture_hazards(&stealth_first_flags, &ring_and_unix, Some("secret"));
         });
         assert_eq!(warns.load(Ordering::Relaxed), 0);
 
-        let fallback_flags = common_pb::Flags {
-            transport_priority: "stealth-fallback".to_owned(),
-            ..Default::default()
-        };
-        let with_tcp = vec![
+        // Default auto (StealthFallback) with 4 listeners (:11014 + :11010) and secret -> 0 false-positive warnings.
+        tracing::dispatcher::with_default(&dispatch, || {
+            warn_stealth_posture_hazards(
+                &default_auto_flags,
+                &default_four_listeners,
+                Some("secret"),
+            );
+            warn_stealth_posture_hazards(&fallback_flags, &default_four_listeners, Some("secret"));
+        });
+        assert_eq!(warns.load(Ordering::Relaxed), 0);
+
+        // Vanilla-only listeners under StealthFallback with empty secret -> 0 warnings.
+        let with_tcp_only = vec![
             "ring://00000000-0000-0000-0000-000000000001"
                 .parse()
                 .unwrap(),
             "tcp://0.0.0.0:11010".parse().unwrap(),
         ];
         tracing::dispatcher::with_default(&dispatch, || {
-            warn_stealth_posture_hazards(&fallback_flags, &with_tcp, Some(""));
+            warn_stealth_posture_hazards(&default_auto_flags, &with_tcp_only, Some(""));
+            warn_stealth_posture_hazards(&fallback_flags, &with_tcp_only, Some(""));
         });
         assert_eq!(warns.load(Ordering::Relaxed), 0);
 
+        // Stealth listeners with empty network_secret MUST warn under auto / stealth-fallback / stealth-first.
         tracing::dispatcher::with_default(&dispatch, || {
-            warn_stealth_posture_hazards(&flags, &with_tcp, Some("secret"));
+            warn_stealth_posture_hazards(&default_auto_flags, &default_four_listeners, Some(""));
         });
         assert_eq!(warns.load(Ordering::Relaxed), 1);
+
+        // Unmasked listeners under StealthFirst MUST warn even with non-empty secret.
+        tracing::dispatcher::with_default(&dispatch, || {
+            warn_stealth_posture_hazards(&stealth_first_flags, &with_tcp_only, Some("secret"));
+        });
+        assert_eq!(warns.load(Ordering::Relaxed), 2);
     }
 }

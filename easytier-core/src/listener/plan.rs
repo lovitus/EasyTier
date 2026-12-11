@@ -623,7 +623,7 @@ mod tests {
             enable_ipv6: false,
             socket_context: SocketContext::default(),
         };
-        let stealth = TransportPriority::auto();
+        let stealth = TransportPriority::stealth_first();
         let stealth_plan = prepare_listener_plan_with_posture::<(), ()>(
             Some(&udp_cfg),
             self_id,
@@ -636,6 +636,23 @@ mod tests {
             TransportListenerConfig::Udp { request, .. } => {
                 assert!(!request.enable_stun_responder);
                 assert!(!request.enable_v4_hole_punch);
+            }
+            other => panic!("expected udp transport config, got {other:?}"),
+        }
+
+        let auto_default = TransportPriority::auto();
+        let auto_plan = prepare_listener_plan_with_posture::<(), ()>(
+            Some(&udp_cfg),
+            self_id,
+            None,
+            None,
+            Some(&auto_default),
+        )
+        .unwrap();
+        match &auto_plan.transports[1] {
+            TransportListenerConfig::Udp { request, .. } => {
+                assert!(request.enable_stun_responder);
+                assert!(request.enable_v4_hole_punch);
             }
             other => panic!("expected udp transport config, got {other:?}"),
         }

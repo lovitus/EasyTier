@@ -29,7 +29,7 @@ HELP() {
   echo "  ./install.sh install /opt/easytier"
   echo "  ./install.sh install --skip-folder-verify"
   echo "  ./install.sh install --no-gh-proxy"
-  echo "  ./install.sh install --gh-proxy https://your-proxy.com/"
+  echo "  ./install.sh install --gh-proxy https://ghproxy.example.com/"
   echo "  ./install.sh install --repo EasyTier/EasyTier"
   echo "  ./install.sh update"
   echo "  ./install.sh uninstall"
@@ -258,12 +258,15 @@ INIT() {
     exit 1
   fi
 
-  # Create default v4 stealth-first config (edit network_name, network_secret, and [[peer]] before production use)
+  # Create default v4 auto (StealthFallback) config (edit network_name, network_secret, and [[peer]] before production use)
   cat >$INSTALL_PATH/config/default.conf <<EOF
 instance_name = "default"
 dhcp = true
 listeners = [
     "quic-hy2://0.0.0.0:11014",
+    "tls-stealth://0.0.0.0:11014",
+    "tcp://0.0.0.0:11010",
+    "udp://0.0.0.0:11010",
 ]
 exit_nodes = []
 rpc_portal = "127.0.0.1:15888"
@@ -271,14 +274,22 @@ rpc_portal = "127.0.0.1:15888"
 # Add one or more peers to join your mesh, e.g.:
 # [[peer]]
 # uri = "quic-hy2://203.0.113.10:11014"
+# [[peer]]
+# uri = "tls-stealth://203.0.113.10:11014"
 
 [network_identity]
 network_name = "default"
 network_secret = "change-me-strong-secret"
 
 [flags]
+# Default "auto" (StealthFallback): prioritizes quic-hy2 (11014/UDP) -> 400ms Happy-Eyeballs
+# tls-stealth (11014/TCP), while keeping tcp/udp (11010/TCP+UDP) + STUN/hole-punching active.
+# For strict :11014-only stealth lockdown (--transport-priority stealth-first), set
+# transport_priority = "stealth-first" and keep only the :11014 listeners above.
 transport_priority = "auto"
 stealth_mode = "h3"
+# Optional Trojan-style splice of unauthenticated tls-stealth probes (--stealth-fallback-addr <host:port>):
+# stealth_fallback_addr = "127.0.0.1:8080"
 dev_name = ""
 enable_encryption = true
 enable_ipv6 = true
@@ -365,7 +376,8 @@ EOF
 SUCCESS() {
   clear
   echo " Install EasyTier successfully!"
-  echo -e "\r\nDefault Port: ${GREEN_COLOR}11014/UDP (quic-hy2 stealth-first)${RES}, Notice allowing in firewall!\r\n"
+  echo -e "\r\nDefault Ports (auto / StealthFallback): ${GREEN_COLOR}11014/UDP+TCP (quic-hy2 + tls-stealth) and 11010/UDP+TCP (legacy fallback/STUN)${RES}, Notice allowing in firewall!"
+  echo -e "Strict Stealth Lockdown (--transport-priority stealth-first): ${GREEN_COLOR}11014/UDP+TCP only${RES} (optional --stealth-fallback-addr 127.0.0.1:8080)\r\n"
   echo -e "Default Config: ${GREEN_COLOR}${INSTALL_PATH}/config/default.conf${RES} (change network_name, network_secret, and add [[peer]]!)\r\n"
 
   echo -e "Now EasyTier supports multiple config files. You can create config files in the ${GREEN_COLOR}${INSTALL_PATH}/config/${RES} folder"

@@ -715,81 +715,121 @@ async fn test_e2e_l4_mux_secure_mode_and_aead_skip() {
     let (tcp_echo_port, tcp_echo_task) = spawn_tcp_echo_server().await;
     let (udp_echo_port, udp_echo_task) = spawn_udp_echo_server().await;
 
-    // Part A: 2-node 1-hop quic-hy2 (et-tls-auth-v1) WITHOUT Noise --secure-mode.
-    let socks_plain_port = reserve_free_tcp_port().await;
-    let socks_plain_addr: SocketAddr = format!("127.0.0.1:{socks_plain_port}").parse().unwrap();
+    // Part A: 2-node 1-hop stealth (`quic-hy2` and `tls-stealth`, `et-tls-auth-v1`) WITHOUT Noise --secure-mode.
+    let mut stealth_schemes = vec!["quic-hy2"];
+    if cfg!(feature = "tls-stealth") {
+        stealth_schemes.push("tls-stealth");
+    }
+    let mut buf = [0u8; 2048];
+    for scheme in stealth_schemes {
+        let socks_plain_port = reserve_free_tcp_port().await;
+        let socks_plain_addr: SocketAddr = format!("127.0.0.1:{socks_plain_port}").parse().unwrap();
+        let net_name = format!("l4-mux-aead-skip-{scheme}");
 
-    let plain_a = start_no_tun_node(
-        process_runtime.clone(),
-        build_no_tun_toml(
-            "plain-a",
-            "l4-mux-aead-skip",
-            "aead-skip-secret",
-            "198.18.30.1/24",
-            Vec::new(),
-            |cfg, _| {
-                cfg.set_socks5_portal(Some(
-                    format!("socks5://{socks_plain_addr}").parse().unwrap(),
-                ));
+        let plain_a = start_no_tun_node(
+            process_runtime.clone(),
+            build_no_tun_toml(
+                &format!("plain-a-{scheme}"),
+                &net_name,
+                "aead-skip-secret",
+                "198.18.30.1/24",
+                Vec::new(),
+                |cfg, _| {
+                    cfg.set_socks5_portal(Some(
+                        format!("socks5://{socks_plain_addr}").parse().unwrap(),
+                    ));
+                },
+            ),
+            true,
+        )
+        .await;
+        let plain_b = start_no_tun_node(
+            process_runtime.clone(),
+            build_no_tun_toml(
+                &format!("plain-b-{scheme}"),
+                &net_name,
+                "aead-skip-secret",
+                "198.18.30.2/24",
+                vec![format!("{scheme}://127.0.0.1:0").parse().unwrap()],
+                |_, _| {},
+            ),
+            true,
+        )
+        .await;
+
+        let plain_b_url = plain_b
+            .instance
+            .running_listeners()
+            .into_iter()
+            .find(|u| u.scheme() == scheme)
+            .unwrap();
+        plain_a.instance.add_connector(plain_b_url).unwrap();
+        let target_peer_id = plain_b.peer_id();
+        wait_for_condition_named(
+            || async {
+                let has_direct = plain_a
+                    .instance
+                    .peer_snapshots()
+                    .await
+                    .into_iter()
+                    .any(|p| {
+                        p.peer_id == target_peer_id
+                            && p.conns.iter().any(|c| {
+                                c.tunnel.as_ref().is_some_and(|t| t.tunnel_type == scheme)
+                                    && c.features.iter().any(|f| f == "et-tls-auth-v1")
+                            })
+                    });
+                let has_route = plain_a
+                    .instance
+                    .route_snapshots()
+                    .await
+                    .into_iter()
+                    .any(|r| {
+                        r.peer_id == target_peer_id
+                            && r.cost == 1
+                            && r.feature_flag.as_ref().is_some_and(|f| f.l4_mux)
+                    });
+                has_direct && has_route
             },
-        ),
-        true,
-    )
-    .await;
-    let plain_b = start_no_tun_node(
-        process_runtime.clone(),
-        build_no_tun_toml(
-            "plain-b",
-            "l4-mux-aead-skip",
-            "aead-skip-secret",
-            "198.18.30.2/24",
-            vec!["quic-hy2://127.0.0.1:0".parse().unwrap()],
-            |_, _| {},
-        ),
-        true,
-    )
-    .await;
+            Duration::from_secs(15),
+            &format!("direct {scheme} et-tls-auth-v1 L4Mux route"),
+        )
+        .await;
 
-    plain_a
-        .instance
-        .add_connector(plain_b.first_quic_hy2_listener())
-        .unwrap();
-    wait_direct_quic_hy2_route(&plain_a, plain_b.peer_id(), Some(true)).await;
-
-    let mut plain_tcp = socks5_connect(
-        socks_plain_addr,
-        format!("198.18.30.2:{tcp_echo_port}").parse().unwrap(),
-    )
-    .await
-    .unwrap();
-    plain_tcp.write_all(b"aead-skip-1hop-tcp").await.unwrap();
-    plain_tcp.shutdown().await.unwrap();
-    let mut plain_reply = Vec::new();
-    plain_tcp.read_to_end(&mut plain_reply).await.unwrap();
-    assert_eq!(plain_reply, b"aead-skip-1hop-tcp");
-
-    let (ctrl_p, relay_p) = socks5_udp_associate(socks_plain_addr).await;
-    let udp_p = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let dst_plain_udp: SocketAddr = format!("198.18.30.2:{udp_echo_port}").parse().unwrap();
-    udp_p
-        .send_to(
-            &encode_socks5_udp_packet(dst_plain_udp, b"aead-skip-1hop-udp"),
-            relay_p,
+        let mut plain_tcp = socks5_connect(
+            socks_plain_addr,
+            format!("198.18.30.2:{tcp_echo_port}").parse().unwrap(),
         )
         .await
         .unwrap();
-    let mut buf = [0u8; 2048];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(10), udp_p.recv_from(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(decode_socks5_udp_packet(&buf[..n]).1, b"aead-skip-1hop-udp");
-    drop(ctrl_p);
+        plain_tcp.write_all(b"aead-skip-1hop-tcp").await.unwrap();
+        plain_tcp.shutdown().await.unwrap();
+        let mut plain_reply = Vec::new();
+        plain_tcp.read_to_end(&mut plain_reply).await.unwrap();
+        assert_eq!(plain_reply, b"aead-skip-1hop-tcp");
 
-    assert!(plain_a.instance.l4_mux_metrics().streams_opened >= 1);
-    assert!(plain_a.instance.l4_mux_metrics().udp_tx_packets >= 1);
-    plain_b.stop().await;
-    plain_a.stop().await;
+        let (ctrl_p, relay_p) = socks5_udp_associate(socks_plain_addr).await;
+        let udp_p = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst_plain_udp: SocketAddr = format!("198.18.30.2:{udp_echo_port}").parse().unwrap();
+        udp_p
+            .send_to(
+                &encode_socks5_udp_packet(dst_plain_udp, b"aead-skip-1hop-udp"),
+                relay_p,
+            )
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(10), udp_p.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decode_socks5_udp_packet(&buf[..n]).1, b"aead-skip-1hop-udp");
+        drop(ctrl_p);
+
+        assert!(plain_a.instance.l4_mux_metrics().streams_opened >= 1);
+        assert!(plain_a.instance.l4_mux_metrics().udp_tx_packets >= 1);
+        plain_b.stop().await;
+        plain_a.stop().await;
+    }
 
     // Part B: 3-node mesh WITH Noise --secure-mode:
     //   sec_a (no listeners) -> sec_b (hub, quic-hy2) <- sec_c (no listeners)

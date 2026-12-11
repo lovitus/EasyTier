@@ -10,7 +10,7 @@ initial_nodes_help: |
   • 留空 = 节点独立启动，等别人来连，或你后续手动连。
   • 无论直接还是间接连通（通过其他节点搭桥），都能组网互通。
   初始节点可以用自己的，也可以用别人分享的。
-initial_node_placeholder: 例如：node.example.com
+initial_node_placeholder: "例如：quic-hy2://203.0.113.10:11014"
 virtual_ipv4: 虚拟IPv4地址
 virtual_ipv4_dhcp: DHCP
 network_name: 网络名称
@@ -72,6 +72,7 @@ listener_urls: 监听地址
 rpc_port: RPC端口
 port: 端口
 path: 路径
+query_params: 查询参数
 rpc_portal_whitelists: RPC白名单
 config_network: 配置网络
 running: 运行中
@@ -299,7 +300,7 @@ instance_recv_bps_limit_placeholder: 留空表示不限速
 mapped_listeners: 监听映射
 mapped_listeners_help: |
   手动指定监听器的公网地址，其他节点可以使用该地址连接到本节点。
-  例如：tcp://123.123.123.123:11223，可以指定多个。
+  例如：quic-hy2://203.0.113.10:11014，可以指定多个。
 
 status:
   version: 内核版本
@@ -513,7 +514,7 @@ web:
     secure_mode_hint: 节点间使用 Noise 加密握手与身份认证；开启后可签发临时凭证，设备实例将重建
     virtual_cidr_hint: 未填写子网掩码时默认补上 /24。设置后成员将按加入顺序从该网段分配静态 IP（10.x.0.1、.2…）；留空则由节点自动协商（DHCP）
     virtual_cidr_placeholder: 例如 10.200.0.0（默认 /24），留空自动
-    peer_urls_placeholder: 每行一个节点地址，例如 tcp://10.0.0.1:11010
+    peer_urls_placeholder: 每行一个节点地址，例如 quic-hy2://203.0.113.10:11014
     network_secret_placeholder: 留空则自动生成
     create_hint: 可自行填写网络密码，留空则自动生成；创建后可在网络设置中修改或重置
     gateway_mode: 接入点
@@ -819,10 +820,10 @@ enable_udp_fec_quic_help: 为 QUIC UDP 代理隧道启用前向纠错。
 
 transport_priority: 传输协议优先级
 transport_priority_help: |
-  选择预设配置（auto、stealth-first、stealth-fallback、speed-first、compatibility-first）或填写逗号分隔的协议顺序（如 quic-hy2,tls-stealth,udp,tcp）。
-  留空或 auto 时默认使用隐蔽的 quic-hy2 与 tls-stealth。
-transport_priority_placeholder: "auto（或例如 quic-hy2,tls-stealth,udp,tcp）"
-transport_priority_preset_auto: 自动（隐蔽默认）
+  选择预设配置（auto、stealth-first、stealth-fallback、speed-first、compatibility-first）或填写逗号分隔的协议顺序（如 quic-hy2,tls-stealth,tcp,udp）。
+  留空或 auto（隐蔽降级兼容默认）优先使用 quic-hy2 与 tls-stealth（:11014），同时保留 tcp/udp（:11010）、STUN 与打洞向后兼容；选择“隐蔽优先”则严格锁定仅使用 :11014 隐蔽端口。
+transport_priority_placeholder: "auto（或例如 quic-hy2,tls-stealth,tcp,udp）"
+transport_priority_preset_auto: 自动（隐蔽降级兼容）
 transport_priority_preset_stealth_first: 隐蔽优先
 transport_priority_preset_stealth_fallback: 隐蔽降级兼容
 transport_priority_preset_speed_first: 速度优先

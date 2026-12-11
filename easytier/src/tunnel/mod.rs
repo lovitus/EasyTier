@@ -210,13 +210,14 @@ pub fn supported_endpoint_schemes() -> Vec<String> {
 
 /// Expands a bare `-l <port>` / `<ip>` / `<ip>:<port>` specification into concrete listener
 /// URLs according to the resolved [`TransportPriority`] posture:
-/// - `StealthFirst` (`auto`, `stealth-first`, `speed-first`, or CSV stealth-only): binds
+/// - `StealthFallback` (`""` / `auto`, `stealth-fallback`): binds ONLY the 4 clean listeners:
+///   `quic-hy2://<ip>:<port+4>`, `tls-stealth://<ip>:<port+4>`, `tcp://<ip>:<port>`, and
+///   `udp://<ip>:<port>` (or `:0` when `addr.port() == 0`).
+/// - `StealthFirst` (`stealth-first`, `speed-first`, or CSV stealth-only): binds
 ///   only `quic-hy2://<ip>:<port+4>` and `tls-stealth://<ip>:<port+4>` (or `:0` when
 ///   `addr.port() == 0`) with zero unmasked vanilla listeners (falling back to
 ///   `IpScheme::VARIANTS` only when compiled without `quic` and `tls-stealth`).
 ///   Returns an error if `port + offset` overflows `u16`.
-/// - `StealthFallback` (`stealth-fallback`): binds `quic-hy2` and `tls-stealth` (`+4`)
-///   first, followed by `IpScheme::VARIANTS`.
 /// - `Compatibility` (`compatibility-first`): expands `IpScheme::VARIANTS` plus `quic-hy2`
 ///   and `tls-stealth` (`+4`) when compiled in.
 /// - Explicit CSV scheme list (e.g. `quic-hy2,tcp`): expands only the listed supported schemes.
@@ -224,7 +225,7 @@ pub fn try_expand_default_listeners(
     addr: SocketAddr,
     priority: &easytier_core::connectivity::transport_priority::TransportPriority,
 ) -> anyhow::Result<Vec<String>> {
-    use easytier_core::connectivity::transport_priority::is_stealth_scheme;
+    use easytier_core::connectivity::transport_priority::{AllowedAutoDial, is_stealth_scheme};
 
     let dynamic = addr.port() == 0;
     let supported = supported_endpoint_schemes();
@@ -283,15 +284,12 @@ pub fn try_expand_default_listeners(
         return Ok(urls);
     }
 
-    if priority.is_stealth_fallback() {
+    if priority.is_stealth_fallback()
+        && matches!(priority.allowed_auto_dial(), AllowedAutoDial::All)
+    {
         let mut urls = Vec::new();
-        for scheme in ["quic-hy2", "tls-stealth"] {
+        for scheme in ["quic-hy2", "tls-stealth", "tcp", "udp"] {
             if let Some(url) = format_scheme(scheme)? {
-                urls.push(url);
-            }
-        }
-        for proto in IpScheme::VARIANTS {
-            if let Some(url) = format_scheme(proto.into())? {
                 urls.push(url);
             }
         }
@@ -327,6 +325,42 @@ pub fn expand_default_listeners(
     priority: &easytier_core::connectivity::transport_priority::TransportPriority,
 ) -> Vec<String> {
     try_expand_default_listeners(addr, priority).unwrap_or_default()
+}
+
+pub fn validate_stealth_cert_key_files(flags: &crate::proto::common::Flags) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let cert = flags.stealth_cert_path.trim();
+    let key = flags.stealth_key_path.trim();
+    if cert.is_empty() && key.is_empty() {
+        return Ok(());
+    }
+    if cert.is_empty() || key.is_empty() {
+        anyhow::bail!("stealth_cert_path and stealth_key_path must both be configured together");
+    }
+    #[cfg(any(feature = "quic", feature = "tls-stealth"))]
+    {
+        let sni = if flags.stealth_sni.trim().is_empty() {
+            "auto.example.com"
+        } else {
+            flags.stealth_sni.trim()
+        };
+        crate::tunnel::stealth_tls::build_tls13_server_config(
+            sni,
+            Some(std::path::Path::new(cert)),
+            Some(std::path::Path::new(key)),
+            Vec::new(),
+        )
+        .context("failed to validate stealth_cert_path / stealth_key_path")?;
+    }
+    #[cfg(not(any(feature = "quic", feature = "tls-stealth")))]
+    {
+        std::fs::metadata(cert)
+            .with_context(|| format!("failed to access stealth_cert_path '{cert}'"))?;
+        std::fs::metadata(key)
+            .with_context(|| format!("failed to access stealth_key_path '{key}'"))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, EnumString, From, TryInto)]
@@ -376,6 +410,10 @@ mod tests {
             let addr = SocketAddr::new("0.0.0.0".parse().unwrap(), port);
             assert!(
                 try_expand_default_listeners(addr, &TransportPriority::auto()).is_err(),
+                "default auto port {port} + 4 must error rather than silently dropping stealth"
+            );
+            assert!(
+                try_expand_default_listeners(addr, &TransportPriority::stealth_first()).is_err(),
                 "stealth-first port {port} + 4 must error rather than falling back to tcp/udp"
             );
         }
@@ -394,29 +432,56 @@ mod tests {
             expected_v6_stealth.push("tls-stealth://[::]:11014".to_owned());
         }
 
+        let mut expected_v4_fallback = expected_v4_stealth.clone();
+        expected_v4_fallback.push("tcp://0.0.0.0:11010".to_owned());
+        expected_v4_fallback.push("udp://0.0.0.0:11010".to_owned());
+
+        let mut expected_v6_fallback = expected_v6_stealth.clone();
+        expected_v6_fallback.push("tcp://[::]:11010".to_owned());
+        expected_v6_fallback.push("udp://[::]:11010".to_owned());
+
         let v4_stealth = try_expand_default_listeners(
             "0.0.0.0:11010".parse().unwrap(),
-            &TransportPriority::auto(),
+            &TransportPriority::stealth_first(),
         )
         .unwrap();
         assert_eq!(v4_stealth, expected_v4_stealth);
 
-        let v6_stealth =
+        let v6_stealth = try_expand_default_listeners(
+            "[::]:11010".parse().unwrap(),
+            &TransportPriority::stealth_first(),
+        )
+        .unwrap();
+        assert_eq!(v6_stealth, expected_v6_stealth);
+
+        let v4_auto = try_expand_default_listeners(
+            "0.0.0.0:11010".parse().unwrap(),
+            &TransportPriority::auto(),
+        )
+        .unwrap();
+        assert_eq!(v4_auto, expected_v4_fallback);
+        assert!(
+            !v4_auto.iter().any(|u| {
+                u.starts_with("ws://")
+                    || u.starts_with("wss://")
+                    || u.starts_with("wg://")
+                    || u.starts_with("quic://")
+                    || u.starts_with("faketcp://")
+            }),
+            "StealthFallback must NOT auto-bind ws/wss/wg/quic/faketcp: {v4_auto:?}"
+        );
+
+        let v6_auto =
             try_expand_default_listeners("[::]:11010".parse().unwrap(), &TransportPriority::auto())
                 .unwrap();
-        assert_eq!(v6_stealth, expected_v6_stealth);
+        assert_eq!(v6_auto, expected_v6_fallback);
 
         let v4_fallback = try_expand_default_listeners(
             "0.0.0.0:11010".parse().unwrap(),
             &TransportPriority::parse("stealth-fallback").unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            &v4_fallback[..expected_v4_stealth.len()],
-            expected_v4_stealth.as_slice()
-        );
-        assert!(v4_fallback.contains(&"tcp://0.0.0.0:11010".to_owned()));
-        assert!(v4_fallback.contains(&"udp://0.0.0.0:11010".to_owned()));
+        assert_eq!(v4_fallback, expected_v4_fallback);
 
         let v4_compat = try_expand_default_listeners(
             "0.0.0.0:11010".parse().unwrap(),

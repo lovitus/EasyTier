@@ -66,6 +66,250 @@ export const TRANSPORT_PRIORITY_PRESETS = [
   'compatibility-first',
 ] as const
 
+export const STEALTH_FIRST_LISTENER_URLS = [
+  'quic-hy2://0.0.0.0:11014',
+  'tls-stealth://0.0.0.0:11014',
+] as const
+
+export const STEALTH_FALLBACK_LISTENER_URLS = [
+  'quic-hy2://0.0.0.0:11014',
+  'tls-stealth://0.0.0.0:11014',
+  'tcp://0.0.0.0:11010',
+  'udp://0.0.0.0:11010',
+] as const
+
+export const COMPATIBILITY_FIRST_LISTENER_URLS = [
+  'quic-hy2://0.0.0.0:11014',
+  'tls-stealth://0.0.0.0:11014',
+  'tcp://0.0.0.0:11010',
+  'udp://0.0.0.0:11010',
+  'wg://0.0.0.0:11011',
+  'ws://0.0.0.0:11011',
+  'wss://0.0.0.0:11012',
+  'quic://0.0.0.0:11012',
+] as const
+
+const KNOWN_UNTOUCHED_PRESET_LISTENER_LISTS: readonly (readonly string[])[] = [
+  STEALTH_FIRST_LISTENER_URLS,
+  STEALTH_FALLBACK_LISTENER_URLS,
+  COMPATIBILITY_FIRST_LISTENER_URLS,
+  ['quic-hy2://0.0.0.0:11014'],
+  ['tcp://0.0.0.0:11010'],
+  ['tcp://0.0.0.0:11010', 'udp://0.0.0.0:11010'],
+  ['tcp://0.0.0.0:11010', 'udp://0.0.0.0:11010', 'wg://0.0.0.0:11011'],
+  ['tcp://0.0.0.0:11010', 'udp://0.0.0.0:11010', 'wg://0.0.0.0:11011', 'ws://0.0.0.0:11011', 'wss://0.0.0.0:11012'],
+  ['tcp://0.0.0.0:11010', 'udp://0.0.0.0:11010', 'wg://0.0.0.0:11011', 'ws://0.0.0.0:11011', 'wss://0.0.0.0:11012', 'quic://0.0.0.0:11012'],
+  ['tcp://0.0.0.0:11010', 'udp://0.0.0.0:11010', 'ws://0.0.0.0:11011', 'wss://0.0.0.0:11012', 'wg://0.0.0.0:11011', 'quic://0.0.0.0:11012'],
+  [
+    'tcp://0.0.0.0:11010',
+    'udp://0.0.0.0:11010',
+    'ws://0.0.0.0:11011',
+    'wss://0.0.0.0:11012',
+    'wg://0.0.0.0:11011',
+    'quic://0.0.0.0:11012',
+    'quic-hy2://0.0.0.0:11014',
+    'tls-stealth://0.0.0.0:11014',
+  ],
+]
+
+function normalizeCanonicalListenerCandidate(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === 'ws://0.0.0.0:11011/' || trimmed === 'wss://0.0.0.0:11012/') {
+    return trimmed.slice(0, -1)
+  }
+  return trimmed
+}
+
+export function getCanonicalPresetListenerUrls(preset: string | null | undefined): string[] | null {
+  const normalized = (preset ?? '').trim().toLowerCase()
+  switch (normalized) {
+    case '':
+    case 'auto':
+    case 'stealth-fallback':
+    case 'fallback':
+      return [...STEALTH_FALLBACK_LISTENER_URLS]
+    case 'stealth-first':
+    case 'stealth':
+    case 'stealth-only':
+    case 'speed-first':
+    case 'speed':
+      return [...STEALTH_FIRST_LISTENER_URLS]
+    case 'compatibility-first':
+    case 'compatibility':
+    case 'compat':
+    case 'legacy':
+    case 'latency-first':
+      return [...COMPATIBILITY_FIRST_LISTENER_URLS]
+    default:
+      return null
+  }
+}
+
+export function isUntouchedPresetListenerUrls(listenerUrls: readonly string[] | null | undefined): boolean {
+  if (!listenerUrls || listenerUrls.length === 0) {
+    return false
+  }
+  const normalized = listenerUrls.map(normalizeCanonicalListenerCandidate)
+  return KNOWN_UNTOUCHED_PRESET_LISTENER_LISTS.some(
+    (candidate) =>
+      candidate.length === normalized.length
+      && candidate.every((url, index) => url === normalized[index]),
+  )
+}
+
+export function applyTransportPriorityPreset<
+  T extends { transport_priority?: string; listener_urls?: string[] },
+>(config: T, preset: string): T {
+  config.transport_priority = preset
+  const targetListeners = getCanonicalPresetListenerUrls(preset)
+  if (targetListeners && isUntouchedPresetListenerUrls(config.listener_urls)) {
+    config.listener_urls = targetListeners
+  }
+  return config
+}
+
+export interface ParsedEndpointUrl {
+  proto: string
+  host: string
+  port: number | null
+  path: string
+}
+
+export function supportsEndpointUrlPath(proto: string): boolean {
+  return proto === 'ws' || proto === 'wss' || proto === 'http' || proto === 'https'
+}
+
+export function supportsEndpointUrlQuery(proto: string): boolean {
+  return proto === 'quic-hy2' || proto === 'tls-stealth'
+}
+
+export function getFallbackEndpointProto(protos: { [proto: string]: number } = PEER_PROTOCOLS): string {
+  if ('quic-hy2' in protos) return 'quic-hy2'
+  return Object.keys(protos)[0] ?? 'quic-hy2'
+}
+
+export function getFallbackEndpointPort(
+  proto: string,
+  protos: { [proto: string]: number } = PEER_PROTOCOLS,
+): number {
+  if (proto in protos) return protos[proto]
+  return 'quic-hy2' in protos ? 11014 : 11010
+}
+
+export function normalizeEndpointUrlSuffix(proto: string, rawSuffix: string | null | undefined): string {
+  const trimmed = (rawSuffix ?? '').trim()
+  if (!trimmed) {
+    return ''
+  }
+  if (supportsEndpointUrlPath(proto)) {
+    return trimmed.startsWith('/') || trimmed.startsWith('?') || trimmed.startsWith('#')
+      ? trimmed
+      : `/${trimmed}`
+  }
+  if (supportsEndpointUrlQuery(proto)) {
+    if (trimmed === '?' || trimmed === '/') {
+      return ''
+    }
+    if (trimmed.startsWith('/?')) {
+      return trimmed.slice(1)
+    }
+    if (trimmed.startsWith('?') || trimmed.startsWith('#')) {
+      return trimmed
+    }
+    if (trimmed.startsWith('/')) {
+      const rest = trimmed.slice(1).trim()
+      return rest ? `?${rest}` : ''
+    }
+    return `?${trimmed}`
+  }
+  return trimmed.startsWith('?') || trimmed.startsWith('#') ? trimmed : ''
+}
+
+export function parseEndpointUrl(
+  val: string | null | undefined,
+  protos: { [proto: string]: number } = PEER_PROTOCOLS,
+): ParsedEndpointUrl {
+  const fallbackProto = getFallbackEndpointProto(protos)
+  const getValidPort = (portStr: string, proto: string) => {
+    const p = parseInt(portStr, 10)
+    return Number.isNaN(p) ? getFallbackEndpointPort(proto, protos) : p
+  }
+  const parseByPattern = (input: string): ParsedEndpointUrl | null => {
+    const trimmed = input.trim()
+    if (!trimmed) {
+      return null
+    }
+    const match = trimmed.match(/^([\w+.-]+):\/\/(.*)$/)
+    const proto = match ? match[1] : fallbackProto
+    const rest = match ? match[2] : trimmed
+    const pathStart = rest.search(/[/?#]/)
+    const authority = pathStart >= 0 ? rest.slice(0, pathStart) : rest
+    const rawPath = pathStart >= 0 ? rest.slice(pathStart) : ''
+    const path = supportsEndpointUrlQuery(proto) && rawPath.startsWith('/?')
+      ? rawPath.slice(1)
+      : rawPath
+    if (!authority) {
+      return null
+    }
+    const hostAndMaybePort = authority.includes('@')
+      ? authority.slice(authority.lastIndexOf('@') + 1)
+      : authority
+    if (hostAndMaybePort.startsWith('[')) {
+      const ipv6End = hostAndMaybePort.indexOf(']')
+      if (ipv6End > 0) {
+        const host = hostAndMaybePort.slice(0, ipv6End + 1)
+        const remain = hostAndMaybePort.slice(ipv6End + 1)
+        // null = no explicit port in URL; do not fabricate a default
+        const port: number | null = remain.startsWith(':') ? getValidPort(remain.slice(1), proto) : null
+        return { proto, host, port, path }
+      }
+    }
+    const portMatch = hostAndMaybePort.match(/^(.*):(\d+)$/)
+    const host = portMatch ? portMatch[1] : hostAndMaybePort
+    // null = no explicit port in URL; buildEndpointUrl will omit the port entirely,
+    // preserving the protocol's implied standard port (e.g. 443 for wss://).
+    const port: number | null = portMatch ? parseInt(portMatch[2], 10) : null
+    return { proto, host, port, path }
+  }
+
+  if (!val) {
+    return {
+      proto: fallbackProto,
+      host: '',
+      port: getFallbackEndpointPort(fallbackProto, protos),
+      path: '',
+    }
+  }
+  const parsedByPattern = parseByPattern(val)
+  if (parsedByPattern) {
+    return parsedByPattern
+  }
+  return { proto: fallbackProto, host: '', port: null, path: '' }
+}
+
+export function buildEndpointUrl(
+  value: ParsedEndpointUrl,
+  protos: { [proto: string]: number } = PEER_PROTOCOLS,
+  forceDefaultHost = false,
+  defaultHost = '0.0.0.0',
+): string | null {
+  const fallbackProto = getFallbackEndpointProto(protos)
+  const proto = value.proto || fallbackProto
+  const rawHost = (value.host ?? '').trim()
+  const host = rawHost || (forceDefaultHost ? defaultHost : '')
+  const suffix = normalizeEndpointUrlSuffix(proto, value.path)
+  if (!host) {
+    return null
+  }
+  // Omit port when the protocol uses no port (protos value = 0), or when the
+  // original URL had no explicit port (port === null) – avoids overwriting an
+  // implicit standard port (e.g. 443 for wss) with an EasyTier default (11012).
+  if (protos[proto] === 0 || value.port === null) {
+    return `${proto}://${host}${suffix}`
+  }
+  return `${proto}://${host}:${value.port}${suffix}`
+}
+
 export const STEALTH_MODE_OPTIONS = [
   'h3',
   'salamander',
@@ -224,7 +468,7 @@ export function DEFAULT_NETWORK_CONFIG(): NetworkConfig {
     advanced_settings: false,
 
     listener_urls: [
-      'quic-hy2://0.0.0.0:11014',
+      ...STEALTH_FALLBACK_LISTENER_URLS,
     ],
     ...newFlagValues(),
     dev_name: '',

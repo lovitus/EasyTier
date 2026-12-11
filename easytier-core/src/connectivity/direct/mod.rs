@@ -65,6 +65,7 @@ use super::manual::{
 mod udp;
 
 const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
+const STEALTH_PHASE_A_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(60);
 const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
@@ -1063,17 +1064,42 @@ where
         listener: &Url,
         candidates: &mut Vec<Url>,
     ) {
-        let Ok(mut addrs) = resolve_mapped_listener_addrs(
-            listener,
-            self.options.tcp_bind.context.clone(),
-            self.dns.as_ref(),
+        let Ok(normalized_listener) = convert_idn_to_ascii(listener.clone()) else {
+            tracing::error!(?listener, "failed to convert direct listener IDN to ASCII");
+            return;
+        };
+        let Ok(Ok(addrs)) = crate::foundation::time::timeout(
+            DIRECT_CONNECT_TIMEOUT,
+            resolve_mapped_listener_addrs(
+                &normalized_listener,
+                self.options.tcp_bind.context.clone(),
+                self.dns.as_ref(),
+            ),
         )
         .await
         else {
             tracing::error!(?listener, "failed to resolve direct listener");
             return;
         };
-        let listener_host = addrs.pop();
+        let mut base_url = normalized_listener;
+        let scheme_norm =
+            crate::connectivity::transport_priority::normalize_tunnel_scheme(base_url.scheme());
+        let uses_tls_sni = scheme_norm.eq_ignore_ascii_case("quic-hy2")
+            || scheme_norm.eq_ignore_ascii_case("tls-stealth")
+            || scheme_norm.eq_ignore_ascii_case("quic")
+            || scheme_norm.eq_ignore_ascii_case("wss");
+        if uses_tls_sni
+            && let Some(domain) = base_url
+                .domain()
+                .filter(|host| is_usable_sni_domain(host))
+                .map(str::to_owned)
+            && !base_url
+                .query_pairs()
+                .any(|(k, _)| k.eq_ignore_ascii_case("sni"))
+        {
+            base_url.query_pairs_mut().append_pair("sni", &domain);
+        }
+
         let is_udp = protocol_uses_udp(listener.scheme())
             || matches!(listener.scheme(), "wg" | "quic" | "quic-hy2");
         let local_listeners = self.running_listeners.local_listener_urls();
@@ -1088,67 +1114,102 @@ where
             port_is_protected && self.host.is_local_ip(&target.ip())
         };
 
-        match listener_host {
-            Some(SocketAddr::V4(socket_addr)) if socket_addr.ip().is_unspecified() => {
-                for ip in ip_list
-                    .interface_ipv4s
-                    .iter()
-                    .chain(ip_list.public_ipv4.iter())
+        let mut deduped_addrs = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            if !deduped_addrs.contains(&addr) {
+                deduped_addrs.push(addr);
+            }
+        }
+
+        let mut push_unique = |url: Url| {
+            if !candidates.contains(&url) {
+                candidates.push(url);
+            }
+        };
+
+        for listener_host in deduped_addrs {
+            match listener_host {
+                SocketAddr::V4(socket_addr) if socket_addr.ip().is_unspecified() => {
+                    for ip in ip_list
+                        .interface_ipv4s
+                        .iter()
+                        .chain(ip_list.public_ipv4.iter())
+                    {
+                        let target =
+                            SocketAddr::new(IpAddr::V4(ip.addr.into()), socket_addr.port());
+                        if should_deny_target(&target) {
+                            continue;
+                        }
+                        let mut url = base_url.clone();
+                        if url.set_ip_host(target.ip()).is_ok() {
+                            if url.port() != Some(socket_addr.port()) {
+                                let _ = url.set_port(Some(socket_addr.port()));
+                            }
+                            push_unique(url);
+                        }
+                    }
+                }
+                SocketAddr::V4(socket_addr)
+                    if (!socket_addr.ip().is_loopback() || self.options.testing)
+                        && !should_deny_target(&SocketAddr::V4(socket_addr)) =>
                 {
-                    let target = SocketAddr::new(IpAddr::V4(ip.addr.into()), socket_addr.port());
-                    if should_deny_target(&target) {
-                        continue;
-                    }
-                    let mut url = listener.clone();
-                    if url.set_ip_host(target.ip()).is_ok() {
-                        candidates.push(url);
+                    let mut url = base_url.clone();
+                    if url.set_ip_host(IpAddr::V4(*socket_addr.ip())).is_ok() {
+                        if url.port() != Some(socket_addr.port()) {
+                            let _ = url.set_port(Some(socket_addr.port()));
+                        }
+                        push_unique(url);
                     }
                 }
-            }
-            Some(SocketAddr::V4(socket_addr))
-                if (!socket_addr.ip().is_loopback() || self.options.testing)
-                    && !should_deny_target(&SocketAddr::V4(socket_addr)) =>
-            {
-                candidates.push(listener.clone());
-            }
-            Some(SocketAddr::V6(socket_addr)) if socket_addr.ip().is_unspecified() => {
-                let mut ipv6_candidates = HashSet::new();
-                for ip in ip_list
-                    .interface_ipv6s
-                    .iter()
-                    .chain(ip_list.public_ipv6.iter())
-                    .map(|ip| Ipv6Addr::from(*ip))
+                SocketAddr::V6(_) if !self.options.enable_ipv6 => {}
+                SocketAddr::V6(socket_addr) if socket_addr.ip().is_unspecified() => {
+                    let mut ipv6_candidates = HashSet::new();
+                    for ip in ip_list
+                        .interface_ipv6s
+                        .iter()
+                        .chain(ip_list.public_ipv6.iter())
+                        .map(|ip| Ipv6Addr::from(*ip))
+                    {
+                        if self.is_usable_public_ipv6(&ip).await {
+                            ipv6_candidates.insert(ip);
+                        }
+                    }
+                    for ip in ipv6_candidates {
+                        let target = SocketAddr::new(IpAddr::V6(ip), socket_addr.port());
+                        if should_deny_target(&target) {
+                            continue;
+                        }
+                        let mut url = base_url.clone();
+                        if url.set_ip_host(target.ip()).is_ok() {
+                            if url.port() != Some(socket_addr.port()) {
+                                let _ = url.set_port(Some(socket_addr.port()));
+                            }
+                            push_unique(url);
+                        }
+                    }
+                }
+                SocketAddr::V6(socket_addr)
+                    if self
+                        .peer_manager
+                        .is_easytier_managed_ipv6(socket_addr.ip())
+                        .await =>
                 {
-                    if self.is_usable_public_ipv6(&ip).await {
-                        ipv6_candidates.insert(ip);
+                    tracing::debug!(?listener, "skip managed IPv6 direct target");
+                }
+                SocketAddr::V6(socket_addr)
+                    if (!socket_addr.ip().is_loopback() || self.options.testing)
+                        && !should_deny_target(&SocketAddr::V6(socket_addr)) =>
+                {
+                    let mut url = base_url.clone();
+                    if url.set_ip_host(IpAddr::V6(*socket_addr.ip())).is_ok() {
+                        if url.port() != Some(socket_addr.port()) {
+                            let _ = url.set_port(Some(socket_addr.port()));
+                        }
+                        push_unique(url);
                     }
                 }
-                for ip in ipv6_candidates {
-                    let target = SocketAddr::new(IpAddr::V6(ip), socket_addr.port());
-                    if should_deny_target(&target) {
-                        continue;
-                    }
-                    let mut url = listener.clone();
-                    if url.set_ip_host(target.ip()).is_ok() {
-                        candidates.push(url);
-                    }
-                }
+                _ => {}
             }
-            Some(SocketAddr::V6(socket_addr))
-                if self
-                    .peer_manager
-                    .is_easytier_managed_ipv6(socket_addr.ip())
-                    .await =>
-            {
-                tracing::debug!(?listener, "skip managed IPv6 direct target");
-            }
-            Some(SocketAddr::V6(socket_addr))
-                if (!socket_addr.ip().is_loopback() || self.options.testing)
-                    && !should_deny_target(&SocketAddr::V6(socket_addr)) =>
-            {
-                candidates.push(listener.clone());
-            }
-            _ => {}
         }
     }
 
@@ -1165,7 +1226,17 @@ where
         if self.listener_blacklist.contains(&key) {
             anyhow::bail!("direct listener URL is blacklisted");
         }
-        self.connect_to_url_once(dst_peer_id, &url).await
+        let result = self.connect_to_url_once(dst_peer_id, &url).await;
+        if result.is_err() && !self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            let is_stealth = Url::parse(&url)
+                .ok()
+                .is_some_and(|parsed| is_stealth_scheme(parsed.scheme()));
+            if is_stealth {
+                self.listener_blacklist
+                    .insert(key, STEALTH_PHASE_A_BLACKLIST_TIMEOUT);
+            }
+        }
+        result
     }
 
     async fn try_connect_to_url(
@@ -1242,37 +1313,37 @@ where
             let normalized = convert_idn_to_ascii(url.clone())?;
             let default_port = mapped_listener_port(&normalized)
                 .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
-            let remote_addr = resolve_remote_addr(
-                self.peer_manager.as_ref(),
-                self.host.as_ref(),
-                self.dns.as_ref(),
-                &normalized,
-                default_port,
-                self.options
-                    .udp_bind
-                    .context
-                    .clone()
-                    .with_ip_version(IpVersion::Both),
-            )
-            .await?;
-            let mut resolved_url = normalized;
-            if let Some(domain) = resolved_url
-                .domain()
-                .filter(|host| is_usable_sni_domain(host))
-                .map(str::to_owned)
-                && !resolved_url
-                    .query_pairs()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("sni"))
-            {
-                resolved_url.query_pairs_mut().append_pair("sni", &domain);
-            }
-            resolved_url
-                .set_ip_host(remote_addr.ip())
-                .map_err(|_| anyhow::anyhow!("failed to set resolved IP host on {url}"))?;
-            resolved_url
-                .set_port(Some(remote_addr.port()))
-                .map_err(|_| anyhow::anyhow!("failed to set resolved port on {url}"))?;
             return crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
+                let remote_addr = resolve_remote_addr(
+                    self.peer_manager.as_ref(),
+                    self.host.as_ref(),
+                    self.dns.as_ref(),
+                    &normalized,
+                    default_port,
+                    self.options
+                        .udp_bind
+                        .context
+                        .clone()
+                        .with_ip_version(IpVersion::Both),
+                )
+                .await?;
+                let mut resolved_url = normalized;
+                if let Some(domain) = resolved_url
+                    .domain()
+                    .filter(|host| is_usable_sni_domain(host))
+                    .map(str::to_owned)
+                    && !resolved_url
+                        .query_pairs()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("sni"))
+                {
+                    resolved_url.query_pairs_mut().append_pair("sni", &domain);
+                }
+                resolved_url
+                    .set_ip_host(remote_addr.ip())
+                    .map_err(|_| anyhow::anyhow!("failed to set resolved IP host on {url}"))?;
+                resolved_url
+                    .set_port(Some(remote_addr.port()))
+                    .map_err(|_| anyhow::anyhow!("failed to set resolved port on {url}"))?;
                 let tunnel = self
                     .host
                     .connect_external_tunnel(&resolved_url)
@@ -1289,40 +1360,40 @@ where
         let mut normalized = convert_idn_to_ascii(url.clone())?;
         let default_port = mapped_listener_port(&normalized)
             .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
-        let remote_addr = resolve_remote_addr(
-            self.peer_manager.as_ref(),
-            self.host.as_ref(),
-            self.dns.as_ref(),
-            &normalized,
-            default_port,
-            self.options.socket_context(transport, IpVersion::Both),
-        )
-        .await?;
-        if let Some(domain) = normalized
-            .domain()
-            .filter(|host| is_usable_sni_domain(host))
-            .map(str::to_owned)
-            && !normalized
-                .query_pairs()
-                .any(|(k, _)| k.eq_ignore_ascii_case("sni"))
-        {
-            normalized.query_pairs_mut().append_pair("sni", &domain);
-        }
-        let bind_addrs = if self.options.bind_device
-            && self.options.allow_interface_bind
-            && transport.supports_interface_bind()
-        {
-            collect_bind_addrs(
+        crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
+            let remote_addr = resolve_remote_addr(
                 self.peer_manager.as_ref(),
                 self.host.as_ref(),
-                transport.is_udp(),
-                remote_addr,
+                self.dns.as_ref(),
+                &normalized,
+                default_port,
+                self.options.socket_context(transport, IpVersion::Both),
             )
-            .await?
-        } else {
-            Vec::new()
-        };
-        crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
+            .await?;
+            if let Some(domain) = normalized
+                .domain()
+                .filter(|host| is_usable_sni_domain(host))
+                .map(str::to_owned)
+                && !normalized
+                    .query_pairs()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("sni"))
+            {
+                normalized.query_pairs_mut().append_pair("sni", &domain);
+            }
+            let bind_addrs = if self.options.bind_device
+                && self.options.allow_interface_bind
+                && transport.supports_interface_bind()
+            {
+                collect_bind_addrs(
+                    self.peer_manager.as_ref(),
+                    self.host.as_ref(),
+                    transport.is_udp(),
+                    remote_addr,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
             let tunnel = transport::connect_and_upgrade(
                 self.host.clone(),
                 self.protocol.as_ref(),
@@ -2426,7 +2497,7 @@ mod tests {
         let mut runtime = PeerRuntimeSnapshot::default().runtime;
         runtime.core.peer_policy.encryption_required = false;
         let mut cfg = PortablePeerManagerConfig::new(runtime);
-        cfg.snapshot.flags.transport_priority = "auto".to_owned();
+        cfg.snapshot.flags.transport_priority = "stealth-first".to_owned();
         let (packet_tx, _packet_rx) = host_packet_channel();
         let local_pm =
             Arc::new(PeerManagerCore::new_portable_for_test(cfg.clone(), packet_tx).unwrap());

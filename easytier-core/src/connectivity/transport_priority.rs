@@ -109,13 +109,14 @@ pub fn is_valid_transport_scheme(scheme: &str) -> bool {
 /// Wire stealth posture derived from `flags.transport_priority`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TransportPosture {
-    /// Default posture: bare `-l <port>` expands only to stealth schemes (`quic-hy2` +
-    /// `tls-stealth`), outbound STUN omits the `0xdeadbeef` TID marker, and passive STUN /
-    /// hole-punch responders are suppressed.
-    #[default]
+    /// Strict stealth-only posture (`--transport-priority stealth-first`): bare `-l <port>`
+    /// expands only to stealth schemes (`quic-hy2` + `tls-stealth`), outbound STUN omits the
+    /// `0xdeadbeef` TID marker, and passive STUN / hole-punch responders are suppressed.
     StealthFirst,
-    /// Stealth-first dialing and ranking with backward-compatible legacy listeners
-    /// (`:11010`, etc.), `0xdeadbeef` STUN, and UDP/TCP hole-punching enabled as fallback.
+    /// Default posture (`""` / `"auto"` / `"stealth-fallback"`): stealth-first dialing and
+    /// ranking with backward-compatible legacy listeners (`:11010`, etc.), `0xdeadbeef` STUN,
+    /// and UDP/TCP hole-punching enabled as fallback.
+    #[default]
     StealthFallback,
     /// Explicit upstream `v2.6.x`/`v2.7.x` compatibility posture: unmasked vanilla
     /// listeners, `0xdeadbeef` STUN, and UDP/TCP hole-punching are enabled when the
@@ -154,8 +155,13 @@ impl Default for TransportPriority {
 }
 
 impl TransportPriority {
-    /// Default stealth-first posture (`""` / `"auto"`).
+    /// Default backward-compatible stealth-fallback posture (`""` / `"auto"`).
     pub fn auto() -> Self {
+        Self::stealth_fallback()
+    }
+
+    /// Strict stealth-first preset (`"stealth-first"` / `"stealth"` / `"stealth-only"`).
+    pub fn stealth_first() -> Self {
         Self {
             posture: TransportPosture::StealthFirst,
             allowed_auto_dial: AllowedAutoDial::Only(vec![
@@ -168,12 +174,7 @@ impl TransportPriority {
         }
     }
 
-    /// Strict stealth-first preset (`"stealth-first"` / `"stealth"`).
-    pub fn stealth_first() -> Self {
-        Self::auto()
-    }
-
-    /// Stealth-fallback preset (`"stealth-fallback"` / `"fallback"`): prioritizes
+    /// Stealth-fallback preset (`"auto"` / `"stealth-fallback"` / `"fallback"`): prioritizes
     /// `quic-hy2` and `tls-stealth` while keeping legacy listeners (`:11010` etc.),
     /// `0xdeadbeef` STUN, and hole-punching enabled for fallback/interop.
     pub fn stealth_fallback() -> Self {
@@ -225,8 +226,8 @@ impl TransportPriority {
         }
 
         match trimmed.to_ascii_lowercase().as_str() {
-            "auto" | "stealth-first" | "stealth" => return Ok(Self::stealth_first()),
-            "stealth-fallback" | "fallback" => return Ok(Self::stealth_fallback()),
+            "auto" | "stealth-fallback" | "fallback" => return Ok(Self::stealth_fallback()),
+            "stealth-first" | "stealth" | "stealth-only" => return Ok(Self::stealth_first()),
             "speed-first" | "speed" => return Ok(Self::speed_first()),
             "compatibility-first" | "compatibility" | "compat" | "legacy" => {
                 return Ok(Self::compatibility_first());
@@ -245,9 +246,14 @@ impl TransportPriority {
             parse_validated_scheme_list(trimmed, trimmed)?
         };
 
-        let stealth_only = ordered_ranks.iter().all(|s| is_stealth_scheme(s));
-        let posture = if stealth_only {
+        let leading_stealth = ordered_ranks
+            .iter()
+            .take_while(|s| is_stealth_scheme(s))
+            .count();
+        let posture = if leading_stealth == ordered_ranks.len() {
             TransportPosture::StealthFirst
+        } else if leading_stealth >= 1 {
+            TransportPosture::StealthFallback
         } else {
             TransportPosture::Compatibility
         };
@@ -275,7 +281,7 @@ impl TransportPriority {
                     target: "easytier::connectivity::transport_priority",
                     transport_priority = %raw,
                     error = %err,
-                    "invalid transport_priority; falling back to auto (stealth-first)"
+                    "invalid transport_priority; falling back to auto (stealth-fallback)"
                 );
                 Self::auto()
             }
@@ -344,16 +350,16 @@ impl TransportPriority {
     /// Returns `true` when the passive UDP STUN `0xdeadbeef` responder may answer
     /// incoming probes.
     pub fn allows_stun_responder(&self) -> bool {
-        matches!(
-            self.posture,
-            TransportPosture::Compatibility | TransportPosture::StealthFallback
-        ) && self.allows_auto_dial("udp")
+        if self.posture == TransportPosture::StealthFirst {
+            return false;
+        }
+        self.allows_udp_hole_punch() || self.allows_tcp_hole_punch()
     }
 
     /// Returns `true` when `UdpSessionLayer` may process incoming unmasked IPv4/raw
     /// hole-punch probes.
     pub fn allows_v4_hole_punch_probe(&self) -> bool {
-        self.allows_stun_responder()
+        self.posture != TransportPosture::StealthFirst && self.allows_udp_hole_punch()
     }
 
     /// Returns `true` when outbound public STUN probes must avoid the `0xdeadbeef` TID
@@ -365,7 +371,7 @@ impl TransportPriority {
     /// Returns `true` when passive UDP hole-punch server admission / RPC handlers may
     /// accept or emit unmasked UDP hole-punch packets.
     pub fn allows_passive_udp_hole_punch(&self) -> bool {
-        self.allows_stun_responder()
+        self.posture != TransportPosture::StealthFirst && self.allows_udp_hole_punch()
     }
 
     /// Returns `true` when outbound UDP hole-punch attempts may be initiated (allowed in
@@ -510,7 +516,7 @@ fn parse_legacy_scoped_list(raw: &str) -> anyhow::Result<Vec<String>> {
                 "wan" | "lan" | "global" | "all" | "default" | "*" => rest,
                 _ => {
                     anyhow::bail!(
-                        "unknown legacy scope prefix '{}' in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first",
+                        "unknown legacy scope prefix '{}' in transport_priority '{}'; valid presets are auto, stealth-first, stealth-fallback, speed-first, compatibility-first",
                         scope_raw.trim(),
                         raw
                     );
@@ -529,7 +535,7 @@ fn parse_legacy_scoped_list(raw: &str) -> anyhow::Result<Vec<String>> {
 
     if !had_clause || flattened.is_empty() {
         anyhow::bail!(
-            "empty scheme list in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first, or a comma-separated list of {:?}",
+            "empty scheme list in transport_priority '{}'; valid presets are auto, stealth-first, stealth-fallback, speed-first, compatibility-first, or a comma-separated list of {:?}",
             raw,
             VALID_TRANSPORT_SCHEMES
         );
@@ -544,14 +550,14 @@ fn parse_validated_scheme_list(list_raw: &str, full_raw: &str) -> anyhow::Result
         let normalized = normalize_tunnel_scheme(token).to_ascii_lowercase();
         if normalized.is_empty() {
             anyhow::bail!(
-                "empty scheme token in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first, or a comma-separated list of {:?}",
+                "empty scheme token in transport_priority '{}'; valid presets are auto, stealth-first, stealth-fallback, speed-first, compatibility-first, or a comma-separated list of {:?}",
                 full_raw,
                 VALID_TRANSPORT_SCHEMES
             );
         }
         if !is_valid_transport_scheme(&normalized) {
             anyhow::bail!(
-                "unknown transport scheme '{}' in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first, and valid schemes are {:?}",
+                "unknown transport scheme '{}' in transport_priority '{}'; valid presets are auto, stealth-first, stealth-fallback, speed-first, compatibility-first, and valid schemes are {:?}",
                 token.trim(),
                 full_raw,
                 VALID_TRANSPORT_SCHEMES
@@ -564,7 +570,7 @@ fn parse_validated_scheme_list(list_raw: &str, full_raw: &str) -> anyhow::Result
 
     if out.is_empty() {
         anyhow::bail!(
-            "empty scheme list in transport_priority '{}'; valid presets are auto, stealth-first, speed-first, compatibility-first, or a comma-separated list of {:?}",
+            "empty scheme list in transport_priority '{}'; valid presets are auto, stealth-first, stealth-fallback, speed-first, compatibility-first, or a comma-separated list of {:?}",
             full_raw,
             VALID_TRANSPORT_SCHEMES
         );
@@ -602,6 +608,14 @@ pub fn is_latency_severely_degraded(latency_us: u64, min_positive_latency_us: u6
     latency_us > threshold
 }
 
+/// Returns `true` when a connection suffers severe ping loss (`>= SEVERE_LOSS_RATE_PERCENT`)
+/// or consecutive missed pongs (`>= SEVERE_CONSECUTIVE_PING_LOSSES`), warranting migrating
+/// even already-bound 5-tuple flows off a blackholed/throttled tunnel.
+pub fn is_conn_loss_degraded(loss_rate_percent: u32, consecutive_losses: u32) -> bool {
+    loss_rate_percent >= SEVERE_LOSS_RATE_PERCENT
+        || consecutive_losses >= SEVERE_CONSECUTIVE_PING_LOSSES
+}
+
 /// Returns `true` when a connection is degraded due to high RTT, sliding-window ping
 /// loss (`>= SEVERE_LOSS_RATE_PERCENT`), or consecutive missed pongs
 /// (`>= SEVERE_CONSECUTIVE_PING_LOSSES`).
@@ -612,8 +626,7 @@ pub fn is_conn_health_degraded(
     consecutive_losses: u32,
 ) -> bool {
     is_latency_severely_degraded(latency_us, min_positive_latency_us)
-        || loss_rate_percent >= SEVERE_LOSS_RATE_PERCENT
-        || consecutive_losses >= SEVERE_CONSECUTIVE_PING_LOSSES
+        || is_conn_loss_degraded(loss_rate_percent, consecutive_losses)
 }
 
 pub fn fingerprint_local_ips(v4: &[Ipv4Addr], v6: &[std::net::Ipv6Addr]) -> u64 {
@@ -753,12 +766,45 @@ impl UpgradeCooldownTracker {
     }
 
     pub fn record_success(&mut self, peer_id: PeerId, candidate: &str) {
-        let key = UpgradeCooldownKey {
-            peer_id,
-            candidate: candidate.to_ascii_lowercase(),
+        self.record_success_at(peer_id, candidate, Instant::now());
+    }
+
+    pub fn record_success_at(&mut self, peer_id: PeerId, candidate: &str, now: Instant) {
+        let normalized = candidate.to_ascii_lowercase();
+        let priority = self.resolved_priority();
+        let achieved_rank = normalized
+            .split_once("://")
+            .map(|(scheme, _)| priority.effective_rank(scheme))
+            .unwrap_or(0);
+        if achieved_rank == 0 {
+            self.clear_peer(peer_id);
+            return;
+        }
+        self.entries.retain(|k, v| {
+            if k.peer_id != peer_id {
+                return true;
+            }
+            if k.candidate == normalized || v.cooldown_until <= now {
+                return false;
+            }
+            let Some((scheme, _)) = k.candidate.split_once("://") else {
+                return false;
+            };
+            priority.effective_rank(scheme) < achieved_rank
+        });
+        self.refresh_peer_holdoff_from_candidates(peer_id, now);
+    }
+
+    fn resolved_priority(&self) -> TransportPriority {
+        let Some(spec) = self.priority_spec.as_deref() else {
+            return TransportPriority::auto();
         };
-        self.entries.remove(&key);
-        self.peer_holdoff_until.remove(&peer_id);
+        if let Some((base, default_proto)) = spec.split_once("|default_protocol=") {
+            TransportPriority::parse_or_default(base)
+                .with_compatibility_default_protocol(default_proto)
+        } else {
+            TransportPriority::parse_or_default(spec)
+        }
     }
 
     pub fn clear_peer(&mut self, peer_id: PeerId) {
@@ -797,8 +843,21 @@ mod tests {
 
     #[test]
     fn transport_priority_parses_presets_lists_and_legacy_scopes() {
-        let auto_cases = ["", "   ", "auto", "AUTO", "stealth-first", "Stealth"];
-        for raw in auto_cases {
+        assert_eq!(
+            TransportPriority::auto(),
+            TransportPriority::stealth_fallback()
+        );
+        assert_eq!(
+            TransportPriority::default(),
+            TransportPriority::stealth_fallback()
+        );
+        assert_eq!(
+            TransportPosture::default(),
+            TransportPosture::StealthFallback
+        );
+
+        let stealth_first_cases = ["stealth-first", "Stealth", "stealth-only", "STEALTH-ONLY"];
+        for raw in stealth_first_cases {
             let parsed = TransportPriority::parse(raw).unwrap();
             assert_eq!(
                 parsed.posture(),
@@ -823,9 +882,21 @@ mod tests {
             assert!(!parsed.is_stealth_fallback());
         }
 
-        for raw in ["stealth-fallback", "STEALTH-FALLBACK", "fallback"] {
+        for raw in [
+            "",
+            "   ",
+            "auto",
+            "AUTO",
+            "stealth-fallback",
+            "STEALTH-FALLBACK",
+            "fallback",
+        ] {
             let fallback = TransportPriority::parse(raw).unwrap();
-            assert_eq!(fallback.posture(), TransportPosture::StealthFallback);
+            assert_eq!(
+                fallback.posture(),
+                TransportPosture::StealthFallback,
+                "raw={raw}"
+            );
             assert!(fallback.is_stealth_fallback());
             assert!(!fallback.is_stealth_first());
             assert_eq!(fallback.allowed_auto_dial(), &AllowedAutoDial::All);
@@ -889,8 +960,14 @@ mod tests {
             assert_eq!(with_quic.ordered_ranks()[0], "quic");
         }
 
-        // default_protocol must NOT hijack stealth-first or explicit CSV priority.
-        let stealth_with_default = TransportPriority::parse("auto")
+        // default_protocol must NOT hijack auto (stealth-fallback), stealth-first, or explicit CSV priority.
+        let auto_with_default = TransportPriority::parse("auto")
+            .unwrap()
+            .with_compatibility_default_protocol("tcp");
+        assert_eq!(auto_with_default.ordered_ranks()[0], "quic-hy2");
+        assert_eq!(auto_with_default.ordered_ranks()[1], "tls-stealth");
+
+        let stealth_with_default = TransportPriority::parse("stealth-first")
             .unwrap()
             .with_compatibility_default_protocol("tcp");
         assert_eq!(
@@ -918,19 +995,41 @@ mod tests {
         assert!(is_stealth_scheme("txt-TLS-STEALTH"));
         assert!(!is_stealth_scheme("tcp"));
 
+        // Leading stealth followed by non-stealth enters StealthFallback and keeps 0xdeadbeef
+        // STUN active when TCP hole-punching is enabled, even without UDP in the CSV list.
+        let csv_stealth_tcp = TransportPriority::parse("quic-hy2,tls-stealth,tcp").unwrap();
+        assert_eq!(csv_stealth_tcp.posture(), TransportPosture::StealthFallback);
+        assert!(csv_stealth_tcp.allows_tcp_hole_punch());
+        assert!(!csv_stealth_tcp.allows_udp_hole_punch());
+        assert!(csv_stealth_tcp.allows_stun_responder());
+        assert!(!csv_stealth_tcp.uses_stealth_stun_tid());
+        assert!(!csv_stealth_tcp.allows_passive_udp_hole_punch());
+        assert!(!csv_stealth_tcp.allows_v4_hole_punch_probe());
+
         let csv_multi = TransportPriority::parse(" QUIC-HY2 , quic , tcp , quic-hy2 ").unwrap();
-        assert_eq!(csv_multi.posture(), TransportPosture::Compatibility);
+        assert_eq!(csv_multi.posture(), TransportPosture::StealthFallback);
         assert_eq!(csv_multi.ordered_ranks(), &["quic-hy2", "quic", "tcp"]);
         assert!(csv_multi.allows_auto_dial("quic-hy2"));
         assert!(csv_multi.allows_auto_dial("tcp"));
         assert!(!csv_multi.allows_auto_dial("udp"));
-        assert!(!csv_multi.allows_stun_responder());
-        assert!(csv_multi.uses_stealth_stun_tid());
+        assert!(csv_multi.allows_stun_responder());
+        assert!(!csv_multi.uses_stealth_stun_tid());
         assert!(csv_multi.allows_tcp_hole_punch());
         assert!(!csv_multi.allows_udp_hole_punch());
 
+        // Non-stealth leading scheme classifies as Compatibility.
+        let csv_compat = TransportPriority::parse("tcp,udp,quic-hy2").unwrap();
+        assert_eq!(csv_compat.posture(), TransportPosture::Compatibility);
+        assert!(csv_compat.allows_stun_responder());
+
+        // StealthFallback CSV with neither tcp nor udp (e.g. quic-hy2,wss) keeps STUN responder off.
+        let csv_wss_only = TransportPriority::parse("quic-hy2,wss").unwrap();
+        assert_eq!(csv_wss_only.posture(), TransportPosture::StealthFallback);
+        assert!(!csv_wss_only.allows_stun_responder());
+        assert!(csv_wss_only.uses_stealth_stun_tid());
+
         let legacy = TransportPriority::parse("wan:quic-hy2,quic,wss,tcp;lan:udp,tcp").unwrap();
-        assert_eq!(legacy.posture(), TransportPosture::Compatibility);
+        assert_eq!(legacy.posture(), TransportPosture::StealthFallback);
         assert_eq!(
             legacy.ordered_ranks(),
             &["quic-hy2", "quic", "wss", "tcp", "udp"]
@@ -955,9 +1054,12 @@ mod tests {
             "bogus:quic-hy2",
             "quic-hy2,unknown-scheme",
         ] {
+            let err = TransportPriority::parse(invalid)
+                .expect_err(&format!("expected error for '{invalid}'"))
+                .to_string();
             assert!(
-                TransportPriority::parse(invalid).is_err(),
-                "expected error for '{invalid}'"
+                err.contains("stealth-fallback"),
+                "parse error for '{invalid}' must advertise stealth-fallback: {err}"
             );
         }
     }
@@ -1057,5 +1159,40 @@ mod tests {
         assert!(tracker.is_candidate_cooled_down(peer_id, url, now));
         assert!(tracker.sync_context("wan:quic,tcp", 0x2222));
         assert!(!tracker.is_candidate_cooled_down(peer_id, url, now));
+    }
+
+    #[test]
+    fn partial_upgrade_preserves_higher_rank_holdoff_until_rank0_cooldown_expires() {
+        let mut tracker = UpgradeCooldownTracker::new();
+        let peer_id = 77;
+        let now = Instant::now();
+        tracker.sync_context("quic-hy2,tls-stealth,tcp", 0x3333);
+
+        let hy2_url = "quic-hy2://203.0.113.9:11014";
+        let tls_url = "tls-stealth://203.0.113.9:11014";
+
+        // Rank 0 (quic-hy2) fails and enters 60s cooldown, then rank 1 (tls-stealth) succeeds
+        // as a partial upgrade from rank 2 (tcp -> tls-stealth).
+        let delay = tracker.record_failure(peer_id, hy2_url, now);
+        assert_eq!(delay, Duration::from_secs(60));
+        tracker.record_success(peer_id, tls_url);
+
+        // Peer holdoff MUST remain active for the 60s rank-0 cooldown so the 5s scheduler
+        // does not fire a wasted get_ip_list RPC while rank 0 is still cooled down.
+        assert!(tracker.is_candidate_cooled_down(peer_id, hy2_url, now + Duration::from_secs(5)));
+        assert!(
+            tracker.is_peer_in_holdoff(peer_id, now + Duration::from_secs(5)),
+            "partial rank 2 -> 1 upgrade must preserve holdoff until rank 0 cooldown expires"
+        );
+        assert!(tracker.is_peer_in_holdoff(peer_id, now + Duration::from_secs(59)));
+        assert!(!tracker.is_peer_in_holdoff(peer_id, now + Duration::from_secs(60)));
+
+        // Full upgrade to rank 0 clears all peer cooldowns and holdoff immediately.
+        tracker.record_failure(peer_id, hy2_url, now);
+        tracker.refresh_peer_holdoff_from_candidates(peer_id, now);
+        assert!(tracker.is_peer_in_holdoff(peer_id, now + Duration::from_secs(5)));
+        tracker.record_success(peer_id, hy2_url);
+        assert!(!tracker.is_candidate_cooled_down(peer_id, hy2_url, now));
+        assert!(!tracker.is_peer_in_holdoff(peer_id, now));
     }
 }

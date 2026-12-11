@@ -4,6 +4,15 @@ import InputGroup from 'primevue/inputgroup'
 import InputGroupAddon from 'primevue/inputgroupaddon'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import {
+    buildEndpointUrl,
+    getFallbackEndpointPort,
+    normalizeEndpointUrlSuffix,
+    parseEndpointUrl,
+    supportsEndpointUrlPath,
+    supportsEndpointUrlQuery,
+    type ParsedEndpointUrl,
+} from '../types/network'
 
 const props = defineProps<{
     placeholder?: string
@@ -14,80 +23,17 @@ const { t } = useI18n()
 const url = defineModel<string>({ required: true })
 const editing = ref(false)
 const hostFocused = ref(false)
+const pathFocused = ref(false)
 
-type ParsedUrlValue = {
-    proto: string
-    host: string
-    port: number | null
-    path: string
-}
-
-const parseUrl = (val: string | null | undefined): ParsedUrlValue => {
-    const getValidPort = (portStr: string, proto: string) => {
-        const p = parseInt(portStr)
-        return isNaN(p) ? (props.protos[proto] ?? 11010) : p
-    }
-    const parseByPattern = (input: string): ParsedUrlValue | null => {
-        const trimmed = input.trim()
-        if (!trimmed) {
-            return null
-        }
-        const match = trimmed.match(/^([\w+.-]+):\/\/(.*)$/)
-        const proto = match ? match[1] : 'tcp'
-        const rest = match ? match[2] : trimmed
-        const pathStart = rest.search(/[/?#]/)
-        const authority = pathStart >= 0 ? rest.slice(0, pathStart) : rest
-        const path = pathStart >= 0 ? rest.slice(pathStart) : ''
-        if (!authority) {
-            return null
-        }
-        const hostAndMaybePort = authority.includes('@') ? authority.slice(authority.lastIndexOf('@') + 1) : authority
-        if (hostAndMaybePort.startsWith('[')) {
-            const ipv6End = hostAndMaybePort.indexOf(']')
-            if (ipv6End > 0) {
-                const host = hostAndMaybePort.slice(0, ipv6End + 1)
-                const remain = hostAndMaybePort.slice(ipv6End + 1)
-                // null = no explicit port in URL; do not fabricate a default
-                const port: number | null = remain.startsWith(':') ? getValidPort(remain.slice(1), proto) : null
-                return { proto, host, port, path }
-            }
-        }
-        const portMatch = hostAndMaybePort.match(/^(.*):(\d+)$/)
-        const host = portMatch ? portMatch[1] : hostAndMaybePort
-        // null = no explicit port in URL; buildUrlValue will omit the port entirely,
-        // preserving the protocol's implied standard port (e.g. 443 for wss://).
-        const port: number | null = portMatch ? parseInt(portMatch[2]) : null
-        return { proto, host, port, path }
-    }
-
-    if (!val) {
-        return { proto: 'tcp', host: '', port: props.protos['tcp'] ?? 11010, path: '' }
-    }
-    const parsedByPattern = parseByPattern(val)
-    if (parsedByPattern) {
-        return parsedByPattern
-    }
-    return { proto: 'tcp', host: '', port: null, path: '' }
+const parseUrl = (val: string | null | undefined): ParsedEndpointUrl => {
+    return parseEndpointUrl(val, props.protos)
 }
 
 const internalValue = ref(parseUrl(url.value))
 const defaultHost = '0.0.0.0'
 
-const buildUrlValue = (value: ParsedUrlValue, forceDefaultHost = false) => {
-    const proto = value.proto || 'tcp'
-    const rawHost = (value.host ?? '').trim()
-    const host = rawHost || (forceDefaultHost ? defaultHost : '')
-    const path = supportsPath.value ? normalizePath(value.path) : normalizeQueryOrFragment(value.path)
-    if (!host) {
-        return null
-    }
-    // Omit port when the protocol uses no port (protos value = 0), or when the
-    // original URL had no explicit port (port === null) – avoids overwriting an
-    // implicit standard port (e.g. 443 for wss) with an EasyTier default (11012).
-    if (props.protos[proto] === 0 || value.port === null) {
-        return `${proto}://${host}${path}`
-    }
-    return `${proto}://${host}:${value.port}${path}`
+const buildUrlValue = (value: ParsedEndpointUrl, forceDefaultHost = false) => {
+    return buildEndpointUrl(value, props.protos, forceDefaultHost, defaultHost)
 }
 
 const syncUrlFromInternal = (forceDefaultHost = false) => {
@@ -107,7 +53,18 @@ const onHostFocus = () => {
     hostFocused.value = true
 }
 
+const onPathFocus = () => {
+    pathFocused.value = true
+}
+
+const onPathBlur = () => {
+    pathFocused.value = false
+    internalValue.value.path = normalizeEndpointUrlSuffix(internalValue.value.proto, internalValue.value.path)
+    syncUrlFromInternal(false)
+}
+
 const onDialogConfirm = () => {
+    internalValue.value.path = normalizeEndpointUrlSuffix(internalValue.value.proto, internalValue.value.path)
     syncUrlFromInternal(true)
     editing.value = false
 }
@@ -117,25 +74,34 @@ const isNoPortProto = computed(() => {
 })
 
 const supportsPath = computed(() => {
-    const proto = internalValue.value.proto
-    return proto === 'ws' || proto === 'wss' || proto === 'http' || proto === 'https'
+    return supportsEndpointUrlPath(internalValue.value.proto)
 })
 
-const normalizePath = (path: string) => {
-    const trimmed = path.trim()
-    if (!trimmed)
-        return ''
-    return trimmed.startsWith('/') || trimmed.startsWith('?') || trimmed.startsWith('#') ? trimmed : `/${trimmed}`
-}
+const supportsQuery = computed(() => {
+    return supportsEndpointUrlQuery(internalValue.value.proto)
+})
 
-const normalizeQueryOrFragment = (path: string) => {
-    const trimmed = path.trim()
-    return trimmed.startsWith('?') || trimmed.startsWith('#') ? trimmed : ''
-}
+const supportsSuffix = computed(() => {
+    return supportsPath.value || supportsQuery.value
+})
+
+const suffixPlaceholder = computed(() => {
+    if (supportsPath.value) {
+        return '/mypath'
+    }
+    if (internalValue.value.proto === 'tls-stealth') {
+        return '?sni=&alpn=&fallback='
+    }
+    return '?sni=&stealth=salamander&profile=hybrid-stream'
+})
+
+const fallbackPortLabel = computed(() => {
+    return String(getFallbackEndpointPort(internalValue.value.proto, props.protos))
+})
 
 // Sync from external
 watch(() => url.value, (newVal) => {
-    if (hostFocused.value) {
+    if (hostFocused.value || pathFocused.value) {
         return
     }
     const parsed = parseUrl(newVal)
@@ -192,10 +158,11 @@ const onProtoChange = (newProto: string) => {
                     <span style="font-weight: bold">:</span>
                 </InputGroupAddon>
                 <InputNumber v-model="internalValue.port" :format="false" :min="1" :max="65535" class="max-w-24"
-                    :placeholder="String(protos[internalValue.proto] ?? 11010)" fluid />
+                    :placeholder="fallbackPortLabel" fluid />
             </template>
-            <template v-if="supportsPath">
-                <InputText v-model="internalValue.path" placeholder="/mypath" class="grow" />
+            <template v-if="supportsSuffix">
+                <InputText v-model="internalValue.path" :placeholder="suffixPlaceholder" class="grow min-w-0"
+                    @focus="onPathFocus" @blur="onPathBlur" />
             </template>
             <!-- Rendered in both responsive branches; keep action slot content free of side effects and duplicate IDs. -->
             <slot name="actions"></slot>
@@ -226,11 +193,12 @@ const onProtoChange = (newProto: string) => {
                 <div v-if="!isNoPortProto" class="flex flex-col gap-2">
                     <label>{{ t('port') }}</label>
                     <InputNumber v-model="internalValue.port" :format="false" :min="1" :max="65535" class="w-full"
-                        :placeholder="String(protos[internalValue.proto] ?? 11010)" />
+                        :placeholder="fallbackPortLabel" />
                 </div>
-                <div v-if="supportsPath" class="flex flex-col gap-2">
-                    <label>{{ t('path') }}</label>
-                    <InputText v-model="internalValue.path" placeholder="/mypath" class="w-full" />
+                <div v-if="supportsSuffix" class="flex flex-col gap-2">
+                    <label>{{ supportsPath ? t('path') : t('query_params') }}</label>
+                    <InputText v-model="internalValue.path" :placeholder="suffixPlaceholder" class="w-full"
+                        @focus="onPathFocus" @blur="onPathBlur" />
                 </div>
             </div>
             <template #footer>

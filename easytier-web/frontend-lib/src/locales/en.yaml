@@ -10,7 +10,7 @@ initial_nodes_help: |
   • Leaving it empty = the node starts alone until others connect to it, or you connect it later yourself.
   • Direct or indirect connectivity, including through relay nodes, can form one network.
   Initial nodes can be your own nodes or ones shared by others.
-initial_node_placeholder: "Example: node.example.com"
+initial_node_placeholder: "Example: quic-hy2://203.0.113.10:11014"
 virtual_ipv4: Virtual IPv4
 virtual_ipv4_dhcp: DHCP
 network_name: Network Name
@@ -72,6 +72,7 @@ listener_urls: Listener URLs
 rpc_port: RPC Port
 port: Port
 path: Path
+query_params: Query Parameters
 rpc_portal_whitelists: RPC Whitelist
 config_network: Config Network
 running: Running
@@ -299,7 +300,7 @@ instance_recv_bps_limit_placeholder: Leave blank for no limit
 mapped_listeners: Map Listeners
 mapped_listeners_help: |
   Manually specify the public address of the listener, other nodes can use this address to connect to this node.
-  e.g.: tcp://123.123.123.123:11223, can specify multiple.
+  e.g.: quic-hy2://203.0.113.10:11014, can specify multiple.
 
 status:
   version: Version
@@ -513,7 +514,7 @@ web:
     secure_mode_hint: Noise encrypted handshakes with identity verification; enables temporary credentials. Member instances restart on change
     virtual_cidr_hint: Defaults to /24 when the subnet mask is omitted. When set, members get static IPs assigned from this subnet in join order (.1, .2, ...); leave empty for node-negotiated DHCP
     virtual_cidr_placeholder: e.g. 10.200.0.0 (defaults to /24), empty for auto
-    peer_urls_placeholder: One peer URL per line, e.g. tcp://10.0.0.1:11010
+    peer_urls_placeholder: One peer URL per line, e.g. quic-hy2://203.0.113.10:11014
     network_secret_placeholder: Leave empty to generate automatically
     create_hint: Enter your own network secret or leave it empty to generate one. It can be changed or reset later in network settings
     gateway_mode: Gateway
@@ -819,10 +820,10 @@ enable_udp_fec_quic_help: Enable forward error correction for QUIC UDP proxy tun
 
 transport_priority: Transport Priority
 transport_priority_help: |
-  Select a preset profile (auto, stealth-first, stealth-fallback, speed-first, compatibility-first) or enter a comma-separated protocol list (e.g. quic-hy2,tls-stealth,udp,tcp).
-  Leave blank or auto for stealth-first quic-hy2 and tls-stealth defaults.
-transport_priority_placeholder: "auto (or e.g. quic-hy2,tls-stealth,udp,tcp)"
-transport_priority_preset_auto: Auto (Stealth Default)
+  Select a preset profile (auto, stealth-first, stealth-fallback, speed-first, compatibility-first) or enter a comma-separated protocol list (e.g. quic-hy2,tls-stealth,tcp,udp).
+  Default auto (Stealth Fallback) prioritizes quic-hy2 and tls-stealth (:11014) while keeping tcp/udp (:11010), STUN, and hole-punching enabled for backward compatibility. Choose Stealth First for strict :11014-only stealth lockdown.
+transport_priority_placeholder: "auto (or e.g. quic-hy2,tls-stealth,tcp,udp)"
+transport_priority_preset_auto: Auto (Stealth Fallback)
 transport_priority_preset_stealth_first: Stealth First
 transport_priority_preset_stealth_fallback: Stealth Fallback
 transport_priority_preset_speed_first: Speed First

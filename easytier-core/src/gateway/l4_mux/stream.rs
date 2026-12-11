@@ -791,13 +791,13 @@ impl AsyncWrite for L4MuxStream {
                             n
                         };
                         let window_delta = this.inner.take_window_delta_for_piggyback();
-                        let frame = L4MuxTcpFrame::Data(L4MuxData {
-                            stream_id: this.inner.id.stream_id,
-                            from_responder: !this.inner.id.is_initiator,
+                        let mut pkt = L4MuxTcpFrame::encode_data_slice_to_zc_packet(
+                            this.inner.id.stream_id,
+                            !this.inner.id.is_initiator,
                             window_delta,
-                            payload: Bytes::copy_from_slice(&buf[..chunk_len]),
-                        });
-                        let mut pkt = frame.encode_to_zc_packet().map_err(|err| {
+                            &buf[..chunk_len],
+                        )
+                        .map_err(|err| {
                             io::Error::new(io::ErrorKind::InvalidInput, err.to_string())
                         })?;
                         pkt.set_l4_mux_shard_key(Some(this.inner.id.shard_key));

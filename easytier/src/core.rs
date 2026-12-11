@@ -1802,36 +1802,7 @@ fn parse_socks5_portal(raw: &str, prefer_ipv6_bind: bool) -> anyhow::Result<url:
 }
 
 fn validate_stealth_cert_key_files(flags: &Flags) -> anyhow::Result<()> {
-    let cert = flags.stealth_cert_path.trim();
-    let key = flags.stealth_key_path.trim();
-    if cert.is_empty() && key.is_empty() {
-        return Ok(());
-    }
-    if cert.is_empty() || key.is_empty() {
-        anyhow::bail!("stealth_cert_path and stealth_key_path must both be configured together");
-    }
-    #[cfg(any(feature = "quic", feature = "tls-stealth"))]
-    {
-        let sni = if flags.stealth_sni.trim().is_empty() {
-            "auto.example.com"
-        } else {
-            flags.stealth_sni.trim()
-        };
-        crate::tunnel::stealth_tls::build_tls13_server_config(
-            sni,
-            Some(std::path::Path::new(cert)),
-            Some(std::path::Path::new(key)),
-            Vec::new(),
-        )?;
-    }
-    #[cfg(not(any(feature = "quic", feature = "tls-stealth")))]
-    {
-        std::fs::metadata(cert)
-            .with_context(|| format!("failed to access stealth_cert_path '{cert}'"))?;
-        std::fs::metadata(key)
-            .with_context(|| format!("failed to access stealth_key_path '{key}'"))?;
-    }
-    Ok(())
+    crate::tunnel::validate_stealth_cert_key_files(flags)
 }
 
 async fn validate_config(cli: &Cli) -> anyhow::Result<()> {
@@ -2056,8 +2027,21 @@ mod tests {
                 .flatten()
                 .collect();
                 assert_eq!(
-                    Cli::parse_listeners(false, vec![input.to_string()]).unwrap(),
+                    Cli::parse_listeners_with_priority(
+                        false,
+                        vec![input.to_string()],
+                        &TransportPriority::stealth_first(),
+                    )
+                    .unwrap(),
                     expected_stealth
+                );
+
+                let mut expected_auto = expected_stealth;
+                expected_auto.push(compat_map(&IpScheme::Tcp));
+                expected_auto.push(compat_map(&IpScheme::Udp));
+                assert_eq!(
+                    Cli::parse_listeners(false, vec![input.to_string()]).unwrap(),
+                    expected_auto
                 );
             }
         }
@@ -2741,15 +2725,36 @@ virtual_ip = "10.144.144.9/24"
     fn parse_listeners_defaults_to_stealth_first_quic_hy2_and_honors_compatibility_opt_in() {
         #[cfg(any(feature = "quic", feature = "tls-stealth"))]
         {
-            let bare = Cli::parse_listeners(false, vec!["11010".to_owned()]).unwrap();
-            let expected_bare: Vec<String> = [
+            let expected_stealth: Vec<String> = [
                 cfg!(feature = "quic").then(|| "quic-hy2://0.0.0.0:11014".to_owned()),
                 cfg!(feature = "tls-stealth").then(|| "tls-stealth://0.0.0.0:11014".to_owned()),
             ]
             .into_iter()
             .flatten()
             .collect();
+            let stealth_only = Cli::parse_listeners_with_priority(
+                false,
+                vec!["11010".to_owned()],
+                &TransportPriority::stealth_first(),
+            )
+            .unwrap();
+            assert_eq!(stealth_only, expected_stealth);
+
+            let mut expected_bare = expected_stealth.clone();
+            expected_bare.push("tcp://0.0.0.0:11010".to_owned());
+            expected_bare.push("udp://0.0.0.0:11010".to_owned());
+            let bare = Cli::parse_listeners(false, vec!["11010".to_owned()]).unwrap();
             assert_eq!(bare, expected_bare);
+            assert!(
+                !bare.iter().any(|u| {
+                    u.starts_with("ws://")
+                        || u.starts_with("wss://")
+                        || u.starts_with("wg://")
+                        || u.starts_with("quic://")
+                        || u.starts_with("faketcp://")
+                }),
+                "default auto StealthFallback must expand ONLY the 4 clean listeners: {bare:?}"
+            );
         }
 
         #[cfg(feature = "quic")]
@@ -2824,19 +2829,68 @@ virtual_ip = "10.144.144.9/24"
             .network_options
             .merge_into(&fallback_cfg)
             .unwrap();
-        let fallback_listeners = fallback_cfg.get_listener_uris();
+        let fallback_listeners: Vec<String> = fallback_cfg
+            .get_listener_uris()
+            .into_iter()
+            .map(|u| u.to_string())
+            .collect();
         assert!(
             fallback_listeners
                 .iter()
-                .any(|u| u.as_str() == "tcp://0.0.0.0:11010"),
-            "stealth-fallback without -l must include legacy tcp://0.0.0.0:11010: {fallback_listeners:?}"
+                .any(|u| u == "tcp://0.0.0.0:11010")
+                && fallback_listeners
+                    .iter()
+                    .any(|u| u == "udp://0.0.0.0:11010"),
+            "stealth-fallback without -l must include legacy tcp/udp :11010: {fallback_listeners:?}"
+        );
+        assert!(
+            !fallback_listeners.iter().any(|u| {
+                u.starts_with("ws://")
+                    || u.starts_with("wss://")
+                    || u.starts_with("wg://")
+                    || u.starts_with("quic://")
+                    || u.starts_with("faketcp://")
+            }),
+            "stealth-fallback without -l must NOT auto-bind ws/wss/wg/quic/faketcp: {fallback_listeners:?}"
         );
         #[cfg(feature = "tls-stealth")]
         assert!(
             fallback_listeners
                 .iter()
-                .any(|u| u.as_str() == "tls-stealth://0.0.0.0:11014"),
+                .any(|u| u == "tls-stealth://0.0.0.0:11014"),
             "stealth-fallback without -l must include tls-stealth://0.0.0.0:11014: {fallback_listeners:?}"
+        );
+
+        let default_auto_cfg = TomlConfigLoader::default();
+        NetworkOptions::default()
+            .merge_into(&default_auto_cfg)
+            .unwrap();
+        let default_auto_listeners: Vec<String> = default_auto_cfg
+            .get_listener_uris()
+            .into_iter()
+            .map(|u| u.to_string())
+            .collect();
+        assert_eq!(
+            default_auto_listeners, fallback_listeners,
+            "default omitted --transport-priority must match stealth-fallback 4-listener expansion"
+        );
+
+        let stealth_first_matches = cli_command()
+            .try_get_matches_from(["easytier-core", "--transport-priority", "stealth-first"])
+            .unwrap();
+        let mut stealth_first_cli = Cli::from_arg_matches(&stealth_first_matches).unwrap();
+        stealth_first_cli.network_options.flags = flags_from(&stealth_first_matches).unwrap();
+        let stealth_first_cfg = TomlConfigLoader::default();
+        stealth_first_cli
+            .network_options
+            .merge_into(&stealth_first_cfg)
+            .unwrap();
+        let stealth_first_listeners = stealth_first_cfg.get_listener_uris();
+        assert!(
+            !stealth_first_listeners
+                .iter()
+                .any(|u| u.port() == Some(11010)),
+            "stealth-first without -l must NOT bind :11010: {stealth_first_listeners:?}"
         );
 
         let invalid_matches = cli_command()

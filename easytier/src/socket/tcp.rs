@@ -102,6 +102,32 @@ impl AsyncWrite for RuntimeTcpSocket {
         }
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.inner {
+            RuntimeTcpSocketInner::Tcp(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            RuntimeTcpSocketInner::Unix(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "faketcp")]
+            RuntimeTcpSocketInner::FakeTcp(socket) => {
+                Pin::new(socket).poll_write_vectored(cx, bufs)
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match &self.inner {
+            RuntimeTcpSocketInner::Tcp(stream) => stream.is_write_vectored(),
+            #[cfg(unix)]
+            RuntimeTcpSocketInner::Unix(stream) => stream.is_write_vectored(),
+            #[cfg(feature = "faketcp")]
+            RuntimeTcpSocketInner::FakeTcp(socket) => socket.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.inner {
             RuntimeTcpSocketInner::Tcp(stream) => Pin::new(stream).poll_flush(cx),
@@ -198,8 +224,12 @@ impl VirtualTcpListener for RuntimeTcpListener {
     async fn accept(&self) -> io::Result<(Self::Socket, SocketAddr)> {
         let (stream, addr) = self.listener.accept().await?;
         protect_native_socket(&SockRef::from(&stream), self.need_protect).await?;
-        if self.purpose == TcpListenPurpose::ProxyNat {
-            prepare_proxy_tcp_socket(&stream)?;
+        match self.purpose {
+            TcpListenPurpose::ProxyNat => prepare_proxy_tcp_socket(&stream)?,
+            TcpListenPurpose::DirectConnect
+            | TcpListenPurpose::ManualConnect
+            | TcpListenPurpose::HolePunch => prepare_tunnel_tcp_socket(&stream),
+            _ => {}
         }
         Ok((RuntimeTcpSocket::new(stream), addr))
     }
@@ -331,7 +361,41 @@ fn prepare_connected_tcp_socket(stream: &TcpStream, purpose: TcpSocketPurpose) -
     match purpose {
         TcpSocketPurpose::ProxyNat => prepare_proxy_tcp_socket(stream),
         TcpSocketPurpose::StunProbe => SockRef::from(stream).set_linger(Some(Duration::ZERO)),
+        TcpSocketPurpose::DirectConnect
+        | TcpSocketPurpose::ManualConnect
+        | TcpSocketPurpose::HolePunch => {
+            prepare_tunnel_tcp_socket(stream);
+            Ok(())
+        }
         _ => Ok(()),
+    }
+}
+
+fn prepare_tunnel_tcp_socket(stream: &TcpStream) {
+    const TUNNEL_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+    const TUNNEL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+    let keepalive = TcpKeepalive::new()
+        .with_time(TUNNEL_KEEPALIVE_IDLE)
+        .with_interval(TUNNEL_KEEPALIVE_INTERVAL);
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        // Best-effort upgrade tunnel TCP sockets from kernel default (typically cubic) to bbr
+        // for lossy high-RTT WAN tunnels; silently ignore errors if tcp_bbr is unavailable.
+        const BBR: &[u8] = b"bbr";
+        unsafe {
+            let _ = nix::libc::setsockopt(
+                stream.as_raw_fd(),
+                nix::libc::IPPROTO_TCP,
+                nix::libc::TCP_CONGESTION,
+                BBR.as_ptr().cast(),
+                3,
+            );
+        }
     }
 }
 
@@ -412,5 +476,118 @@ mod tests {
             native_reuse_addr(&TcpBindOptions::default()),
             native_reuse_addr_default()
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_tcp_socket_forwards_vectored_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let mut client = RuntimeTcpSocket::new(client.unwrap());
+        let (mut server, _) = accepted.unwrap();
+
+        assert!(client.is_write_vectored());
+        let slices = [
+            io::IoSlice::new(b"tls-record-1|"),
+            io::IoSlice::new(b"tls-record-2|"),
+            io::IoSlice::new(b"tls-record-3"),
+        ];
+        let total_len: usize = slices.iter().map(|s| s.len()).sum();
+        let written = client.write_vectored(&slices).await.unwrap();
+        assert_eq!(written, total_len);
+        client.flush().await.unwrap();
+
+        let mut received = vec![0u8; total_len];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, b"tls-record-1|tls-record-2|tls-record-3");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_tunnel_tcp_sockets_attempt_bbr_without_touching_proxy_nat() {
+        use std::os::fd::AsRawFd as _;
+
+        fn read_tcp_congestion(stream: &TcpStream) -> String {
+            let mut buf = [0u8; 32];
+            let mut len = buf.len() as nix::libc::socklen_t;
+            let rc = unsafe {
+                nix::libc::getsockopt(
+                    stream.as_raw_fd(),
+                    nix::libc::IPPROTO_TCP,
+                    nix::libc::TCP_CONGESTION,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            let nul_pos = buf[..len as usize]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(len as usize);
+            String::from_utf8_lossy(&buf[..nul_pos]).into_owned()
+        }
+
+        let default_cc = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+
+        let tunnel_listener = bind_tcp_listener(
+            TcpListenOptions::direct_connect("127.0.0.1:0".parse().unwrap()).with_bind(
+                TcpBindOptions::default()
+                    .with_local_addr(Some("127.0.0.1:0".parse().unwrap()))
+                    .with_need_protect(false),
+            ),
+        )
+        .await
+        .unwrap();
+        let tunnel_addr = tunnel_listener.local_addr().unwrap();
+        let (outbound, accepted) = tokio::join!(
+            connect_tcp(
+                TcpConnectOptions::direct_connect(tunnel_addr)
+                    .with_bind(TcpBindOptions::default().with_need_protect(false))
+            ),
+            tunnel_listener.accept()
+        );
+        let outbound = outbound.unwrap();
+        let (accepted_sock, _) = accepted.unwrap();
+
+        // Read tcp_available_congestion_control AFTER prepare_tunnel_tcp_socket's setsockopt("bbr")
+        // so demand-loaded tcp_bbr.ko on Linux kernels is visible and asserted.
+        let bbr_available =
+            std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+                .map(|s| s.split_whitespace().any(|alg| alg == "bbr"))
+                .unwrap_or(false);
+        if bbr_available {
+            let RuntimeTcpSocketInner::Tcp(out_stream) = &outbound.inner else {
+                unreachable!()
+            };
+            let RuntimeTcpSocketInner::Tcp(in_stream) = &accepted_sock.inner else {
+                unreachable!()
+            };
+            assert_eq!(read_tcp_congestion(out_stream), "bbr");
+            assert_eq!(read_tcp_congestion(in_stream), "bbr");
+        }
+
+        // ProxyNat sockets must NOT force BBR when system default is non-bbr.
+        let proxy_listener =
+            bind_tcp_listener(TcpListenOptions::proxy_nat("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (proxy_out, proxy_in) = tokio::join!(
+            connect_tcp(
+                TcpConnectOptions::proxy_nat(proxy_addr)
+                    .with_bind(TcpBindOptions::default().with_need_protect(false))
+            ),
+            proxy_listener.accept()
+        );
+        let proxy_out = proxy_out.unwrap();
+        let _ = proxy_in.unwrap();
+        if !default_cc.is_empty() && default_cc != "bbr" {
+            let RuntimeTcpSocketInner::Tcp(proxy_stream) = &proxy_out.inner else {
+                unreachable!()
+            };
+            assert_eq!(read_tcp_congestion(proxy_stream), default_cc);
+        }
     }
 }

@@ -1,6 +1,8 @@
-use std::{hash::Hash, time::Duration, time::Instant};
+use std::hash::Hash;
 
 use dashmap::DashMap;
+
+use crate::foundation::time::{Duration, Instant};
 
 /// A thread-safe set whose entries expire after a per-insert TTL.
 ///

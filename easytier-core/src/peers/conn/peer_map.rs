@@ -36,11 +36,17 @@ use crate::peers::{
     route::{ArcRoute, NextHopPolicy},
 };
 
-/// Returns `true` when `version` identifies a legacy EasyTier `v3.0.x` peer whose
-/// `PeerFeatureFlag` protobuf field tag `12` meant `stealth_supported` rather than `l4_mux`.
+/// Returns `true` when `version` identifies a legacy pre-`2.7` (`<= 2.6.x`, including
+/// `2.6.4..2.6.10` stealth fork builds such as `2.6.9-030d17e7~`), `v3.0.x`, or empty-version
+/// peer whose `PeerFeatureFlag` protobuf field tag `12` predates `L4Mux` or meant
+/// `stealth_supported` rather than `l4_mux`.
 pub(crate) fn is_legacy_v3_peer_version(version: &str) -> bool {
-    let trimmed = version.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next().unwrap_or("");
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let trimmed = trimmed.trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+', '~']).next().unwrap_or("");
     let mut parts = core.split('.');
     let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
         return false;
@@ -48,7 +54,7 @@ pub(crate) fn is_legacy_v3_peer_version(version: &str) -> bool {
     let Some(minor) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
         return false;
     };
-    major == 3 && minor == 0
+    major < 2 || (major == 2 && minor <= 6) || (major == 3 && minor == 0)
 }
 
 pub struct PeerMap {
@@ -206,7 +212,7 @@ impl PeerMap {
             tracing::debug!(
                 peer_id,
                 easytier_version = %info.easytier_version,
-                "suppressing l4_mux for legacy v3.0.x peer whose PeerFeatureFlag tag 12 means stealth_supported"
+                "suppressing l4_mux for legacy <=2.6.x / v3.0.x / empty-version peer whose PeerFeatureFlag tag 12 predates l4_mux or means stealth_supported"
             );
             return false;
         }
@@ -725,7 +731,18 @@ mod tests {
 
     #[test]
     fn legacy_v3_peer_version_classifier_matches_only_3_0_x() {
-        for v3 in [
+        for legacy in [
+            "",
+            "   ",
+            "0.9.1",
+            "1.5.2",
+            "2.0.0",
+            "2.4.5",
+            "2.6.0",
+            "2.6.4",
+            "2.6.9-030d17e7~",
+            "v2.6.9-030d17e7~",
+            "2.6.10",
             "3.0.16-4-391c191c",
             "3.0.12",
             "3.0.0",
@@ -733,20 +750,27 @@ mod tests {
             " V3.0.1+abc ",
             "3.0",
         ] {
-            assert!(is_legacy_v3_peer_version(v3), "expected true for {v3}");
+            assert!(
+                is_legacy_v3_peer_version(legacy),
+                "expected legacy non-L4Mux classification for '{legacy}'"
+            );
         }
-        for non_v3_0 in [
-            "",
+        for modern in [
             "test",
+            "2.7.0",
             "2.7.1",
             "2.7.1-ci",
+            "2.7.1-425c2390",
+            "v2.7.1",
+            "2.8.0",
             "3.1.0",
             "4.0.0-5-abc",
             "v4.0.0",
+            "4.0.0-6",
         ] {
             assert!(
-                !is_legacy_v3_peer_version(non_v3_0),
-                "expected false for {non_v3_0}"
+                !is_legacy_v3_peer_version(modern),
+                "expected false for modern version '{modern}'"
             );
         }
     }
@@ -800,45 +824,47 @@ mod tests {
         let (sender, _receiver) = create_packet_recv_chan();
         let peers = PeerMap::new(sender, context, 1);
 
-        let flag_with_tag12 = PeerFeatureFlag {
-            l4_mux: true,
-            ..Default::default()
-        };
+        let table: &[(PeerId, &str, bool, bool)] = &[
+            (2, "", true, false),
+            (3, "   ", true, false),
+            (4, "1.9.3", true, false),
+            (5, "2.6.4", true, false),
+            (6, "2.6.9-030d17e7~", true, false),
+            (7, "2.6.10", true, false),
+            (8, "3.0.16-4-391c191c", true, false),
+            (9, "2.7.1", false, false),
+            (10, "2.7.1-425c2390", true, true),
+            (11, "2.7.1-ci", true, true),
+            (12, "4.0.0-5-df3550e0", true, true),
+            (13, "4.0.0-6", false, false),
+        ];
+
         let mut route_peers = HashMap::new();
-        route_peers.insert(
-            2,
-            RoutePeerInfo {
-                peer_id: 2,
-                easytier_version: "3.0.16-4-391c191c".to_owned(),
-                feature_flag: Some(flag_with_tag12),
-                ..Default::default()
-            },
-        );
-        route_peers.insert(
-            3,
-            RoutePeerInfo {
-                peer_id: 3,
-                easytier_version: "4.0.0-5-abc".to_owned(),
-                feature_flag: Some(flag_with_tag12),
-                ..Default::default()
-            },
-        );
-        route_peers.insert(
-            4,
-            RoutePeerInfo {
-                peer_id: 4,
-                easytier_version: String::new(),
-                feature_flag: Some(flag_with_tag12),
-                ..Default::default()
-            },
-        );
+        for &(peer_id, version, tag12, _) in table {
+            route_peers.insert(
+                peer_id,
+                RoutePeerInfo {
+                    peer_id,
+                    easytier_version: version.to_owned(),
+                    feature_flag: Some(PeerFeatureFlag {
+                        l4_mux: tag12,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
         peers
             .add_route(Arc::new(VersionedPeerRoute { peers: route_peers }))
             .await;
 
         assert!(!peers.peer_supports_l4_mux(1).await);
-        assert!(!peers.peer_supports_l4_mux(2).await);
-        assert!(peers.peer_supports_l4_mux(3).await);
-        assert!(peers.peer_supports_l4_mux(4).await);
+        for &(peer_id, version, tag12, expected) in table {
+            assert_eq!(
+                peers.peer_supports_l4_mux(peer_id).await,
+                expected,
+                "peer_id={peer_id}, version='{version}', tag12={tag12}"
+            );
+        }
     }
 }

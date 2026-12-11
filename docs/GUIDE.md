@@ -3,8 +3,8 @@
 [简体中文指南](GUIDE_CN.md) | [English Home](../README.md) | [Benchmarks & v3 Migration Matrix](v4-performance-and-migration.md) | [Docs Index](README.md)
 
 > [!IMPORTANT]
-> This guide covers **EasyTier `v4` ([`lovitus/EasyTier`](https://github.com/lovitus/EasyTier/releases))**.
-> Legacy `v3` manuals (embedded Leaf / Mihomo / GOST / HEV sidecars, `[policy_proxy]`, `quic-brutal://`, `--nic-backend`) are **deprecated and archived** (see [`docs/archive/v3-legacy/README.md`](archive/v3-legacy/README.md)). Upstream `easytier.cn` documentation describes official `v2.x` defaults, which differ from `v4`'s stealth-first default listener (`quic-hy2://:11014`) and flags.
+> This guide covers **EasyTier `v4` (`v4.0.0-6+`, [`lovitus/EasyTier`](https://github.com/lovitus/EasyTier/releases))**.
+> Legacy `v3` manuals (embedded Leaf / Mihomo / GOST / HEV sidecars, `[policy_proxy]`, `quic-brutal://`, `--nic-backend`) are **deprecated and archived** (see [`docs/archive/v3-legacy/README.md`](archive/v3-legacy/README.md)). Upstream `easytier.cn` documentation describes official `v2.x` defaults, which differ from `v4`'s dual-stealth priority (`quic-hy2://:11014` UDP + `tls-stealth://:11014` TCP with `:11010` TCP/UDP fallback under default `auto` / `StealthFallback`) and `v4` flags.
 
 ---
 
@@ -12,10 +12,10 @@
 
 1. [At a Glance: Official `v2.7.1` vs Legacy `v3` vs `v4`](#1-at-a-glance-official-v271-vs-legacy-v3-vs-v4)
 2. [Installation & Service Deployment](#2-installation--service-deployment)
-3. [5-Minute Quick Start (Default Stealth-First Mesh)](#3-5-minute-quick-start-default-stealth-first-mesh)
+3. [5-Minute Quick Start (Default Stealth-Fallback Mesh)](#3-5-minute-quick-start-default-stealth-fallback-mesh)
 4. [Scenario Recipes (CLI & TOML)](#4-scenario-recipes-cli--toml)
-   - [4.1 Zero-Maintenance Stealth-First Mesh (`quic-hy2://` Auto-SNI)](#41-zero-maintenance-stealth-first-mesh-quic-hy2-auto-sni)
-   - [4.2 Full-Packet `Salamander` Obfuscation & Custom SNI / PEM Certs](#42-full-packet-salamander-obfuscation--custom-sni--pem-certs)
+   - [4.1 Zero-Maintenance Dual-Stealth Mesh (`quic-hy2://` + `tls-stealth://` Auto-SNI & `stealth-first` Lockdown)](#41-zero-maintenance-dual-stealth-mesh-quic-hy2--tls-stealth-auto-sni--stealth-first-lockdown)
+   - [4.2 Full-Packet `Salamander` Obfuscation, Custom SNI / PEM Certs & `--stealth-fallback-addr` Real-Site Splice](#42-full-packet-salamander-obfuscation-custom-sni--pem-certs---stealth-fallback-addr-real-site-splice)
    - [4.3 Weak-Network & Cross-Border Tuning (`--quic-hy2-profile` & Brutal)](#43-weak-network--cross-border-tuning---quic-hy2-profile--brutal)
    - [4.4 Constrained Containers / Routers (`--no-tun` + `L4Mux` + `SOCKS5`) & External Clash / Mihomo / `sing-box` Chaining](#44-constrained-containers--routers---no-tun--l4mux--socks5--external-clash--mihomo--sing-box-chaining)
    - [4.5 100% Official Upstream `v2.6.x / v2.7.x` Interoperability](#45-100-official-upstream-v26x--v27x-interoperability)
@@ -30,17 +30,17 @@
 
 ## 1. At a Glance: Official `v2.7.1` vs Legacy `v3` vs `v4`
 
-EasyTier `v4` is rebuilt cleanly atop upstream `EasyTier v2.7.1`, retiring `v3`'s multi-process proxy sidecars while delivering stealth-first `quic-hy2://`, weak-network performance, high-throughput `--no-tun` (`L4Mux`), low memory footprint, and 100% opt-in upstream compatibility:
+EasyTier `v4` is rebuilt cleanly atop upstream `EasyTier v2.7.1`, retiring `v3`'s multi-process proxy sidecars while delivering dual stealth transports (`quic-hy2://` UDP + `tls-stealth://` TCP), zero-config mixed-cluster `StealthFallback` interop, weak-network performance, high-throughput `--no-tun` (`L4Mux`), and low memory footprint:
 
-| Dimension | Official Upstream `v2.7.1` | Retired Legacy `v3` (`v3.0.16-4`) | Current `v4` (`v4.0.0-3+`) |
+| Dimension | Official Upstream `v2.7.1` | Retired Legacy `v3` (`v3.0.16-4`) | Current `v4` (`v4.0.0-6+`) |
 | --- | --- | --- | --- |
 | **Packaging & Footprint** | Single binary | 5–9 binaries (embedded Leaf/Mihomo/GOST/HEV; `264–349 MiB` loaded RSS) | **Single static binary** (`~7.9 MiB` Linux x86_64 musl; `~28–31 MiB` idle RSS, `~34–66 MiB` under heavy load) |
-| **Default Bare Listener (`-l 11010` or default)** | Unmasked `TCP/UDP 11010`, `WS/WG 11011`, `WSS/QUIC 11012` | Multi-scheme + custom outer XOR/AEAD (`~87 Mbps` double-AEAD ceiling) | **Stealth-First default**: binds only `quic-hy2://0.0.0.0:11014` (+ optional `[::]:11014`); suppresses `0xdeadbeef` STUN & raw hole-punching |
-| **Anti-DPI & Stealth** | None (cleartext `ETQ1`/TCP/UDP/WG wire headers) | Custom rolling-window outer wrapper (incompatible wire with upstream) | Real **TLS 1.3 HTTP/3 (`ALPN="h3"`)** + deterministic `network_name`-bound **auto-SNI** + ephemeral P-256 certs + **RFC 9114 `404` active-probe decoy** + optional 8-byte **Salamander** obfuscation with kernel GSO/GRO & inline fallback |
-| **Weak-Network & Congestion Control** | Standard TCP/UDP/KCP/QUIC proxy | Separate `quic-brutal://` scheme | Integrated in `quic-hy2://`: reordering-tolerant **`jitter-bbr`** default, opt-in **`hybrid-stream`** (`6.8x–26x` under 1–5% loss), and storm-safe **Brutal** (`--quic-tx-mbps`) |
-| **Hardware Offload & `1x` AEAD** | Double encryption (TLS/QUIC + inner AEAD) | Double software AEAD copy | Direct 1-hop `Data` packets over mutually secret-authenticated `quic-hy2` skip redundant inner software AEAD (multi-hop relays & control frames retain full inner encryption) |
+| **Default Bare Listener (`-l 11010` or default)** | Unmasked `TCP/UDP 11010`, `WS/WG 11011`, `WSS/QUIC 11012` | Multi-scheme + custom outer XOR/AEAD (`~87 Mbps` double-AEAD ceiling) | **Default `auto` (`StealthFallback`)**: binds 4 clean listeners `quic-hy2://0.0.0.0:11014` (`11014/UDP`), `tls-stealth://0.0.0.0:11014` (`11014/TCP`), `tcp://0.0.0.0:11010`, and `udp://0.0.0.0:11010` (+ optional `[::]`), keeping `0xdeadbeef` STUN & hole-punching active; **`--transport-priority stealth-first`** locks down to `:11014` UDP+TCP only |
+| **Anti-DPI & Stealth** | None (cleartext `ETQ1`/TCP/UDP/WG wire headers) | Custom rolling-window outer wrapper (incompatible wire with upstream) | **Dual real TLS 1.3**: `quic-hy2` (`ALPN="h3"`, HTTP/3 `404` decoy, optional 8-byte **Salamander** GSO/GRO obfuscation) + `tls-stealth` (`ALPN="h2","http/1.1"`, RFC 9113/9110 `GOAWAY`/`404` decoys, single-record `<=16 KiB` `L4Mux` chunks, optional **`--stealth-fallback-addr`** Trojan-style real-site splice) + deterministic **auto-SNI** & auto-rotating P-256 certs |
+| **Weak-Network & Congestion Control** | Standard TCP/UDP/KCP/QUIC proxy | Separate `quic-brutal://` scheme | `quic-hy2://` **`jitter-bbr`** default, opt-in **`hybrid-stream`** (`6.8x–26x` under 1–5% loss), storm-safe **Brutal** (`--quic-tx-mbps`), plus `400ms` Happy-Eyeballs failover to `tls-stealth://` (with automatic Linux tunnel TCP **BBR** & lock-free `writev`) |
+| **Hardware Offload & `1x` AEAD** | Double encryption (TLS/QUIC + inner AEAD) | Double software AEAD copy | Direct 1-hop `Data`, `L4MuxTcp`, and `L4MuxUdp` packets over mutually secret-authenticated `quic-hy2` or `tls-stealth` skip redundant inner software AEAD (multi-hop relays & control frames retain full inner encryption) |
 | **`--no-tun` & Built-in `SOCKS5`** | Basic single-thread `smoltcp` TCP-only `SOCKS5` | External `easytier-gost` / `hev` process hops | **Native `L4Mux` bypass + batched `smoltcp`**: `SOCKS5` TCP `CONNECT`, RFC 1929 auth, RFC 1928 `UDP ASSOCIATE` (incl. domain & IPv6), `--port-forward`, subnet proxy; `1.16–1.43 Gbps` LAN; automatic `--no-tun` fallback when `/dev/net/tun` is absent |
-| **Official Upstream Interop** | — | Incompatible / required disabling multiple flags | Pass **`--transport-priority compatibility-first`** to restore all official schemes (`tcp`, `udp`, `ws`, `wss`, `wg`, `quic`, `faketcp`, `ring`, `txt://`, `srv://`), verified bidirectionally against official `v2.7.1` |
+| **Legacy & Upstream Interop** | — | Incompatible / required disabling multiple flags | **Out-of-the-box `tcp/udp :11010` + STUN interop** under default `auto` (`StealthFallback`, including `2.6.9-*` `L4Mux` safety); pass **`--transport-priority compatibility-first`** to auto-expand all official `11010..11012` schemes (`ws`, `wss`, `wg`, `quic`) |
 | **IPv6-Only & Disaster Recovery** | Standard IPv6, no peer-snapshot DR | Complex helper + sidecar state | Verified zero-IPv4 **IPv6-only** hosts (`quic-hy2://[::]:11014`, `--dhcpv6`, IPv6 `SOCKS5`) and **`--state-dir` peer snapshots** (survives permanent seed loss + `SIGKILL` restart) |
 | **Retired from `v3`** | — | Embedded Leaf / Mihomo / GOST / HEV, rule subscriptions, `--nic-backend veth`, scoped `wan:...;lan:...` DSL | Permanently removed; chain external Clash / Mihomo / `sing-box` via standard `--socks5` |
 
@@ -52,10 +52,10 @@ EasyTier `v4` is rebuilt cleanly atop upstream `EasyTier v2.7.1`, retiring `v3`'
 
 Download the archive for your platform from **[`lovitus/EasyTier` Releases](https://github.com/lovitus/EasyTier/releases)**:
 
-| Platform | Example Asset (`v4.0.0-3`) | Notes |
+| Platform | Example Asset (`v4.0.0-6`) | Notes |
 | --- | --- | --- |
-| Linux x86_64 (static musl) | `easytier-linux-x86_64-v4.0.0-3.zip` | `easytier-core`, `easytier-cli`, `easytier-web`, `easytier-web-embed` |
-| Linux ARM64 (aarch64) | `easytier-linux-aarch64-v4.0.0-3.zip` | Raspberry Pi / ARM64 servers / ARM64 OpenWrt |
+| Linux x86_64 (static musl) | `easytier-linux-x86_64-v4.0.0-6.zip` | `easytier-core`, `easytier-cli`, `easytier-web`, `easytier-web-embed` |
+| Linux ARM64 (aarch64) | `easytier-linux-aarch64-v4.0.0-6.zip` | Raspberry Pi / ARM64 servers / ARM64 OpenWrt |
 | Linux ARMv7 / MIPS / MIPSEL | `easytier-linux-armv7hf-*.zip` / `easytier-linux-mipsel-*.zip` | Embedded routers / OpenWrt |
 | macOS (Apple Silicon / Intel) | `easytier-macos-aarch64-*.zip` / `easytier-macos-x86_64-*.zip` + `.dmg` | CLI binaries + desktop GUI |
 | Windows (x64 / ARM64) | `easytier-windows-x86_64-*.zip` / `.msi` / `.exe` | CLI (keep `wintun.dll` beside `.exe`) + GUI |
@@ -80,7 +80,7 @@ Edit `/opt/easytier/config/default.conf` with your `network_name`, `network_secr
 #### Option B: Manual Binary Install + `systemd` (Recommended for Production)
 
 ```bash
-VERSION=v4.0.0-3
+VERSION=v4.0.0-6
 ARCH=x86_64   # or aarch64 / armv7hf / mipsel
 
 curl -fL "https://github.com/lovitus/EasyTier/releases/download/${VERSION}/easytier-linux-${ARCH}-${VERSION}.zip" \
@@ -135,15 +135,16 @@ sudo systemctl enable --now easytier@mesh
 
 | Posture | Default Port(s) to Allow | Notes |
 | --- | --- | --- |
-| **Default Stealth-First (`auto` / `stealth-first`)** | **UDP `11014`** only | Bare `-l 11010` or default startup binds `quic-hy2://0.0.0.0:11014` (+ `[::]:11014`). Port `11010` is **not** bound. |
-| **Explicit Listener** | Your chosen UDP port (e.g. `-l quic-hy2://0.0.0.0:443`) | UDP `443` blends naturally with standard HTTP/3 traffic. |
-| **Upstream Compatibility (`compatibility-first`)** | TCP/UDP `11010`, `11011`, `11012` (+ UDP `11014` if used) | Required only when interoperating with official `v2.6.x`/`v2.7.x` nodes. |
+| **Default Stealth-Fallback (`auto` / `stealth-fallback`)** | **UDP + TCP `11014`** and **UDP + TCP `11010`** | Bare `-l 11010` or default startup binds `quic-hy2://0.0.0.0:11014` (`11014/UDP`), `tls-stealth://0.0.0.0:11014` (`11014/TCP`), `tcp://0.0.0.0:11010`, and `udp://0.0.0.0:11010` (+ `[::]` shadows). Prioritizes `quic-hy2` -> `400ms` Happy-Eyeballs `tls-stealth` while keeping `:11010` + STUN/hole-punching active for legacy peers and double-NAT traversal. |
+| **Strict Stealth Lockdown (`--transport-priority stealth-first`)** | **UDP + TCP `11014`** only | Binds only `quic-hy2://0.0.0.0:11014` + `tls-stealth://0.0.0.0:11014` (+ `[::]:11014`). Port `11010`, `0xdeadbeef` STUN responders, and raw hole-punching are completely suppressed. |
+| **Explicit Custom Port (e.g. `443`)** | Your chosen UDP/TCP port (e.g. `-l quic-hy2://0.0.0.0:443 -l tls-stealth://0.0.0.0:443`) | UDP+TCP `443` blends naturally with standard HTTPS (`h2`/`http/1.1` + `h3`) traffic; combine `tls-stealth` with `--stealth-fallback-addr 127.0.0.1:8080` to splice unauthenticated probes to a real web server. |
+| **Full Upstream Multi-Scheme (`--transport-priority compatibility-first`)** | TCP/UDP `11010`, `11011`, `11012` + UDP/TCP `11014` | Expands `ws`/`wg` (`11011`) and `wss`/`quic` (`11012`) in addition to `:11010` and `:11014`. |
 
 ---
 
-## 3. 5-Minute Quick Start (Default Stealth-First Mesh)
+## 3. 5-Minute Quick Start (Default Stealth-Fallback Mesh)
 
-1. **Node A (public host `203.0.113.10`, allow UDP `11014`)**:
+1. **Node A (public host `203.0.113.10`, allow UDP+TCP `11014` and UDP+TCP `11010`)**:
    ```bash
    sudo easytier-core \
      --network-name my-corp-mesh \
@@ -151,9 +152,9 @@ sudo systemctl enable --now easytier@mesh
      -i 10.144.144.1/24 \
      --state-dir /var/lib/easytier
    ```
-   Node A listens on **UDP `11014`** (`quic-hy2://`) with deterministic auto-SNI and an ephemeral ECDSA P-256 certificate — zero domain or certificate setup required.
+   Node A listens on **UDP `11014`** (`quic-hy2://`) + **TCP `11014`** (`tls-stealth://`) with deterministic auto-SNI and an ephemeral ECDSA P-256 certificate (plus **TCP/UDP `11010`** for zero-config legacy/NAT fallback) — zero domain or certificate setup required. *(Add `--transport-priority stealth-first` if you want Node A to bind and expose **only** `:11014` UDP+TCP.)*
 
-2. **Node B (laptop, office, or remote VPS)**:
+2. **Node B (laptop, office, or remote VPS — use `tls-stealth://203.0.113.10:11014` on UDP-blocked networks)**:
    ```bash
    sudo easytier-core \
      --network-name my-corp-mesh \
@@ -169,20 +170,25 @@ sudo systemctl enable --now easytier@mesh
    easytier-cli route
    ping -c 4 10.144.144.1
    ```
-   Confirm `tunnel_proto` shows `quic-hy2` and `cost` shows `p2p`.
+   Confirm `tunnel_proto` shows `quic-hy2` (or `tls-stealth` when UDP is blocked) and `cost` shows `p2p`.
 
 ---
 
 ## 4. Scenario Recipes (CLI & TOML)
 
-### 4.1 Zero-Maintenance Stealth-First Mesh (`quic-hy2://` Auto-SNI)
+### 4.1 Zero-Maintenance Dual-Stealth Mesh (`quic-hy2://` + `tls-stealth://` Auto-SNI & `stealth-first` Lockdown)
 
-**Public Hub TOML (`/etc/easytier/hub.toml`)**:
+**Default `auto` (`StealthFallback`) Public Hub TOML (`/etc/easytier/hub.toml`)** (stealth-prioritized + legacy `:11010` / STUN interop):
 
 ```toml
 instance_name = "hub"
 ipv4 = "10.144.144.1/24"
-listeners = ["quic-hy2://0.0.0.0:11014", "quic-hy2://[::]:11014"]
+listeners = [
+    "quic-hy2://0.0.0.0:11014",
+    "tls-stealth://0.0.0.0:11014",
+    "tcp://0.0.0.0:11010",
+    "udp://0.0.0.0:11010",
+]
 rpc_portal = "127.0.0.1:15888"
 
 [network_identity]
@@ -190,8 +196,30 @@ network_name = "my-corp-mesh"
 network_secret = "replace-with-strong-secret"
 
 [flags]
-transport_priority = "auto"   # Stealth-First default
-stealth_mode = "h3"           # Real TLS 1.3 HTTP/3 + RFC 9114 404 decoy
+transport_priority = "auto"   # Default StealthFallback: quic-hy2 -> 400ms tls-stealth -> tcp/udp :11010
+stealth_mode = "h3"           # Real TLS 1.3 HTTP/3 + RFC 9114 404 decoy on quic-hy2
+```
+
+**Strict Stealth-Only Lockdown Hub TOML (`--transport-priority stealth-first`)** (`11014/UDP+TCP` only, `:11010` & `0xdeadbeef` STUN suppressed):
+
+```toml
+instance_name = "stealth-hub"
+ipv4 = "10.144.144.1/24"
+listeners = [
+    "quic-hy2://0.0.0.0:11014",
+    "tls-stealth://0.0.0.0:11014",
+]
+rpc_portal = "127.0.0.1:15888"
+
+[network_identity]
+network_name = "my-corp-mesh"
+network_secret = "replace-with-strong-secret"
+
+[flags]
+transport_priority = "stealth-first"
+stealth_mode = "h3"
+# Optional Trojan-style splice of unauthenticated tls-stealth probes to a local web server:
+# stealth_fallback_addr = "127.0.0.1:8080"
 ```
 
 **Edge Node TOML (`/etc/easytier/edge.toml`)**:
@@ -199,11 +227,19 @@ stealth_mode = "h3"           # Real TLS 1.3 HTTP/3 + RFC 9114 404 decoy
 ```toml
 instance_name = "edge"
 ipv4 = "10.144.144.2/24"
-listeners = ["quic-hy2://0.0.0.0:11014"]
+listeners = [
+    "quic-hy2://0.0.0.0:11014",
+    "tls-stealth://0.0.0.0:11014",
+    "tcp://0.0.0.0:11010",
+    "udp://0.0.0.0:11010",
+]
 rpc_portal = "127.0.0.1:15888"
 
 [[peer]]
 uri = "quic-hy2://203.0.113.10:11014"
+
+[[peer]]
+uri = "tls-stealth://203.0.113.10:11014"
 
 [network_identity]
 network_name = "my-corp-mesh"
@@ -213,11 +249,11 @@ network_secret = "replace-with-strong-secret"
 transport_priority = "auto"
 ```
 
-Unauthorized scanners or active probes receive a compliant RFC 9114 HTTP/3 `404 Not Found` response and clean close with zero EasyTier frames emitted.
+Unauthorized scanners or active probes receive a compliant RFC 9114 HTTP/3 `404 Not Found` (on `quic-hy2`) or RFC 9113 HTTP/2 `SETTINGS` + `GOAWAY`/`404` / RFC 9110 HTTP/1.1 `400`/`404`/`408` response (on `tls-stealth`, or a real web page when `stealth_fallback_addr` is set) with zero EasyTier frames emitted.
 
 ---
 
-### 4.2 Full-Packet `Salamander` Obfuscation & Custom SNI / PEM Certs
+### 4.2 Full-Packet `Salamander` Obfuscation, Custom SNI / PEM Certs & `--stealth-fallback-addr` Real-Site Splice
 
 Enable **Salamander** (8-byte random salt + BLAKE2b-256 keystream, preserving kernel GSO/GRO offload with `~2.3%` overhead) on networks that filter raw QUIC headers:
 
@@ -239,19 +275,24 @@ sudo easytier-core \
 
 > Both ends must agree on `h3` vs `salamander` for a given port.
 
-**Optional Operator-Managed SNI & PEM Certificate Chain** (e.g. on UDP `443`):
+**Optional Operator-Managed SNI, PEM Certificate Chain & Trojan-Style Real-Site Fallback (`443/UDP+TCP`)**:
 
 ```bash
 sudo easytier-core \
   --network-name my-corp-mesh --network-secret replace-with-strong-secret \
   -i 10.144.144.1/24 \
   -l quic-hy2://0.0.0.0:443 \
+  -l "tls-stealth://0.0.0.0:443?alpn=h2,http/1.1&fallback=127.0.0.1:8080" \
+  --transport-priority stealth-first \
   --stealth-sni edge.example.com \
   --stealth-cert-path /etc/ssl/edge.example.com/fullchain.pem \
-  --stealth-key-path /etc/ssl/edge.example.com/privkey.pem
+  --stealth-key-path /etc/ssl/edge.example.com/privkey.pem \
+  --stealth-fallback-addr 127.0.0.1:8080
 ```
 
-> `--stealth-cert-path` and `--stealth-key-path` must always be configured as a pair.
+> - `--stealth-cert-path` and `--stealth-key-path` must always be configured as a pair; disk `mtime` changes (e.g. ACME renewals) are hot-reloaded automatically, and ephemeral certs auto-rotate every 30 days.
+> - When `--stealth-fallback-addr <host:port>` (or listener `?fallback=<host:port>`) is configured, any unauthenticated `tls-stealth` probe (browser, crawler, or bad secret) has its decrypted HTTP/1.1 or HTTP/2 bytes transparently spliced bidirectionally to your local `nginx`/Caddy backend (`127.0.0.1:8080`), producing a 100% authentic live website while authenticated peers enter the `1x` AEAD tunnel directly.
+> - **L7 CDN / Reverse-Proxy Boundary**: Do **NOT** place an L7 TLS-terminating CDN or HTTP reverse proxy in front of `tls-stealth://`. Terminating outer TLS breaks RFC 8446/5705 TLS 1.3 EKM session binding (`easytier-tls-stealth-v1`) and post-handshake `ETS\x01` binary framing. If sharing port `443/TCP` behind a front-end multiplexer, use **L4 TCP SNI passthrough** (such as `nginx stream` `ssl_preread`) or let `tls-stealth://0.0.0.0:443` own port `443` directly and forward web traffic via `--stealth-fallback-addr`.
 
 ---
 
@@ -347,24 +388,23 @@ sudo easytier-core \
 
 ### 4.5 100% Official Upstream `v2.6.x / v2.7.x` Interoperability
 
-Pass `--transport-priority compatibility-first` to restore official multi-scheme expansion (`tcp`, `udp`, `ws`, `wss`, `wg`, `quic`), `0xdeadbeef` STUN, and UDP/TCP hole punching:
+Under default `auto` (`StealthFallback`), `v4.0.0-6+` already binds `tcp://:11010` and `udp://:11010` alongside `:11014` stealth listeners and keeps `0xdeadbeef` STUN + UDP/TCP hole-punching active, so mixed `v2.x`/`v3`/`v4` clusters interoperate with zero extra flags. Pass `--transport-priority compatibility-first` when you want bare `-l 11010` to also auto-expand `ws://:11011`, `wg://:11011`, `wss://:11012`, and `quic://:11012` (`ETQ1`), or to prioritize vanilla schemes ahead of stealth schemes:
 
 ```bash
-# Join an official shared/community node or upstream v2.7.x mesh
+# Join an official shared/community node or upstream v2.7.x mesh (works with default auto or compatibility-first)
 sudo easytier-core -d \
   --network-name legacy-mesh --network-secret strong-secret \
-  --transport-priority compatibility-first \
   -p tcp://203.0.113.20:11010
 
-# Dual-mode bridge serving both v4 quic-hy2 and official upstream peers
+# Full upstream multi-scheme hub (auto-expands tcp/udp 11010, ws/wg 11011, wss/quic 11012 + stealth 11014)
 sudo easytier-core \
   --network-name mixed-mesh --network-secret strong-secret \
   -i 10.144.144.1/24 \
-  --transport-priority "quic-hy2,quic,tcp,udp" \
-  -l 11010 -l quic-hy2://0.0.0.0:11014
+  --transport-priority compatibility-first \
+  -l 11010
 ```
 
-All official protocols (`tcp`, `udp`, `ws`, `wss`, `wg`, `quic`, `faketcp`, `ring`, `txt://`, `srv://`) have been verified bidirectionally against official `v2.7.1`.
+All official protocols (`tcp`, `udp`, `ws`, `wss`, `wg`, `quic`, `faketcp`, `ring`, `txt://`, `srv://`) have been verified bidirectionally against official `v2.7.1`, and `2.6.4..2.6.10` / `3.0.x` custom peers are protected against `PeerFeatureFlag` Tag-12 `L4Mux` misdetection.
 
 ---
 
@@ -373,7 +413,7 @@ All official protocols (`tcp`, `udp`, `ws`, `wss`, `wg`, `quic`, `faketcp`, `rin
 `v4` runs cleanly on hosts with zero IPv4 addresses or routes:
 
 ```bash
-# Node A (IPv6-only host 2001:db8:1::10): bare -l 11010 survives IPv4 unavailability and binds quic-hy2://[::]:11014
+# Node A (IPv6-only host 2001:db8:1::10): bare -l 11010 survives IPv4 unavailability and binds [::]:11014 + [::]:11010
 sudo easytier-core \
   --network-name ipv6-mesh --network-secret strong-secret \
   --ipv6 fd00:144::1/64 \
@@ -389,7 +429,7 @@ easytier-core \
   --socks5 "[::1]:1080"
 ```
 
-> **Note**: `--no-tun` IPv6 `SOCKS5` TCP & `UDP ASSOCIATE` works over reliable transports (`quic-hy2`, `tcp`, `ws`, `wss`, `quic`) via `L4Mux`. If running over lossy transports (`udp://[::]`, `wg://[::]`), use Kernel TUN for IPv6 traffic (`smoltcp` is IPv4-only).
+> **Note**: `--no-tun` IPv6 `SOCKS5` TCP & `UDP ASSOCIATE` works over reliable transports (`quic-hy2`, `tls-stealth`, `tcp`, `ws`, `wss`, `quic`) via `L4Mux`. If running over lossy transports (`udp://[::]`, `wg://[::]`), use Kernel TUN for IPv6 traffic (`smoltcp` is IPv4-only).
 
 ---
 
@@ -405,7 +445,7 @@ sudo easytier-core \
   --state-dir /var/lib/easytier
 ```
 
-Even if the initial seed node dies permanently and the local host suffers a power loss or `SIGKILL`, restarting recovers P2P connectivity to previously learned peers (preserving `?stealth=salamander`, `?profile=`, and IPv6 literals) while enforcing `StealthFirst` restore filtering so unmasked schemes cannot sneak back in under `auto` posture.
+Even if the initial seed node dies permanently and the local host suffers a power loss or `SIGKILL`, restarting recovers P2P connectivity to previously learned peers (preserving `?stealth=salamander`, `?profile=`, `?alpn=`, and IPv6 literals) while enforcing `StealthFirst` restore filtering whenever `--transport-priority stealth-first` is configured so unmasked schemes cannot sneak back in.
 
 ---
 
@@ -443,10 +483,11 @@ Even if the initial seed node dies permanently and the local host suffers a powe
 
 | CLI Flag | Env Var | TOML Key | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--transport-priority` | `ET_TRANSPORT_PRIORITY` | `[flags].transport_priority` | `""` (`auto`) | `auto` (Stealth-First), `stealth-first`, `speed-first`, `compatibility-first` (upstream interop), or CSV list (e.g. `quic-hy2,tcp,udp`) |
-| `--stealth-mode` | `ET_STEALTH_MODE` | `[flags].stealth_mode` | `""` (`h3`) | `h3` (real TLS 1.3 HTTP/3 + RFC 9114 404 decoy) or `salamander` (8-byte BLAKE2b UDP obfuscation) |
-| `--stealth-sni` | `ET_STEALTH_SNI` | `[flags].stealth_sni` | `""` (auto-SNI) | Optional SNI override (empty derives deterministic `network_name`-bound auto-SNI; URL `?sni=` takes precedence) |
-| `--stealth-cert-path` / `--stealth-key-path` | `ET_STEALTH_CERT_PATH` / `ET_STEALTH_KEY_PATH` | `[flags].stealth_cert_path` / `stealth_key_path` | `""` (ephemeral P-256) | Optional paired PEM cert chain & private key |
+| `--transport-priority` | `ET_TRANSPORT_PRIORITY` | `[flags].transport_priority` | `""` (`auto` -> `StealthFallback`) | `auto` / `stealth-fallback` (4-listener `:11014` stealth + `:11010` TCP/UDP + STUN fallback), `stealth-first` (`:11014`-only lockdown, STUN suppressed), `speed-first`, `compatibility-first` (full upstream `11010..11012`), or CSV list (e.g. `quic-hy2,tls-stealth,tcp,udp`) |
+| `--stealth-mode` | `ET_STEALTH_MODE` | `[flags].stealth_mode` | `""` (`h3`) | `quic-hy2` outer wire mode: `h3` (real TLS 1.3 HTTP/3 + RFC 9114 404 decoy) or `salamander` (8-byte BLAKE2b UDP obfuscation) |
+| `--stealth-sni` | `ET_STEALTH_SNI` | `[flags].stealth_sni` | `""` (auto-SNI) | Optional SNI override for `quic-hy2` and `tls-stealth` (empty derives deterministic `network_name`-bound auto-SNI; URL `?sni=` takes precedence) |
+| `--stealth-cert-path` / `--stealth-key-path` | `ET_STEALTH_CERT_PATH` / `ET_STEALTH_KEY_PATH` | `[flags].stealth_cert_path` / `stealth_key_path` | `""` (ephemeral P-256) | Optional paired PEM cert chain & private key (hot-reloaded on `mtime` change; ephemeral certs auto-rotate every 30 days) |
+| `--stealth-fallback-addr` | `ET_STEALTH_FALLBACK_ADDR` | `[flags].stealth_fallback_addr` | `""` (built-in RFC decoy) | Optional `<host:port>` (e.g. `127.0.0.1:8080`, or listener URL `?fallback=<host:port>`) for Trojan-style transparent bidirectional splice of unauthenticated `tls-stealth` probes to a local web server |
 | `--quic-hy2-profile` | `ET_QUIC_HY2_PROFILE` | `[flags].quic_hy2_profile` | `""` (`jitter-bbr`) | `auto`, `jitter-bbr`, `hybrid-stream`, `jitter-brutal`, `jitter-cubic`, `jitter-bbr-fixed-mtu`, `baseline` (also URL `?profile=`) |
 | `--quic-tx-mbps` | `ET_QUIC_TX_MBPS` | `[flags].quic_tx_mbps` | `0` (tuned BBR) | `0` = tuned Quinn BBR; `>0` = storm-safe Brutal target rate (Mbps) |
 | `--quic-rx-mbps` | `ET_QUIC_RX_MBPS` | `[flags].quic_rx_mbps` | `0` (unlimited) | Advertised max receive rate (Mbps) to bound remote Brutal senders |
@@ -465,11 +506,11 @@ Even if the initial seed node dies permanently and the local host suffers a powe
    - Remove `[policy_proxy]` sections and removed flags (`--policy-*`, `--nic-backend`, `--stealth-window-secs`, `--stealth-protocols`, `--underlay-*`, `--disable-legacy-udp-hole-punch`, `--disable-p2p-storm-throttle`).
    - Change boolean `[flags].stealth_mode = true` to string `"h3"` or `"salamander"`.
    - Replace `quic-brutal://host:port?tx_mbps=N` with `quic-hy2://host:port?tx_mbps=N`.
-   - Replace scoped `--transport-priority "wan:...;lan:..."` strings with `auto`, `stealth-first`, `speed-first`, `compatibility-first`, or a simple CSV scheme list.
+   - Replace scoped `--transport-priority "wan:...;lan:..."` strings with `auto` (`StealthFallback`), `stealth-first` (`:11014`-only lockdown), `stealth-fallback`, `speed-first`, `compatibility-first`, or a simple CSV scheme list.
    - Replace `[vpn_portal_config].client_cidr` with `wireguard_private_key` + `[[vpn_portal_config.clients]]`.
    - See the exhaustive table in [`docs/v4-performance-and-migration.md`](v4-performance-and-migration.md#2-exhaustive-v3-cec4ad83---v4-migration-inventory).
-2. **Upgrading from Official `v2.x` (Rolling Cutover)**:
-   - Remember bare `-l 11010` in `v4` binds UDP `11014` (`quic-hy2`) only. During a rolling upgrade alongside `v2.x` nodes, start upgraded hubs with `--transport-priority compatibility-first -l 11010 -l quic-hy2://0.0.0.0:11014`, then switch back to default `auto` once all peers run `v4`.
+2. **Upgrading from Official `v2.x` (Zero-Config Rolling Cutover)**:
+   - Under `v4.0.0-6+` default `auto` (`StealthFallback`), bare `-l 11010` binds `quic-hy2://:11014` + `tls-stealth://:11014` **and** keeps `tcp://:11010` + `udp://:11010` + `0xdeadbeef` STUN + hole-punching enabled out of the box! Upgraded `v4` nodes automatically prefer `:11014` stealth tunnels among themselves while continuing to accept and dial legacy `v2.x` peers on `:11010`. (Only pass `--transport-priority compatibility-first` if your legacy `v2.x` peers rely on `ws://:11011`, `wg://:11011`, `wss://:11012`, or `quic://:11012`.) Once all nodes run `v4`, you can optionally pass `--transport-priority stealth-first` to lock down exclusively to `:11014`.
 
 ---
 
@@ -486,7 +527,8 @@ easytier-cli connector
 
 ### Common Pitfalls
 
-- **Why is UDP `11014` listening instead of `11010`?** Default `auto` (`Stealth-First`) binds only `quic-hy2://:11014` to avoid exposing cleartext `11010..11013` fingerprints. Connect with `-p quic-hy2://<IP>:11014`, or pass `--transport-priority compatibility-first` for upstream ports.
-- **`hybrid-stream` peer cannot exchange data with `v4.0.0-2`?** `hybrid-stream` requires `v4.0.0-3+` on both ends. Keep default `auto` (`jitter-bbr`) for mixed `v4.0.0-2`/`v4.0.0-3` meshes.
+- **Which ports are listening by default, and how do I hide `:11010` completely?** Default `auto` (`StealthFallback`) binds `11014/UDP` (`quic-hy2`), `11014/TCP` (`tls-stealth`), `11010/TCP`, and `11010/UDP` for zero-config backward compatibility. To bind **only** `11014/UDP+TCP` and suppress `0xdeadbeef` STUN & raw hole-punching, pass `--transport-priority stealth-first` (and keep only `:11014` entries if `listeners` is explicitly configured in TOML/GUI).
+- **Can I put Cloudflare / an L7 HTTP reverse proxy in front of `tls-stealth://`?** **No.** L7 TLS-terminating CDNs/reverse-proxies terminate outer TLS and establish a separate backend TLS session, breaking `tls-stealth` RFC 8446/5705 TLS 1.3 EKM session binding (`easytier-tls-stealth-v1`) and rejecting post-handshake `ETS\x01` frames. Use **L4 TCP SNI passthrough** (`nginx stream` `ssl_preread`) or let `tls-stealth` bind `:443` directly and splice unauthenticated web visitors to your local `nginx`/Caddy via `--stealth-fallback-addr 127.0.0.1:8080`.
+- **`hybrid-stream` peer cannot exchange data with `v4.0.0-2`?** `hybrid-stream` requires `v4.0.0-3+` on both ends. Keep default `auto` (`jitter-bbr`) for mixed `v4.0.0-2`/`v4.0.0-3+` meshes.
 - **How do I lock `--socks5` to localhost?** Pass `--socks5 127.0.0.1:1080` or `--socks5 socks5://user:pass@127.0.0.1:1080` (bare `--socks5 1080` binds wildcard `0.0.0.0:1080` / `[::]:1080`).
 - **TOML `[file_logger]` / `[console_logger]` ignored warning?** Logging is process-wide in `v4`; configure it via CLI flags (`--console-log-level`, `--file-log-level`, `--file-log-dir`) or `ET_*_LOG_*` environment variables.

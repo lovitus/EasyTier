@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Button } from 'primevue'
 import UrlInput from './UrlInput.vue'
+import { getFallbackEndpointPort, getFallbackEndpointProto } from '../types/network'
 
 const props = defineProps<{
     protos: { [proto: string]: number }
@@ -16,11 +17,9 @@ const addUrl = () => {
         list.value.push(props.defaultUrl)
         return
     }
-    if ('quic-hy2' in props.protos) {
-        list.value.push(`quic-hy2://0.0.0.0:${props.protos['quic-hy2']}`)
-        return
-    }
-    list.value.push('tcp://0.0.0.0:11010')
+    const fallbackProto = getFallbackEndpointProto(props.protos)
+    const fallbackPort = getFallbackEndpointPort(fallbackProto, props.protos)
+    list.value.push(`${fallbackProto}://0.0.0.0:${fallbackPort}`)
 }
 
 const removeUrl = (index: number) => {

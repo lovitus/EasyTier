@@ -1,6 +1,7 @@
 use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -8,18 +9,26 @@ use std::{
     time::Duration,
 };
 
+use bytes::{Buf as _, Bytes};
 use easytier_core::{
-    socket::tcp::{VirtualTcpSocket, VirtualTcpSplit},
+    socket::tcp::{VirtualTcpReadHalf, VirtualTcpSocket, VirtualTcpSplit, VirtualTcpWriteHalf},
     tunnel::{Tunnel, TunnelError, tcp::TcpTunnelUpgrader},
 };
+use futures::task::AtomicWaker;
 use hmac::{Hmac, Mac as _};
+use parking_lot::Mutex;
 use rand::{Rng as _, RngCore as _};
 use rustls::pki_types::ServerName;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf},
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
+    common::netns::NetNS,
     proto::common::TunnelInfo,
     tunnel::{
         build_url_from_socket_addr,
@@ -37,10 +46,20 @@ pub const TLS_STEALTH_PORT_OFFSET: u16 = 4;
 pub const TLS_STEALTH_DEFAULT_PORT: u16 = 11010 + TLS_STEALTH_PORT_OFFSET;
 pub const TLS_STEALTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TLS_STEALTH_CLIENT_AUTH_TIMEOUT: Duration = Duration::from_secs(8);
+pub const TLS_STEALTH_PRE_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const TLS_STEALTH_SERVER_IDLE_MIN_MS: u64 = 10_000;
 pub const TLS_STEALTH_SERVER_IDLE_MAX_MS: u64 = 15_000;
-pub const TLS_STEALTH_PROBE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
-pub const TLS_STEALTH_MAX_PENDING_UPGRADES: usize = 64;
+pub const TLS_STEALTH_PROBE_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_000);
+pub const TLS_STEALTH_DECOY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+pub const TLS_STEALTH_FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const TLS_STEALTH_FALLBACK_SPLICE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const TLS_STEALTH_MAX_PENDING_UPGRADES: usize = 256;
+pub const TLS_STEALTH_PREAUTH_EVICT_WATERMARK: usize = 192;
+pub const TLS_STEALTH_MAX_PER_IP_PREAUTH: usize = 8;
+pub const TLS_STEALTH_MAX_FALLBACK_SPLICES: usize = 64;
+const TLS_STEALTH_MAX_EVICTED_DECOY_WRITERS: usize = 64;
+const MAX_PENDING_TLS_WRITE_BYTES: usize = 64 * 1024;
+const READER_CIPHER_BUF_LEN: usize = 32 * 1024;
 
 pub const EKM_LABEL: &[u8] = b"easytier-tls-stealth-v1";
 pub const AUTH_MAGIC: &[u8; 4] = b"ETS\x01";
@@ -53,10 +72,7 @@ pub const FIXED_AUTH_HEADER_LEN: usize = AUTH_MAGIC.len() + NONCE_LEN + MAC_LEN 
 pub const ALPN_H2: &[u8] = b"h2";
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 pub const DECOY_404_BODY: &[u8] = b"404 page not found\n";
-
-const HTTP11_404_RESPONSE: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 19\r\nConnection: close\r\n\r\n404 page not found\n";
-const HTTP11_408_RESPONSE: &[u8] =
-    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+pub const DECOY_400_BODY: &[u8] = b"400 bad request\n";
 
 const H2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// RFC 9113 `SETTINGS` frame (`type=0x04, flags=0x00, stream=0`, `SETTINGS_MAX_CONCURRENT_STREAMS=100`).
@@ -64,28 +80,426 @@ const H2_SERVER_SETTINGS_FRAME: [u8; 15] = [
     0x00, 0x00, 0x06, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x64,
 ];
 const H2_SETTINGS_ACK_FRAME: [u8; 9] = [0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00];
+const H2_ERROR_NO_ERROR: u32 = 0x00;
+const H2_ERROR_PROTOCOL_ERROR: u32 = 0x01;
 const H2_404_CONTENT_TYPE: &[u8] = b"text/plain; charset=utf-8";
 const H2_MAX_FRAMES_TO_INSPECT: usize = 8;
 const H2_MAX_INSPECT_BUF: usize = 32 * 1024;
 const HTTP11_MAX_DRAIN_BYTES: usize = 4096;
 
+struct SharedTlsSession {
+    conn: Mutex<rustls::Connection>,
+    writer_waker: AtomicWaker,
+}
+
+pub struct TlsStealthReader {
+    io: VirtualTcpReadHalf,
+    shared: Arc<SharedTlsSession>,
+    cipher_buf: Box<[u8]>,
+    cipher_pos: usize,
+    cipher_len: usize,
+    eof: bool,
+}
+
+impl TlsStealthReader {
+    fn new(io: VirtualTcpReadHalf, shared: Arc<SharedTlsSession>) -> Self {
+        Self {
+            io,
+            shared,
+            cipher_buf: vec![0u8; READER_CIPHER_BUF_LEN].into_boxed_slice(),
+            cipher_pos: 0,
+            cipher_len: 0,
+            eof: false,
+        }
+    }
+}
+
+impl AsyncRead for TlsStealthReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+
+        loop {
+            let mut wake_writer = false;
+            let mut outcome: Option<io::Result<()>> = None;
+            {
+                let mut conn = this.shared.conn.lock();
+                while this.cipher_pos < this.cipher_len && conn.wants_read() {
+                    let mut slice: &[u8] = &this.cipher_buf[this.cipher_pos..this.cipher_len];
+                    let consumed = match conn.read_tls(&mut slice) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            outcome = Some(Err(err));
+                            break;
+                        }
+                    };
+                    if consumed == 0 {
+                        break;
+                    }
+                    this.cipher_pos += consumed;
+                    if let Err(err) = conn.process_new_packets() {
+                        if conn.wants_write() {
+                            wake_writer = true;
+                        }
+                        outcome = Some(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                        break;
+                    }
+                    if conn.wants_write() {
+                        wake_writer = true;
+                    }
+                }
+                if this.cipher_pos == this.cipher_len {
+                    this.cipher_pos = 0;
+                    this.cipher_len = 0;
+                }
+
+                if outcome.is_none() {
+                    let dst = out.initialize_unfilled();
+                    match std::io::Read::read(&mut conn.reader(), dst) {
+                        Ok(0) => {
+                            outcome = Some(Ok(()));
+                        }
+                        Ok(n) => {
+                            out.advance(n);
+                            outcome = Some(Ok(()));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(err) => {
+                            outcome = Some(Err(err));
+                        }
+                    }
+                }
+            }
+
+            if wake_writer {
+                this.shared.writer_waker.wake();
+            }
+            if let Some(res) = outcome {
+                return Poll::Ready(res);
+            }
+            if this.eof {
+                return Poll::Ready(Ok(()));
+            }
+
+            if this.cipher_len == this.cipher_buf.len() {
+                if this.cipher_pos > 0 {
+                    this.cipher_buf
+                        .copy_within(this.cipher_pos..this.cipher_len, 0);
+                    this.cipher_len -= this.cipher_pos;
+                    this.cipher_pos = 0;
+                } else {
+                    return Poll::Ready(Err(io::Error::other(
+                        "tls-stealth reader ciphertext staging buffer saturated",
+                    )));
+                }
+            }
+
+            // Read ciphertext from OS socket 100% outside SharedTlsSession::conn mutex.
+            let mut os_buf = ReadBuf::new(&mut this.cipher_buf[this.cipher_len..]);
+            match Pin::new(&mut this.io).poll_read(cx, &mut os_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {
+                    let filled = os_buf.filled().len();
+                    if filled == 0 {
+                        this.eof = true;
+                        let mut wake_on_eof = false;
+                        let mut eof_err: Option<io::Error> = None;
+                        {
+                            let mut conn = this.shared.conn.lock();
+                            let mut empty: &[u8] = &[];
+                            let _ = conn.read_tls(&mut empty);
+                            if let Err(err) = conn.process_new_packets() {
+                                if conn.wants_write() {
+                                    wake_on_eof = true;
+                                }
+                                eof_err = Some(io::Error::new(io::ErrorKind::InvalidData, err));
+                            } else if conn.wants_write() {
+                                wake_on_eof = true;
+                            }
+                        }
+                        if wake_on_eof {
+                            this.shared.writer_waker.wake();
+                        }
+                        if let Some(err) = eof_err {
+                            return Poll::Ready(Err(err));
+                        }
+                    } else {
+                        this.cipher_len += filled;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct TlsChunkDrain<'a> {
+    queue: &'a mut VecDeque<Bytes>,
+    total_bytes: &'a mut usize,
+}
+
+impl io::Write for TlsChunkDrain<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !buf.is_empty() {
+            self.queue.push_back(Bytes::copy_from_slice(buf));
+            *self.total_bytes += buf.len();
+        }
+        Ok(buf.len())
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let mut written = 0usize;
+        for slice in bufs {
+            if !slice.is_empty() {
+                self.queue.push_back(Bytes::copy_from_slice(slice));
+                written += slice.len();
+            }
+        }
+        *self.total_bytes += written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct TlsStealthWriter {
+    io: VirtualTcpWriteHalf,
+    shared: Arc<SharedTlsSession>,
+    pending_tls: VecDeque<Bytes>,
+    pending_bytes: usize,
+    close_queued: bool,
+}
+
+impl TlsStealthWriter {
+    fn new(io: VirtualTcpWriteHalf, shared: Arc<SharedTlsSession>) -> Self {
+        Self {
+            io,
+            shared,
+            pending_tls: VecDeque::with_capacity(8),
+            pending_bytes: 0,
+            close_queued: false,
+        }
+    }
+
+    fn drain_session_tls(&mut self) -> io::Result<()> {
+        let mut conn = self.shared.conn.lock();
+        while conn.wants_write() {
+            let n = conn.write_tls(&mut TlsChunkDrain {
+                queue: &mut self.pending_tls,
+                total_bytes: &mut self.pending_bytes,
+            })?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_pending(&mut self, mut written: usize) {
+        self.pending_bytes = self.pending_bytes.saturating_sub(written);
+        while written > 0 {
+            let front = self
+                .pending_tls
+                .front_mut()
+                .expect("written bytes cannot exceed queued TLS records");
+            if written >= front.len() {
+                written -= front.len();
+                self.pending_tls.pop_front();
+            } else {
+                front.advance(written);
+                break;
+            }
+        }
+    }
+
+    /// Flushes `pending_tls` to the underlying OS socket **100% outside `SharedTlsSession::conn`**
+    /// using `poll_write_vectored` (`writev(2)`) whenever multiple TLS records are queued or
+    /// vectored writes are supported.
+    fn poll_flush_pending_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.pending_tls.is_empty() {
+            let poll_res = if self.pending_tls.len() > 1 || self.io.is_write_vectored() {
+                let mut slices = [io::IoSlice::new(&[]); 64];
+                let count = self.pending_tls.len().min(slices.len());
+                for (dst, chunk) in slices[..count].iter_mut().zip(self.pending_tls.iter()) {
+                    *dst = io::IoSlice::new(chunk);
+                }
+                Pin::new(&mut self.io).poll_write_vectored(cx, &slices[..count])
+            } else {
+                let front = &self.pending_tls[0];
+                Pin::new(&mut self.io).poll_write(cx, front)
+            };
+
+            match poll_res {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                }
+                Poll::Ready(Ok(written)) => {
+                    self.consume_pending(written);
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for TlsStealthWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        this.shared.writer_waker.register(cx.waker());
+        this.drain_session_tls()?;
+
+        if this.pending_bytes >= MAX_PENDING_TLS_WRITE_BYTES {
+            let _ = this.poll_flush_pending_io(cx)?;
+            if this.pending_bytes >= MAX_PENDING_TLS_WRITE_BYTES {
+                return Poll::Pending;
+            }
+        }
+
+        let written = {
+            let mut conn = this.shared.conn.lock();
+            let n = io::Write::write(&mut conn.writer(), buf)?;
+            while conn.wants_write() {
+                let drained = conn.write_tls(&mut TlsChunkDrain {
+                    queue: &mut this.pending_tls,
+                    total_bytes: &mut this.pending_bytes,
+                })?;
+                if drained == 0 {
+                    break;
+                }
+            }
+            n
+        };
+
+        let flush_poll = this.poll_flush_pending_io(cx)?;
+        if written == 0 && flush_poll.is_pending() {
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if bufs.iter().all(|b| b.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        this.shared.writer_waker.register(cx.waker());
+        this.drain_session_tls()?;
+
+        if this.pending_bytes >= MAX_PENDING_TLS_WRITE_BYTES {
+            let _ = this.poll_flush_pending_io(cx)?;
+            if this.pending_bytes >= MAX_PENDING_TLS_WRITE_BYTES {
+                return Poll::Pending;
+            }
+        }
+
+        let written = {
+            let mut conn = this.shared.conn.lock();
+            let n = io::Write::write_vectored(&mut conn.writer(), bufs)?;
+            while conn.wants_write() {
+                let drained = conn.write_tls(&mut TlsChunkDrain {
+                    queue: &mut this.pending_tls,
+                    total_bytes: &mut this.pending_bytes,
+                })?;
+                if drained == 0 {
+                    break;
+                }
+            }
+            n
+        };
+
+        let flush_poll = this.poll_flush_pending_io(cx)?;
+        if written == 0 && flush_poll.is_pending() {
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.shared.writer_waker.register(cx.waker());
+        this.drain_session_tls()?;
+        if this.poll_flush_pending_io(cx)?.is_pending() {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.shared.writer_waker.register(cx.waker());
+        if !this.close_queued {
+            {
+                let mut conn = this.shared.conn.lock();
+                conn.send_close_notify();
+                while conn.wants_write() {
+                    let drained = conn.write_tls(&mut TlsChunkDrain {
+                        queue: &mut this.pending_tls,
+                        total_bytes: &mut this.pending_bytes,
+                    })?;
+                    if drained == 0 {
+                        break;
+                    }
+                }
+            }
+            this.close_queued = true;
+        }
+        this.drain_session_tls()?;
+        if this.poll_flush_pending_io(cx)?.is_pending() {
+            return Poll::Pending;
+        }
+        if Pin::new(&mut this.io).poll_flush(cx)?.is_pending() {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.io).poll_shutdown(cx)
+    }
+}
+
 pub struct TlsStealthStream<S> {
-    inner: S,
+    inner: tokio_rustls::TlsStream<S>,
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
 }
 
 impl<S> TlsStealthStream<S> {
-    fn new(inner: S, local_addr: SocketAddr, peer_addr: SocketAddr) -> Self {
+    pub fn new(
+        inner: impl Into<tokio_rustls::TlsStream<S>>,
+        local_addr: SocketAddr,
+        peer_addr: SocketAddr,
+    ) -> Self {
         Self {
-            inner,
+            inner: inner.into(),
             local_addr,
             peer_addr,
         }
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for TlsStealthStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStealthStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -95,7 +509,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for TlsStealthStream<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for TlsStealthStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStealthStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -127,11 +541,28 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsStealthStream<S> {
 
 impl<S> VirtualTcpSocket for TlsStealthStream<S>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: VirtualTcpSocket,
 {
     fn into_split(self) -> VirtualTcpSplit {
-        let (reader, writer) = tokio::io::split(self);
-        (Box::new(reader), Box::new(writer))
+        let (io, session) = match self.inner {
+            tokio_rustls::TlsStream::Client(client) => {
+                let (io, conn) = client.into_inner();
+                (io, rustls::Connection::Client(conn))
+            }
+            tokio_rustls::TlsStream::Server(server) => {
+                let (io, conn) = server.into_inner();
+                (io, rustls::Connection::Server(conn))
+            }
+        };
+        let (io_read, io_write) = io.into_split();
+        let shared = Arc::new(SharedTlsSession {
+            conn: Mutex::new(session),
+            writer_waker: AtomicWaker::new(),
+        });
+        (
+            Box::new(TlsStealthReader::new(io_read, shared.clone())),
+            Box::new(TlsStealthWriter::new(io_write, shared)),
+        )
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -250,6 +681,14 @@ pub(crate) fn parse_client_alpn(url: &url::Url) -> Result<Vec<Vec<u8>>, TunnelEr
     Ok(selected.unwrap_or_else(|| vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()]))
 }
 
+pub fn server_alpn_protocols(prefer_http11_for_fallback: bool) -> Vec<Vec<u8>> {
+    if prefer_http11_for_fallback {
+        vec![ALPN_HTTP11.to_vec(), ALPN_H2.to_vec()]
+    } else {
+        vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()]
+    }
+}
+
 pub fn build_server_tls_config(
     stealth_sni: &str,
     cert_path: Option<&Path>,
@@ -259,7 +698,7 @@ pub fn build_server_tls_config(
         stealth_sni,
         cert_path,
         key_path,
-        vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()],
+        server_alpn_protocols(false),
     )
     .map_err(|e| {
         TunnelError::ProtocolError(format!("tls-stealth server TLS config failed: {e}"))
@@ -267,10 +706,366 @@ pub fn build_server_tls_config(
     Ok(Arc::new(config))
 }
 
+pub fn build_client_tls_config() -> Result<Arc<rustls::ClientConfig>, TunnelError> {
+    let config =
+        build_tls13_client_config(vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()]).map_err(|e| {
+            TunnelError::ProtocolError(format!("tls-stealth client TLS config failed: {e}"))
+        })?;
+    Ok(Arc::new(config))
+}
+
+pub fn resolve_fallback_addr(local_url: &url::Url, flags_fallback_addr: &str) -> Option<String> {
+    if let Some(from_query) = local_url
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("fallback"))
+        .map(|(_, v)| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        return Some(from_query);
+    }
+    let trimmed = flags_fallback_addr.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceIpBucket {
+    V4([u8; 4]),
+    V6Prefix64([u8; 8]),
+}
+
+impl SourceIpBucket {
+    pub fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::V4(v4.octets()),
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return Self::V4(mapped.octets());
+                }
+                let octets = v6.octets();
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&octets[..8]);
+                Self::V6Prefix64(prefix)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreAuthStage {
+    PreTls,
+    PostTlsSilent,
+}
+
+struct ActivePreAuthEntry {
+    bucket: SourceIpBucket,
+    stage: PreAuthStage,
+    cancel: CancellationToken,
+    _permit: OwnedSemaphorePermit,
+}
+
+struct AdmissionState {
+    next_id: u64,
+    entries: BTreeMap<u64, ActivePreAuthEntry>,
+    per_ip_counts: HashMap<SourceIpBucket, usize>,
+}
+
+impl AdmissionState {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            entries: BTreeMap::new(),
+            per_ip_counts: HashMap::new(),
+        }
+    }
+
+    fn per_ip_count(&self, bucket: SourceIpBucket) -> usize {
+        self.per_ip_counts.get(&bucket).copied().unwrap_or(0)
+    }
+
+    fn decrement_ip(&mut self, bucket: SourceIpBucket) {
+        if let Some(count) = self.per_ip_counts.get_mut(&bucket) {
+            if *count <= 1 {
+                self.per_ip_counts.remove(&bucket);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn evict_entry(&mut self, id: u64) -> Option<CancellationToken> {
+        let entry = self.entries.remove(&id)?;
+        self.decrement_ip(entry.bucket);
+        Some(entry.cancel)
+    }
+}
+
+pub struct TlsStealthAdmissionSupervisor {
+    max_per_ip: usize,
+    evict_watermark: usize,
+    global_sem: Arc<Semaphore>,
+    fallback_sem: Arc<Semaphore>,
+    decoy_sem: Arc<Semaphore>,
+    state: Arc<Mutex<AdmissionState>>,
+}
+
+impl Default for TlsStealthAdmissionSupervisor {
+    fn default() -> Self {
+        Self::new(
+            TLS_STEALTH_MAX_PENDING_UPGRADES,
+            TLS_STEALTH_PREAUTH_EVICT_WATERMARK,
+            TLS_STEALTH_MAX_PER_IP_PREAUTH,
+            TLS_STEALTH_MAX_FALLBACK_SPLICES,
+        )
+    }
+}
+
+impl TlsStealthAdmissionSupervisor {
+    pub fn new(
+        max_pending: usize,
+        evict_watermark: usize,
+        max_per_ip: usize,
+        max_fallback_splices: usize,
+    ) -> Self {
+        Self {
+            max_per_ip: max_per_ip.max(1),
+            evict_watermark: evict_watermark.min(max_pending).max(1),
+            global_sem: Arc::new(Semaphore::new(max_pending.max(1))),
+            fallback_sem: Arc::new(Semaphore::new(max_fallback_splices.max(1))),
+            decoy_sem: Arc::new(Semaphore::new(TLS_STEALTH_MAX_EVICTED_DECOY_WRITERS)),
+            state: Arc::new(Mutex::new(AdmissionState::new())),
+        }
+    }
+
+    pub fn admit(&self, peer_ip: IpAddr) -> Option<PreAuthSlotGuard> {
+        let bucket = SourceIpBucket::from_ip(peer_ip);
+        let mut to_cancel = Vec::new();
+        let guard = {
+            let mut state = self.state.lock();
+
+            // 1. Per-source-IP (/32 IPv4, /64 IPv6) concurrency cap: evict oldest pre-auth slot
+            // from the same source bucket (preferring post-TLS silent waiters first) so a single
+            // source IP can never hold > `max_per_ip` slots AND legitimate peers behind CGNAT or
+            // loopback are never starved by idle Slowloris sockets from the same IP.
+            while state.per_ip_count(bucket) >= self.max_per_ip {
+                let candidate_id = state
+                    .entries
+                    .iter()
+                    .find(|(_, e)| e.bucket == bucket && e.stage == PreAuthStage::PostTlsSilent)
+                    .or_else(|| state.entries.iter().find(|(_, e)| e.bucket == bucket))
+                    .map(|(&id, _)| id);
+                let Some(id) = candidate_id else {
+                    break;
+                };
+                if let Some(cancel) = state.evict_entry(id) {
+                    to_cancel.push(cancel);
+                }
+            }
+
+            // 2. Global high-watermark FIFO eviction (`watermark = 192`): immediately evict the
+            // oldest post-TLS silent waiter so legitimate < 1 RTT peers always authenticate fast.
+            while state.entries.len() >= self.evict_watermark {
+                let oldest_silent_id = state
+                    .entries
+                    .iter()
+                    .find(|(_, e)| e.stage == PreAuthStage::PostTlsSilent)
+                    .map(|(&id, _)| id);
+                let Some(id) = oldest_silent_id else {
+                    break;
+                };
+                if let Some(cancel) = state.evict_entry(id) {
+                    to_cancel.push(cancel);
+                }
+            }
+
+            let Ok(permit) = self.global_sem.clone().try_acquire_owned() else {
+                drop(state);
+                for cancel in to_cancel {
+                    cancel.cancel();
+                }
+                return None;
+            };
+
+            let id = state.next_id;
+            state.next_id += 1;
+            let cancel = CancellationToken::new();
+            state.entries.insert(
+                id,
+                ActivePreAuthEntry {
+                    bucket,
+                    stage: PreAuthStage::PreTls,
+                    cancel: cancel.clone(),
+                    _permit: permit,
+                },
+            );
+            *state.per_ip_counts.entry(bucket).or_insert(0) += 1;
+
+            PreAuthSlotGuard {
+                id,
+                evict_watermark: self.evict_watermark,
+                cancel,
+                state: self.state.clone(),
+            }
+        };
+
+        for cancel in to_cancel {
+            cancel.cancel();
+        }
+        Some(guard)
+    }
+
+    pub fn try_acquire_fallback_splice(&self) -> Option<OwnedSemaphorePermit> {
+        self.fallback_sem.clone().try_acquire_owned().ok()
+    }
+
+    pub fn try_acquire_evicted_decoy(&self) -> Option<OwnedSemaphorePermit> {
+        self.decoy_sem.clone().try_acquire_owned().ok()
+    }
+
+    pub fn active_preauth_count(&self) -> usize {
+        self.state.lock().entries.len()
+    }
+
+    pub fn per_ip_preauth_count(&self, ip: IpAddr) -> usize {
+        self.state.lock().per_ip_count(SourceIpBucket::from_ip(ip))
+    }
+}
+
+pub struct PreAuthSlotGuard {
+    id: u64,
+    evict_watermark: usize,
+    cancel: CancellationToken,
+    state: Arc<Mutex<AdmissionState>>,
+}
+
+impl PreAuthSlotGuard {
+    fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    fn enter_post_tls_silent(&self) -> bool {
+        let mut to_cancel = Vec::new();
+        let active = {
+            let mut state = self.state.lock();
+            let Some(entry) = state.entries.get_mut(&self.id) else {
+                return false;
+            };
+            entry.stage = PreAuthStage::PostTlsSilent;
+
+            while state.entries.len() > self.evict_watermark {
+                let oldest_other = state
+                    .entries
+                    .iter()
+                    .find(|(id, e)| **id != self.id && e.stage == PreAuthStage::PostTlsSilent)
+                    .map(|(&id, _)| id);
+                let Some(id) = oldest_other else {
+                    break;
+                };
+                if let Some(cancel) = state.evict_entry(id) {
+                    to_cancel.push(cancel);
+                }
+            }
+            true
+        };
+        for cancel in to_cancel {
+            cancel.cancel();
+        }
+        active
+    }
+}
+
+impl Drop for PreAuthSlotGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        if let Some(entry) = state.entries.remove(&self.id) {
+            state.decrement_ip(entry.bucket);
+        }
+    }
+}
+
 fn sample_server_idle_timeout() -> Duration {
     let ms = rand::thread_rng()
         .gen_range(TLS_STEALTH_SERVER_IDLE_MIN_MS..=TLS_STEALTH_SERVER_IDLE_MAX_MS);
     Duration::from_millis(ms)
+}
+
+fn format_rfc9110_imf_fixdate() -> String {
+    chrono::Utc::now()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+fn build_http11_404_response() -> Vec<u8> {
+    let date = format_rfc9110_imf_fixdate();
+    let mut out = Vec::with_capacity(160);
+    out.extend_from_slice(b"HTTP/1.1 404 Not Found\r\nDate: ");
+    out.extend_from_slice(date.as_bytes());
+    out.extend_from_slice(
+        b"\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 19\r\nConnection: close\r\n\r\n",
+    );
+    out.extend_from_slice(DECOY_404_BODY);
+    out
+}
+
+fn build_http11_400_response() -> Vec<u8> {
+    let date = format_rfc9110_imf_fixdate();
+    let mut out = Vec::with_capacity(160);
+    out.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nDate: ");
+    out.extend_from_slice(date.as_bytes());
+    out.extend_from_slice(
+        b"\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 16\r\nConnection: close\r\n\r\n",
+    );
+    out.extend_from_slice(DECOY_400_BODY);
+    out
+}
+
+fn build_http11_408_response() -> Vec<u8> {
+    let date = format_rfc9110_imf_fixdate();
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(b"HTTP/1.1 408 Request Timeout\r\nDate: ");
+    out.extend_from_slice(date.as_bytes());
+    out.extend_from_slice(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    out
+}
+
+fn contains_non_http_binary(buf: &[u8]) -> bool {
+    buf.iter()
+        .any(|&b| b != b'\r' && b != b'\n' && b != b'\t' && !(0x20..=0x7e).contains(&b))
+}
+
+fn looks_like_http11_request_line(buf: &[u8]) -> bool {
+    let line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2))
+        .unwrap_or(buf.len());
+    if contains_non_http_binary(&buf[..header_end]) {
+        return false;
+    }
+    let mut line = &buf[..line_end];
+    if let Some(stripped) = line.strip_suffix(b"\r") {
+        line = stripped;
+    }
+    let mut parts = line.split(|&b| b == b' ');
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let Some(target) = parts.next() else {
+        return false;
+    };
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let valid_method =
+        (1..=16).contains(&method.len()) && method.iter().all(|b| b.is_ascii_uppercase());
+    let valid_target = !target.is_empty() && target.iter().all(|&b| (0x21..=0x7e).contains(&b));
+    let valid_version =
+        version.starts_with(b"HTTP/1.") && version.len() == 8 && version[7].is_ascii_digit();
+    valid_method && valid_target && valid_version
 }
 
 fn append_h2_frame(out: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) {
@@ -309,7 +1104,7 @@ fn build_h2_404_response_frames(stream_id: u32) -> Vec<u8> {
     // DATA (type=0x00, flags=END_STREAM 0x01)
     append_h2_frame(&mut out, 0x00, 0x01, stream_id, DECOY_404_BODY);
     // GOAWAY (type=0x07, NO_ERROR=0)
-    out.extend_from_slice(&build_h2_goaway_frame(stream_id, 0));
+    out.extend_from_slice(&build_h2_goaway_frame(stream_id, H2_ERROR_NO_ERROR));
     out
 }
 
@@ -317,18 +1112,33 @@ fn has_http_header_terminator(buf: &[u8]) -> bool {
     buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
 }
 
-async fn respond_http11_404_and_close<S>(
+async fn write_decoy_and_shutdown<S>(
+    stream: &mut tokio_rustls::server::TlsStream<S>,
+    payload: &[u8],
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let _ = tokio::time::timeout(TLS_STEALTH_DECOY_WRITE_TIMEOUT, async {
+        stream.write_all(payload).await?;
+        stream.flush().await?;
+        stream.shutdown().await
+    })
+    .await;
+}
+
+async fn respond_http11_probe_and_close<S>(
     stream: &mut tokio_rustls::server::TlsStream<S>,
     already_read: &[u8],
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if !already_read.is_empty()
-        && !already_read.starts_with(AUTH_MAGIC)
-        && !has_http_header_terminator(already_read)
-        && already_read.len() < HTTP11_MAX_DRAIN_BYTES
+    let mut drained = already_read.to_vec();
+    if !drained.is_empty()
+        && !drained.starts_with(AUTH_MAGIC)
+        && !contains_non_http_binary(&drained)
+        && !has_http_header_terminator(&drained)
+        && drained.len() < HTTP11_MAX_DRAIN_BYTES
     {
-        let mut drained = already_read.to_vec();
         let deadline = tokio::time::Instant::now() + TLS_STEALTH_PROBE_DRAIN_TIMEOUT;
         let mut scratch = [0u8; 1024];
         while drained.len() < HTTP11_MAX_DRAIN_BYTES {
@@ -337,7 +1147,9 @@ async fn respond_http11_404_and_close<S>(
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                 Ok(Ok(n)) => {
                     drained.extend_from_slice(&scratch[..n]);
-                    if has_http_header_terminator(&drained) {
+                    if contains_non_http_binary(&scratch[..n])
+                        || has_http_header_terminator(&drained)
+                    {
                         break;
                     }
                 }
@@ -345,18 +1157,20 @@ async fn respond_http11_404_and_close<S>(
         }
     }
 
-    let _ = stream.write_all(HTTP11_404_RESPONSE).await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    let response = if looks_like_http11_request_line(&drained) {
+        build_http11_404_response()
+    } else {
+        build_http11_400_response()
+    };
+    write_decoy_and_shutdown(stream, &response).await;
 }
 
 async fn respond_http11_408_and_close<S>(stream: &mut tokio_rustls::server::TlsStream<S>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = stream.write_all(HTTP11_408_RESPONSE).await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    let response = build_http11_408_response();
+    write_decoy_and_shutdown(stream, &response).await;
 }
 
 async fn fill_inspect_buffer<S>(
@@ -391,25 +1205,35 @@ async fn respond_h2_404_and_close<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if stream.write_all(&H2_SERVER_SETTINGS_FRAME).await.is_err() || stream.flush().await.is_err() {
-        let _ = stream.shutdown().await;
+    let write_deadline = tokio::time::Instant::now() + TLS_STEALTH_DECOY_WRITE_TIMEOUT;
+    let settings_sent = tokio::time::timeout_at(write_deadline, async {
+        stream.write_all(&H2_SERVER_SETTINGS_FRAME).await?;
+        stream.flush().await
+    })
+    .await;
+    if !matches!(settings_sent, Ok(Ok(()))) {
+        let _ = tokio::time::timeout(TLS_STEALTH_DECOY_WRITE_TIMEOUT, stream.shutdown()).await;
         return;
     }
 
-    let mut response_stream_id: u32 = 1;
+    let mut response_stream_id: Option<u32> = None;
+    let mut goaway_error_code: u32 = H2_ERROR_NO_ERROR;
 
-    if !already_read.starts_with(AUTH_MAGIC) {
-        let deadline = tokio::time::Instant::now() + TLS_STEALTH_PROBE_DRAIN_TIMEOUT;
+    if already_read.starts_with(AUTH_MAGIC) {
+        goaway_error_code = H2_ERROR_PROTOCOL_ERROR;
+    } else if !already_read.is_empty() {
+        let drain_deadline = tokio::time::Instant::now() + TLS_STEALTH_PROBE_DRAIN_TIMEOUT;
         let mut buf = already_read.to_vec();
 
         if buf.len() < H2_CLIENT_PREFACE.len() && H2_CLIENT_PREFACE.starts_with(&buf) {
-            let _ = fill_inspect_buffer(stream, &mut buf, H2_CLIENT_PREFACE.len(), deadline).await;
+            let _ = fill_inspect_buffer(stream, &mut buf, H2_CLIENT_PREFACE.len(), drain_deadline)
+                .await;
         }
 
         if buf.starts_with(H2_CLIENT_PREFACE) {
             let mut cursor = H2_CLIENT_PREFACE.len();
             for _ in 0..H2_MAX_FRAMES_TO_INSPECT {
-                if !fill_inspect_buffer(stream, &mut buf, cursor + 9, deadline).await {
+                if !fill_inspect_buffer(stream, &mut buf, cursor + 9, drain_deadline).await {
                     break;
                 }
                 let h = &buf[cursor..cursor + 9];
@@ -420,31 +1244,50 @@ async fn respond_h2_404_and_close<S>(
                 cursor += 9;
 
                 if frame_len > 16_384 {
+                    goaway_error_code = H2_ERROR_PROTOCOL_ERROR;
                     break;
                 }
-                if !fill_inspect_buffer(stream, &mut buf, cursor + frame_len, deadline).await {
+                if !fill_inspect_buffer(stream, &mut buf, cursor + frame_len, drain_deadline).await
+                {
                     break;
                 }
                 cursor += frame_len;
 
-                if frame_type == 0x04
-                    && (flags & 0x01) == 0
-                    && (stream.write_all(&H2_SETTINGS_ACK_FRAME).await.is_err()
-                        || stream.flush().await.is_err())
-                {
-                    break;
-                } else if frame_type == 0x01 && stream_id != 0 {
-                    response_stream_id = stream_id;
+                if frame_type == 0x04 {
+                    if stream_id != 0 {
+                        goaway_error_code = H2_ERROR_PROTOCOL_ERROR;
+                        break;
+                    }
+                    if (flags & 0x01) == 0 {
+                        let ack_ok = tokio::time::timeout(TLS_STEALTH_DECOY_WRITE_TIMEOUT, async {
+                            stream.write_all(&H2_SETTINGS_ACK_FRAME).await?;
+                            stream.flush().await
+                        })
+                        .await;
+                        if !matches!(ack_ok, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                } else if frame_type == 0x01 {
+                    if stream_id != 0 && (stream_id & 1) == 1 {
+                        response_stream_id = Some(stream_id);
+                    } else {
+                        goaway_error_code = H2_ERROR_PROTOCOL_ERROR;
+                    }
                     break;
                 }
             }
+        } else {
+            goaway_error_code = H2_ERROR_PROTOCOL_ERROR;
         }
     }
 
-    let frames = build_h2_404_response_frames(response_stream_id);
-    let _ = stream.write_all(&frames).await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    // RFC 9113 §5.1: NEVER send HEADERS/DATA on an unopened `idle` stream!
+    let frames = match response_stream_id {
+        Some(stream_id) => build_h2_404_response_frames(stream_id),
+        None => build_h2_goaway_frame(0, goaway_error_code),
+    };
+    write_decoy_and_shutdown(stream, &frames).await;
 }
 
 async fn respond_h2_timeout_and_close<S>(stream: &mut tokio_rustls::server::TlsStream<S>)
@@ -453,13 +1296,11 @@ where
 {
     let mut out = Vec::with_capacity(H2_SERVER_SETTINGS_FRAME.len() + 17);
     out.extend_from_slice(&H2_SERVER_SETTINGS_FRAME);
-    out.extend_from_slice(&build_h2_goaway_frame(0, 0));
-    let _ = stream.write_all(&out).await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    out.extend_from_slice(&build_h2_goaway_frame(0, H2_ERROR_NO_ERROR));
+    write_decoy_and_shutdown(stream, &out).await;
 }
 
-async fn emit_decoy_404_and_close<S>(
+async fn emit_decoy_probe_and_close<S>(
     stream: &mut tokio_rustls::server::TlsStream<S>,
     alpn: Option<&[u8]>,
     already_read: &[u8],
@@ -469,7 +1310,7 @@ async fn emit_decoy_404_and_close<S>(
     if alpn == Some(ALPN_H2) {
         respond_h2_404_and_close(stream, already_read).await;
     } else {
-        respond_http11_404_and_close(stream, already_read).await;
+        respond_http11_probe_and_close(stream, already_read).await;
     }
 }
 
@@ -486,12 +1327,92 @@ async fn emit_decoy_timeout_and_close<S>(
     }
 }
 
+async fn try_splice_to_fallback_backend<S>(
+    tls_stream: &mut tokio_rustls::server::TlsStream<S>,
+    fallback_addr: &str,
+    already_read: &[u8],
+    supervisor: Option<&TlsStealthAdmissionSupervisor>,
+    net_ns: Option<&NetNS>,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let _splice_permit = match supervisor {
+        Some(sup) => match sup.try_acquire_fallback_splice() {
+            Some(p) => Some(p),
+            None => return false,
+        },
+        None => None,
+    };
+
+    let connect_fut = async {
+        let stream = match net_ns {
+            Some(ns) => {
+                let addr = fallback_addr.to_owned();
+                ns.run_async(|| async move { tokio::net::TcpStream::connect(&addr).await })
+                    .await?
+            }
+            None => tokio::net::TcpStream::connect(fallback_addr).await?,
+        };
+        let _ = stream.set_nodelay(true);
+        Ok::<_, io::Error>(stream)
+    };
+
+    let Ok(Ok(mut backend)) =
+        tokio::time::timeout(TLS_STEALTH_FALLBACK_CONNECT_TIMEOUT, connect_fut).await
+    else {
+        return false;
+    };
+
+    if !already_read.is_empty() {
+        let preface_write = tokio::time::timeout(TLS_STEALTH_FALLBACK_CONNECT_TIMEOUT, async {
+            backend.write_all(already_read).await?;
+            backend.flush().await
+        })
+        .await;
+        if !matches!(preface_write, Ok(Ok(()))) {
+            return false;
+        }
+    }
+
+    let _ = tokio::time::timeout(
+        TLS_STEALTH_FALLBACK_SPLICE_TIMEOUT,
+        tokio::io::copy_bidirectional(tls_stream, &mut backend),
+    )
+    .await;
+    let _ = tokio::time::timeout(TLS_STEALTH_DECOY_WRITE_TIMEOUT, tls_stream.shutdown()).await;
+    true
+}
+
 pub async fn upgrade_client<S>(
     socket: S,
     requested_url: url::Url,
     network_name: &str,
     network_secret: &str,
     flags_stealth_sni: &str,
+) -> Result<Box<dyn Tunnel>, TunnelError>
+where
+    S: VirtualTcpSocket,
+{
+    let client_config = build_client_tls_config()?;
+    upgrade_client_with_config(
+        socket,
+        requested_url,
+        network_name,
+        network_secret,
+        flags_stealth_sni,
+        client_config,
+    )
+    .await
+}
+
+pub async fn upgrade_client_with_config<S>(
+    socket: S,
+    requested_url: url::Url,
+    network_name: &str,
+    network_secret: &str,
+    flags_stealth_sni: &str,
+    client_config: Arc<rustls::ClientConfig>,
 ) -> Result<Box<dyn Tunnel>, TunnelError>
 where
     S: VirtualTcpSocket,
@@ -505,10 +1426,14 @@ where
     let local_addr = socket.local_addr()?;
     let peer_addr = socket.peer_addr()?;
 
-    let tls_config = build_tls13_client_config(alpn_protocols).map_err(|e| {
-        TunnelError::ProtocolError(format!("tls-stealth client TLS config failed: {e}"))
-    })?;
-    let connector = TlsConnector::from(Arc::new(tls_config));
+    let effective_client_config = if client_config.alpn_protocols == alpn_protocols {
+        client_config
+    } else {
+        let mut overridden = (*client_config).clone();
+        overridden.alpn_protocols = alpn_protocols;
+        Arc::new(overridden)
+    };
+    let connector = TlsConnector::from(effective_client_config);
     let auth_key = derive_tls_stealth_auth_key(network_name, network_secret);
 
     let tls_stream = tokio::time::timeout(TLS_STEALTH_CLIENT_AUTH_TIMEOUT, async move {
@@ -603,14 +1528,24 @@ where
 }
 
 enum ServerPreAuthRead {
-    Complete { header: [u8; FIXED_AUTH_HEADER_LEN] },
-    ProbeOrEof { already_read: Vec<u8> },
-    TimedOut,
+    Complete {
+        header: [u8; FIXED_AUTH_HEADER_LEN],
+        raw_frame: Vec<u8>,
+    },
+    ProbeOrEof {
+        already_read: Vec<u8>,
+        io_closed: bool,
+    },
+    TimedOut {
+        partial_read: Vec<u8>,
+        evicted: bool,
+    },
 }
 
 async fn read_server_auth_frame<S>(
     stream: &mut tokio_rustls::server::TlsStream<S>,
     deadline: tokio::time::Instant,
+    cancel: Option<&CancellationToken>,
 ) -> ServerPreAuthRead
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -619,11 +1554,33 @@ where
     let mut filled = 0usize;
 
     while filled < FIXED_AUTH_HEADER_LEN {
-        match tokio::time::timeout_at(deadline, stream.read(&mut header[filled..])).await {
-            Err(_) => return ServerPreAuthRead::TimedOut,
+        let read_res = match cancel {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        return ServerPreAuthRead::TimedOut {
+                            partial_read: header[..filled].to_vec(),
+                            evicted: true,
+                        };
+                    }
+                    res = tokio::time::timeout_at(deadline, stream.read(&mut header[filled..])) => res,
+                }
+            }
+            None => tokio::time::timeout_at(deadline, stream.read(&mut header[filled..])).await,
+        };
+
+        match read_res {
+            Err(_) => {
+                return ServerPreAuthRead::TimedOut {
+                    partial_read: header[..filled].to_vec(),
+                    evicted: false,
+                };
+            }
             Ok(Ok(0)) | Ok(Err(_)) => {
                 return ServerPreAuthRead::ProbeOrEof {
                     already_read: header[..filled].to_vec(),
+                    io_closed: true,
                 };
             }
             Ok(Ok(n)) => {
@@ -632,6 +1589,7 @@ where
                 if header[..checked] != AUTH_MAGIC[..checked] {
                     return ServerPreAuthRead::ProbeOrEof {
                         already_read: header[..filled].to_vec(),
+                        io_closed: false,
                     };
                 }
             }
@@ -645,23 +1603,51 @@ where
     if pad_len > MAX_AUTH_PADDING_LEN {
         return ServerPreAuthRead::ProbeOrEof {
             already_read: header.to_vec(),
+            io_closed: false,
         };
     }
 
+    let mut raw_frame = Vec::with_capacity(FIXED_AUTH_HEADER_LEN + pad_len);
+    raw_frame.extend_from_slice(&header);
     if pad_len > 0 {
         let mut pad_buf = [0u8; MAX_AUTH_PADDING_LEN];
-        match tokio::time::timeout_at(deadline, stream.read_exact(&mut pad_buf[..pad_len])).await {
-            Err(_) => return ServerPreAuthRead::TimedOut,
-            Ok(Ok(_)) => {}
+        let pad_res = match cancel {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        return ServerPreAuthRead::TimedOut {
+                            partial_read: raw_frame,
+                            evicted: true,
+                        };
+                    }
+                    res = tokio::time::timeout_at(deadline, stream.read_exact(&mut pad_buf[..pad_len])) => res,
+                }
+            }
+            None => {
+                tokio::time::timeout_at(deadline, stream.read_exact(&mut pad_buf[..pad_len])).await
+            }
+        };
+        match pad_res {
+            Err(_) => {
+                return ServerPreAuthRead::TimedOut {
+                    partial_read: raw_frame,
+                    evicted: false,
+                };
+            }
+            Ok(Ok(_)) => {
+                raw_frame.extend_from_slice(&pad_buf[..pad_len]);
+            }
             Ok(Err(_)) => {
                 return ServerPreAuthRead::ProbeOrEof {
-                    already_read: header.to_vec(),
+                    already_read: raw_frame,
+                    io_closed: true,
                 };
             }
         }
     }
 
-    ServerPreAuthRead::Complete { header }
+    ServerPreAuthRead::Complete { header, raw_frame }
 }
 
 pub async fn upgrade_server<S>(
@@ -698,17 +1684,82 @@ pub async fn upgrade_server_with_config<S>(
 where
     S: VirtualTcpSocket,
 {
+    upgrade_server_supervised(
+        socket,
+        local_url,
+        network_name,
+        network_secret,
+        server_config,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upgrade_server_supervised<S>(
+    socket: S,
+    local_url: url::Url,
+    network_name: &str,
+    network_secret: &str,
+    server_config: Arc<rustls::ServerConfig>,
+    supervisor: Option<&TlsStealthAdmissionSupervisor>,
+    fallback_addr: Option<&str>,
+    net_ns: Option<&NetNS>,
+) -> Result<Box<dyn Tunnel>, TunnelError>
+where
+    S: VirtualTcpSocket,
+{
     let local_addr = socket.local_addr()?;
     let peer_addr = socket.peer_addr()?;
 
-    let idle_timeout = sample_server_idle_timeout();
-    let deadline = tokio::time::Instant::now() + idle_timeout;
+    let mut pre_auth_guard = match supervisor {
+        Some(sup) => match sup.admit(peer_addr.ip()) {
+            Some(guard) => Some(guard),
+            None => {
+                return Err(TunnelError::ProtocolError(
+                    "tls-stealth pre-auth admission cap reached; closing overflow socket"
+                        .to_owned(),
+                ));
+            }
+        },
+        None => None,
+    };
 
+    // Stage 1: hard 3s timeout on pre-TLS handshake so raw empty TCP connections never hold slots.
     let acceptor = TlsAcceptor::from(server_config);
-    let mut tls_stream = tokio::time::timeout_at(deadline, acceptor.accept(socket))
-        .await
+    let accept_res = match pre_auth_guard.as_ref() {
+        Some(guard) => {
+            tokio::select! {
+                biased;
+                _ = guard.cancel_token().cancelled() => {
+                    return Err(TunnelError::ProtocolError(
+                        "tls-stealth pre-TLS connection evicted under pre-auth pressure".to_owned(),
+                    ));
+                }
+                res = tokio::time::timeout(TLS_STEALTH_PRE_TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)) => res,
+            }
+        }
+        None => {
+            tokio::time::timeout(
+                TLS_STEALTH_PRE_TLS_HANDSHAKE_TIMEOUT,
+                acceptor.accept(socket),
+            )
+            .await
+        }
+    };
+    let mut tls_stream = accept_res
         .map_err(TunnelError::Timeout)?
         .map_err(|e| TunnelError::ProtocolError(format!("tls-stealth TLS accept failed: {e}")))?;
+
+    if let Some(guard) = pre_auth_guard.as_ref()
+        && !guard.enter_post_tls_silent()
+    {
+        return Err(TunnelError::ProtocolError(
+            "tls-stealth connection evicted before post-TLS auth phase".to_owned(),
+        ));
+    }
 
     let negotiated_alpn = tls_stream.get_ref().1.alpn_protocol().map(|v| v.to_vec());
     let ekm = tls_stream
@@ -719,22 +1770,87 @@ where
             TunnelError::ProtocolError(format!("tls-stealth TLS 1.3 EKM export failed: {e}"))
         })?;
 
-    let header = match read_server_auth_frame(&mut tls_stream, deadline).await {
-        ServerPreAuthRead::Complete { header } => header,
-        ServerPreAuthRead::ProbeOrEof { already_read } => {
-            emit_decoy_404_and_close(&mut tls_stream, negotiated_alpn.as_deref(), &already_read)
+    // Stage 2: jittered 10..15s timeout ONLY on post-TLS auth frame read (with FIFO watermark eviction).
+    let post_tls_deadline = tokio::time::Instant::now() + sample_server_idle_timeout();
+    let cancel_token = pre_auth_guard.as_ref().map(|g| g.cancel_token());
+    let (header, raw_frame) =
+        match read_server_auth_frame(&mut tls_stream, post_tls_deadline, cancel_token).await {
+            ServerPreAuthRead::Complete { header, raw_frame } => (header, raw_frame),
+            ServerPreAuthRead::ProbeOrEof {
+                already_read,
+                io_closed,
+            } => {
+                // Release pre-auth slot BEFORE fallback splicing or writing decoy response.
+                drop(pre_auth_guard.take());
+                if !io_closed
+                    && let Some(backend_addr) = fallback_addr
+                    && try_splice_to_fallback_backend(
+                        &mut tls_stream,
+                        backend_addr,
+                        &already_read,
+                        supervisor,
+                        net_ns,
+                    )
+                    .await
+                {
+                    return Err(TunnelError::InvalidPacket(
+                        "tls-stealth unauthorized probe spliced to fallback backend".to_owned(),
+                    ));
+                }
+                emit_decoy_probe_and_close(
+                    &mut tls_stream,
+                    negotiated_alpn.as_deref(),
+                    &already_read,
+                )
                 .await;
-            return Err(TunnelError::InvalidPacket(
-                "tls-stealth unauthorized probe served 404 decoy".to_owned(),
-            ));
-        }
-        ServerPreAuthRead::TimedOut => {
-            emit_decoy_timeout_and_close(&mut tls_stream, negotiated_alpn.as_deref()).await;
-            return Err(TunnelError::InvalidPacket(
-                "tls-stealth slow pre-auth probe closed cleanly".to_owned(),
-            ));
-        }
-    };
+                return Err(TunnelError::InvalidPacket(
+                    "tls-stealth unauthorized probe served decoy".to_owned(),
+                ));
+            }
+            ServerPreAuthRead::TimedOut {
+                partial_read,
+                evicted,
+            } => {
+                drop(pre_auth_guard.take());
+                if evicted {
+                    let _decoy_permit = match supervisor {
+                        Some(sup) => match sup.try_acquire_evicted_decoy() {
+                            Some(p) => Some(p),
+                            None => {
+                                return Err(TunnelError::InvalidPacket(
+                                    "tls-stealth evicted silent waiter dropped under decoy flood"
+                                        .to_owned(),
+                                ));
+                            }
+                        },
+                        None => None,
+                    };
+                    emit_decoy_timeout_and_close(&mut tls_stream, negotiated_alpn.as_deref()).await;
+                    return Err(TunnelError::InvalidPacket(
+                        "tls-stealth post-TLS silent waiter evicted cleanly".to_owned(),
+                    ));
+                }
+
+                if let Some(backend_addr) = fallback_addr
+                    && try_splice_to_fallback_backend(
+                        &mut tls_stream,
+                        backend_addr,
+                        &partial_read,
+                        supervisor,
+                        net_ns,
+                    )
+                    .await
+                {
+                    return Err(TunnelError::InvalidPacket(
+                        "tls-stealth slow pre-auth probe spliced to fallback backend".to_owned(),
+                    ));
+                }
+                emit_decoy_timeout_and_close(&mut tls_stream, negotiated_alpn.as_deref()).await;
+                return Err(TunnelError::InvalidPacket(
+                    "tls-stealth slow pre-auth probe closed cleanly".to_owned(),
+                ));
+            }
+        };
 
     let client_nonce: &[u8; NONCE_LEN] = header[AUTH_MAGIC.len()..AUTH_MAGIC.len() + NONCE_LEN]
         .try_into()
@@ -743,9 +1859,24 @@ where
     let auth_key = derive_tls_stealth_auth_key(network_name, network_secret);
 
     if !verify_client_mac(&auth_key, &ekm, client_nonce, client_tag) {
-        emit_decoy_404_and_close(&mut tls_stream, negotiated_alpn.as_deref(), AUTH_MAGIC).await;
+        drop(pre_auth_guard.take());
+        if let Some(backend_addr) = fallback_addr
+            && try_splice_to_fallback_backend(
+                &mut tls_stream,
+                backend_addr,
+                &raw_frame,
+                supervisor,
+                net_ns,
+            )
+            .await
+        {
+            return Err(TunnelError::InvalidPacket(
+                "tls-stealth invalid network auth spliced to fallback backend".to_owned(),
+            ));
+        }
+        emit_decoy_probe_and_close(&mut tls_stream, negotiated_alpn.as_deref(), AUTH_MAGIC).await;
         return Err(TunnelError::InvalidPacket(
-            "tls-stealth invalid network auth served 404 decoy".to_owned(),
+            "tls-stealth invalid network auth served decoy".to_owned(),
         ));
     }
 
@@ -754,7 +1885,7 @@ where
     let server_mac = compute_server_mac(&auth_key, &ekm, client_nonce, &server_nonce);
     let reply_frame = encode_auth_frame(&server_nonce, &server_mac);
 
-    tokio::time::timeout_at(deadline, async {
+    tokio::time::timeout(TLS_STEALTH_PRE_TLS_HANDSHAKE_TIMEOUT, async {
         tls_stream.write_all(&reply_frame).await.map_err(|e| {
             TunnelError::ProtocolError(format!("tls-stealth server auth write failed: {e}"))
         })?;
@@ -765,6 +1896,8 @@ where
     })
     .await
     .map_err(TunnelError::Timeout)??;
+
+    drop(pre_auth_guard.take());
 
     let remote_url = build_url_from_socket_addr(&peer_addr.to_string(), TLS_STEALTH_SCHEME);
     let info = TunnelInfo {
@@ -897,6 +2030,84 @@ mod tests {
             frames.push((frame_type, flags, stream_id, payload));
         }
         frames
+    }
+
+    fn assert_http11_response_shape(
+        response: &[u8],
+        expected_status_line: &str,
+        expected_body: &[u8],
+    ) {
+        assert_no_easytier_bytes(response);
+        let split = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP/1.1 decoy must contain CRLFCRLF header terminator");
+        let headers_str = std::str::from_utf8(&response[..split]).unwrap();
+        let body = &response[split + 4..];
+        assert_eq!(body, expected_body);
+
+        let mut lines = headers_str.split("\r\n");
+        assert_eq!(lines.next(), Some(expected_status_line));
+        let mut saw_date = false;
+        let mut saw_conn_close = false;
+        let mut saw_content_len = false;
+        let expected_cl = format!("Content-Length: {}", expected_body.len());
+        for line in lines {
+            if let Some(date_val) = line.strip_prefix("Date: ") {
+                // RFC 9110 §5.6.7 IMF-fixdate: "Sat, 12 Dec 2026 05:45:09 GMT" (29 chars)
+                assert_eq!(date_val.len(), 29, "invalid IMF-fixdate: {date_val}");
+                assert!(
+                    date_val.ends_with(" GMT"),
+                    "Date must end in GMT: {date_val}"
+                );
+                saw_date = true;
+            } else if line.eq_ignore_ascii_case("Connection: close") {
+                saw_conn_close = true;
+            } else if line == expected_cl {
+                saw_content_len = true;
+            }
+        }
+        assert!(saw_date, "missing RFC 9110 Date header in {headers_str}");
+        assert!(saw_conn_close, "missing Connection: close in {headers_str}");
+        assert!(saw_content_len, "missing {expected_cl} in {headers_str}");
+    }
+
+    fn assert_h2_goaway_without_headers(
+        bytes: &[u8],
+        expect_settings_ack: bool,
+        expected_error_code: u32,
+    ) {
+        assert_no_easytier_bytes(bytes);
+        let frames = parse_h2_frames(bytes);
+        assert!(
+            frames
+                .iter()
+                .any(|(t, f, s, _)| *t == 0x04 && (*f & 0x01) == 0 && *s == 0),
+            "expected server SETTINGS frame, got {frames:?}"
+        );
+        if expect_settings_ack {
+            assert!(
+                frames.iter().any(|(t, f, s, p)| *t == 0x04
+                    && (*f & 0x01) == 0x01
+                    && *s == 0
+                    && p.is_empty()),
+                "expected server SETTINGS ACK frame, got {frames:?}"
+            );
+        }
+        assert!(
+            !frames.iter().any(|(t, _, _, _)| *t == 0x01 || *t == 0x00),
+            "RFC 9113 violation: server wrote HEADERS/DATA when no client stream was opened: {frames:?}"
+        );
+        let goaway = frames
+            .iter()
+            .find(|(t, _, s, _)| *t == 0x07 && *s == 0)
+            .expect("expected GOAWAY frame");
+        assert_eq!(goaway.3.len(), 8);
+        assert_eq!(u32::from_be_bytes(goaway.3[..4].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_be_bytes(goaway.3[4..8].try_into().unwrap()),
+            expected_error_code
+        );
     }
 
     fn assert_h2_404_sequence(bytes: &[u8], expected_stream_id: u32, expect_settings_ack: bool) {
@@ -1102,12 +2313,12 @@ mod tests {
 
                 let mut response = Vec::new();
                 tls_stream.read_to_end(&mut response).await.unwrap();
-                assert_no_easytier_bytes(&response);
-                assert_eq!(response.as_slice(), HTTP11_404_RESPONSE);
+                assert_http11_response_shape(&response, "HTTP/1.1 400 Bad Request", DECOY_400_BODY);
                 assert!(server_handle.await.unwrap().is_err());
             }
 
-            // 2. ALPN h2 -> RFC 9113 SETTINGS + HEADERS(:status=404) + DATA + GOAWAY
+            // 2. ALPN h2 with non-H2 binary auth bytes -> RFC 9113 SETTINGS + GOAWAY(0, PROTOCOL_ERROR)
+            //    with ZERO HEADERS/DATA written on unopened Stream 1!
             {
                 let (client_sock, server_sock) = duplex_pair();
                 let server_handle = tokio::spawn({
@@ -1144,7 +2355,7 @@ mod tests {
 
                 let mut response = Vec::new();
                 tls_stream.read_to_end(&mut response).await.unwrap();
-                assert_h2_404_sequence(&response, 1, false);
+                assert_h2_goaway_without_headers(&response, false, H2_ERROR_PROTOCOL_ERROR);
                 assert!(server_handle.await.unwrap().is_err());
             }
 
@@ -1206,8 +2417,43 @@ mod tests {
 
             let mut response = Vec::new();
             tls_stream.read_to_end(&mut response).await.unwrap();
-            assert_no_easytier_bytes(&response);
-            assert_eq!(response.as_slice(), HTTP11_404_RESPONSE);
+            assert_http11_response_shape(&response, "HTTP/1.1 404 Not Found", DECOY_404_BODY);
+            assert!(server_handle.await.unwrap().is_err());
+        }
+
+        // 1b. Non-HTTP binary garbage over HTTP/1.1 ALPN -> HTTP/1.1 400 Bad Request + Date
+        {
+            let (client_sock, server_sock) = duplex_pair();
+            let server_handle = tokio::spawn({
+                let server_cfg = server_cfg.clone();
+                let url = url.clone();
+                async move {
+                    upgrade_server_with_config(
+                        server_sock,
+                        url,
+                        "probe-mesh",
+                        "probe-secret",
+                        server_cfg,
+                    )
+                    .await
+                }
+            });
+
+            let tls_cfg = build_tls13_client_config(vec![ALPN_HTTP11.to_vec()]).unwrap();
+            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let mut tls_stream = connector
+                .connect(ServerName::try_from(sni_str.clone()).unwrap(), client_sock)
+                .await
+                .unwrap();
+            tls_stream
+                .write_all(b"\x16\x03\x01\x00\x20binary-scanner-garbage")
+                .await
+                .unwrap();
+            tls_stream.flush().await.unwrap();
+
+            let mut response = Vec::new();
+            tls_stream.read_to_end(&mut response).await.unwrap();
+            assert_http11_response_shape(&response, "HTTP/1.1 400 Bad Request", DECOY_400_BODY);
             assert!(server_handle.await.unwrap().is_err());
         }
 
@@ -1232,7 +2478,7 @@ mod tests {
             let tls_cfg = build_tls13_client_config(vec![ALPN_H2.to_vec()]).unwrap();
             let connector = TlsConnector::from(Arc::new(tls_cfg));
             let mut tls_stream = connector
-                .connect(ServerName::try_from(sni_str).unwrap(), client_sock)
+                .connect(ServerName::try_from(sni_str.clone()).unwrap(), client_sock)
                 .await
                 .unwrap();
             assert_eq!(tls_stream.get_ref().1.alpn_protocol(), Some(ALPN_H2));
@@ -1251,6 +2497,45 @@ mod tests {
             let mut response = Vec::new();
             tls_stream.read_to_end(&mut response).await.unwrap();
             assert_h2_404_sequence(&response, 3, true);
+            assert!(server_handle.await.unwrap().is_err());
+        }
+
+        // 2b. HTTP/2 preface + SETTINGS WITHOUT HEADERS (no stream opened) -> SETTINGS + ACK + GOAWAY(0, NO_ERROR),
+        //     NEVER writing HEADERS on unopened Stream 1!
+        {
+            let (client_sock, server_sock) = duplex_pair();
+            let server_handle = tokio::spawn({
+                let server_cfg = server_cfg.clone();
+                let url = url.clone();
+                async move {
+                    upgrade_server_with_config(
+                        server_sock,
+                        url,
+                        "probe-mesh",
+                        "probe-secret",
+                        server_cfg,
+                    )
+                    .await
+                }
+            });
+
+            let tls_cfg = build_tls13_client_config(vec![ALPN_H2.to_vec()]).unwrap();
+            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let mut tls_stream = connector
+                .connect(ServerName::try_from(sni_str).unwrap(), client_sock)
+                .await
+                .unwrap();
+
+            let mut preface_only = Vec::new();
+            preface_only.extend_from_slice(H2_CLIENT_PREFACE);
+            append_h2_frame(&mut preface_only, 0x04, 0x00, 0, &[]);
+            tls_stream.write_all(&preface_only).await.unwrap();
+            tls_stream.flush().await.unwrap();
+            tls_stream.shutdown().await.unwrap();
+
+            let mut response = Vec::new();
+            tls_stream.read_to_end(&mut response).await.unwrap();
+            assert_h2_goaway_without_headers(&response, true, H2_ERROR_NO_ERROR);
             assert!(server_handle.await.unwrap().is_err());
         }
     }
@@ -1317,8 +2602,7 @@ mod tests {
             tokio::time::advance(Duration::from_millis(5_002)).await;
             let mut response = Vec::new();
             tls_stream.read_to_end(&mut response).await.unwrap();
-            assert_no_easytier_bytes(&response);
-            assert_eq!(response.as_slice(), HTTP11_408_RESPONSE);
+            assert_http11_response_shape(&response, "HTTP/1.1 408 Request Timeout", b"");
             assert!(server_handle.await.unwrap().is_err());
         }
 
@@ -1577,5 +2861,390 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_tls_empty_tcp_connection_times_out_in_3s_without_waiting_t_idle() {
+        crate::utils::init_crypto_provider();
+        let sni_str = derive_auto_sni("pretls-mesh", None);
+        let server_cfg = build_server_tls_config(&sni_str, None, None).unwrap();
+        let url: url::Url = "tls-stealth://127.0.0.1:11014".parse().unwrap();
+
+        let (_raw_idle_client, server_sock) = duplex_pair();
+        let server_handle = tokio::spawn(async move {
+            upgrade_server_with_config(server_sock, url, "pretls-mesh", "pretls-secret", server_cfg)
+                .await
+        });
+        // Poll the spawned upgrade task once at t = 0 so its 3s pre-TLS timer is armed before advancing clock.
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_millis(2_950)).await;
+        tokio::task::yield_now().await;
+        assert!(!server_handle.is_finished());
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            server_handle.is_finished(),
+            "empty pre-TLS socket must finish by 3.05s rather than holding slot for 10..15s"
+        );
+        assert!(
+            server_handle.await.unwrap().is_err(),
+            "empty pre-TLS socket must time out promptly at 3s rather than holding slot for 10..15s"
+        );
+    }
+
+    #[test]
+    fn admission_supervisor_enforces_256_cap_per_ip_8_cap_and_192_watermark_fifo_eviction() {
+        let sup = TlsStealthAdmissionSupervisor::default();
+
+        // 1. Single /32 IPv4 or /64 IPv6 never holds > 8 concurrent slots; 9th evicts oldest from same bucket.
+        let ip_a: IpAddr = "198.51.100.10".parse().unwrap();
+        let mut guards_a = Vec::new();
+        for _ in 0..12 {
+            guards_a.push(sup.admit(ip_a).unwrap());
+        }
+        assert_eq!(sup.per_ip_preauth_count(ip_a), 8);
+        assert!(guards_a[0].cancel_token().is_cancelled());
+        assert!(guards_a[3].cancel_token().is_cancelled());
+        assert!(!guards_a[4].cancel_token().is_cancelled());
+        drop(guards_a);
+        assert_eq!(sup.active_preauth_count(), 0);
+
+        // Verify /64 IPv6 bucket sharing (`2001:db8:abcd:1234::1` and `2001:db8:abcd:1234::ffff`).
+        let mut guards_v6 = Vec::new();
+        for host in 1..=10u16 {
+            let v6: IpAddr = format!("2001:db8:abcd:1234::{host:x}").parse().unwrap();
+            guards_v6.push(sup.admit(v6).unwrap());
+        }
+        assert_eq!(
+            sup.per_ip_preauth_count("2001:db8:abcd:1234::9999".parse().unwrap()),
+            8
+        );
+        drop(guards_v6);
+        assert_eq!(sup.active_preauth_count(), 0);
+
+        // 2. Global watermark (192) FIFO-evicts the oldest post-TLS silent waiter.
+        let mut post_tls_guards = Vec::new();
+        for idx in 0..192u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                198,
+                18,
+                ((idx / 250) & 0xff) as u8,
+                ((idx % 250) + 1) as u8,
+            ));
+            let g = sup.admit(ip).unwrap();
+            assert!(g.enter_post_tls_silent());
+            post_tls_guards.push(g);
+        }
+        assert_eq!(sup.active_preauth_count(), 192);
+        assert!(!post_tls_guards[0].cancel_token().is_cancelled());
+
+        let newcomer = sup.admit("203.0.113.200".parse().unwrap()).unwrap();
+        assert!(
+            post_tls_guards[0].cancel_token().is_cancelled(),
+            "oldest post-TLS silent waiter must be FIFO-evicted once watermark 192 is reached"
+        );
+        assert!(!post_tls_guards[1].cancel_token().is_cancelled());
+        assert_eq!(sup.active_preauth_count(), 192);
+        drop(newcomer);
+        drop(post_tls_guards);
+        assert_eq!(sup.active_preauth_count(), 0);
+
+        // 3. Hard cap 256 rejects socket #257 immediately when all 256 slots are active PreTls from distinct IPs.
+        let mut pre_tls_256 = Vec::with_capacity(256);
+        for idx in 0..256u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                198,
+                19,
+                ((idx / 250) & 0xff) as u8,
+                ((idx % 250) + 1) as u8,
+            ));
+            pre_tls_256.push(sup.admit(ip).unwrap());
+        }
+        assert_eq!(sup.active_preauth_count(), 256);
+        assert!(
+            sup.admit("203.0.113.250".parse().unwrap()).is_none(),
+            "257th pre-TLS connection must be rejected immediately without blocking"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_stealth_split_writer_flushes_multi_record_batches_via_vectored_io() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpyWriteHalf {
+            inner: tokio::io::WriteHalf<DuplexStream>,
+            vectored_calls: Arc<AtomicUsize>,
+            multi_slice_calls: Arc<AtomicUsize>,
+            max_slices_seen: Arc<AtomicUsize>,
+        }
+
+        impl AsyncWrite for SpyWriteHalf {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.vectored_calls.fetch_add(1, Ordering::Relaxed);
+                if bufs.len() >= 2 {
+                    self.multi_slice_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                self.max_slices_seen
+                    .fetch_max(bufs.len(), Ordering::Relaxed);
+                // Drain all slices into underlying DuplexStream so one vectored call writes multiple records.
+                let total: usize = bufs.iter().map(|s| s.len()).sum();
+                let mut combined = Vec::with_capacity(total);
+                for s in bufs {
+                    combined.extend_from_slice(s);
+                }
+                Pin::new(&mut self.inner).poll_write(cx, &combined)
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        struct VectoredSpySocket {
+            inner: DuplexStream,
+            local: SocketAddr,
+            peer: SocketAddr,
+            vectored_calls: Arc<AtomicUsize>,
+            multi_slice_calls: Arc<AtomicUsize>,
+            max_slices_seen: Arc<AtomicUsize>,
+        }
+
+        impl AsyncRead for VectoredSpySocket {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for VectoredSpySocket {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        impl VirtualTcpSocket for VectoredSpySocket {
+            fn into_split(self) -> VirtualTcpSplit {
+                let (r, w) = tokio::io::split(self.inner);
+                (
+                    Box::new(r),
+                    Box::new(SpyWriteHalf {
+                        inner: w,
+                        vectored_calls: self.vectored_calls,
+                        multi_slice_calls: self.multi_slice_calls,
+                        max_slices_seen: self.max_slices_seen,
+                    }),
+                )
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.local)
+            }
+
+            fn peer_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.peer)
+            }
+        }
+
+        crate::utils::init_crypto_provider();
+        let (a, b) = duplex(256 * 1024);
+        let client_addr: SocketAddr = "127.0.0.1:41010".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:11014".parse().unwrap();
+        let vectored_calls = Arc::new(AtomicUsize::new(0));
+        let multi_slice_calls = Arc::new(AtomicUsize::new(0));
+        let max_slices_seen = Arc::new(AtomicUsize::new(0));
+
+        let client_sock = VectoredSpySocket {
+            inner: a,
+            local: client_addr,
+            peer: server_addr,
+            vectored_calls: vectored_calls.clone(),
+            multi_slice_calls: multi_slice_calls.clone(),
+            max_slices_seen: max_slices_seen.clone(),
+        };
+        let server_sock = DuplexVirtualTcpSocket {
+            inner: b,
+            local: server_addr,
+            peer: client_addr,
+        };
+
+        let sni = derive_auto_sni("vectored-mesh", None);
+        let server_cfg = build_server_tls_config(&sni, None, None).unwrap();
+        let client_cfg = build_client_tls_config().unwrap();
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let connector = TlsConnector::from(client_cfg);
+
+        let (c_tls, s_tls) = tokio::join!(
+            connector.connect(ServerName::try_from(sni).unwrap(), client_sock),
+            acceptor.accept(server_sock),
+        );
+        let c_stream = TlsStealthStream::new(c_tls.unwrap(), client_addr, server_addr);
+        let s_stream = TlsStealthStream::new(s_tls.unwrap(), server_addr, client_addr);
+
+        let (_c_read, mut c_write) = c_stream.into_split();
+        let (mut s_read, _s_write) = s_stream.into_split();
+        assert!(c_write.is_write_vectored());
+
+        // Write 4 x 16 KiB slices (64 KiB -> 4 full TLS 1.3 records in one write_vectored call!).
+        let chunk_a = vec![0x11u8; 16_384];
+        let chunk_b = vec![0x22u8; 16_384];
+        let chunk_c = vec![0x33u8; 16_384];
+        let chunk_d = vec![0x44u8; 16_384];
+        let slices = [
+            io::IoSlice::new(&chunk_a),
+            io::IoSlice::new(&chunk_b),
+            io::IoSlice::new(&chunk_c),
+            io::IoSlice::new(&chunk_d),
+        ];
+        let written = c_write.write_vectored(&slices).await.unwrap();
+        assert_eq!(written, 65_536);
+        c_write.flush().await.unwrap();
+
+        assert!(vectored_calls.load(Ordering::Relaxed) >= 1);
+        assert!(
+            multi_slice_calls.load(Ordering::Relaxed) >= 1,
+            "multi-record flush must issue multi-slice poll_write_vectored"
+        );
+        assert!(
+            max_slices_seen.load(Ordering::Relaxed) >= 4,
+            "expected >= 4 encrypted TLS record IoSlices in a single vectored write, got {}",
+            max_slices_seen.load(Ordering::Relaxed)
+        );
+
+        let mut received = vec![0u8; 65_536];
+        s_read.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received[0..16_384], chunk_a.as_slice());
+        assert_eq!(&received[16_384..32_768], chunk_b.as_slice());
+        assert_eq!(&received[32_768..49_152], chunk_c.as_slice());
+        assert_eq!(&received[49_152..65_536], chunk_d.as_slice());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tls_stealth_split_full_duplex_multi_mib_concurrent_transfer_zero_corruption() {
+        crate::utils::init_crypto_provider();
+        // Use a tight 8 KiB underlying duplex pipe in each direction to heavily exercise
+        // concurrent Poll::Pending backpressure on both TlsStealthReader and TlsStealthWriter!
+        let (a, b) = duplex(8 * 1024);
+        let client_addr: SocketAddr = "127.0.0.1:41011".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:11014".parse().unwrap();
+        let client_sock = DuplexVirtualTcpSocket {
+            inner: a,
+            local: client_addr,
+            peer: server_addr,
+        };
+        let server_sock = DuplexVirtualTcpSocket {
+            inner: b,
+            local: server_addr,
+            peer: client_addr,
+        };
+
+        let sni = derive_auto_sni("duplex-mib-mesh", None);
+        let server_cfg = build_server_tls_config(&sni, None, None).unwrap();
+        let client_cfg = build_client_tls_config().unwrap();
+        let (c_tls, s_tls) = tokio::join!(
+            TlsConnector::from(client_cfg).connect(ServerName::try_from(sni).unwrap(), client_sock),
+            TlsAcceptor::from(server_cfg).accept(server_sock),
+        );
+
+        let (mut c_read, mut c_write) =
+            TlsStealthStream::new(c_tls.unwrap(), client_addr, server_addr).into_split();
+        let (mut s_read, mut s_write) =
+            TlsStealthStream::new(s_tls.unwrap(), server_addr, client_addr).into_split();
+
+        const TOTAL_BYTES: usize = 3 * 1024 * 1024; // 3 MiB in each direction concurrently (6 MiB total)
+        let c2s_payload: Arc<Vec<u8>> = Arc::new(
+            (0..TOTAL_BYTES)
+                .map(|i| ((i * 73 + 19) & 0xff) as u8)
+                .collect(),
+        );
+        let s2c_payload: Arc<Vec<u8>> = Arc::new(
+            (0..TOTAL_BYTES)
+                .map(|i| ((i * 131 + 7) & 0xff) as u8)
+                .collect(),
+        );
+
+        let c_tx_data = c2s_payload.clone();
+        let c_tx = tokio::spawn(async move {
+            for chunk in c_tx_data.chunks(24 * 1024) {
+                c_write.write_all(chunk).await.unwrap();
+            }
+            c_write.flush().await.unwrap();
+            c_write.shutdown().await.unwrap();
+        });
+
+        let s_tx_data = s2c_payload.clone();
+        let s_tx = tokio::spawn(async move {
+            for chunk in s_tx_data.chunks(20 * 1024) {
+                s_write.write_all(chunk).await.unwrap();
+            }
+            s_write.flush().await.unwrap();
+            s_write.shutdown().await.unwrap();
+        });
+
+        let s_rx = tokio::spawn(async move {
+            let mut out = Vec::with_capacity(TOTAL_BYTES);
+            s_read.read_to_end(&mut out).await.unwrap();
+            out
+        });
+
+        let c_rx = tokio::spawn(async move {
+            let mut out = Vec::with_capacity(TOTAL_BYTES);
+            c_read.read_to_end(&mut out).await.unwrap();
+            out
+        });
+
+        let (r1, r2, s_got, c_got) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(c_tx, s_tx, s_rx, c_rx)
+        })
+        .await
+        .expect("full-duplex multi-MiB transfer must not deadlock");
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(s_got.unwrap(), *c2s_payload);
+        assert_eq!(c_got.unwrap(), *s2c_payload);
     }
 }

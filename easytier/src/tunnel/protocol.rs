@@ -207,7 +207,7 @@ mod tests {
         );
         assert_eq!(
             server_external.max_pending_tcp_upgrades("ws"),
-            cfg!(feature = "websocket").then_some(std::num::NonZeroUsize::MIN)
+            cfg!(feature = "websocket").then_some(std::num::NonZeroUsize::new(256).unwrap())
         );
         assert_eq!(
             server_external.supports_scheme("tls-stealth"),
@@ -215,7 +215,7 @@ mod tests {
         );
         assert_eq!(
             server_external.max_pending_tcp_upgrades("tls-stealth"),
-            cfg!(feature = "tls-stealth").then_some(std::num::NonZeroUsize::new(64).unwrap())
+            None
         );
         assert_eq!(
             server_external.supports_scheme("wg"),
@@ -260,10 +260,7 @@ mod tests {
             client.connect_timeout("tls-stealth"),
             Some(crate::tunnel::tls_stealth::TLS_STEALTH_CONNECT_TIMEOUT)
         );
-        assert_eq!(
-            server.max_pending_tcp_upgrades("tls-stealth"),
-            Some(std::num::NonZeroUsize::new(64).unwrap())
-        );
+        assert_eq!(server.max_pending_tcp_upgrades("tls-stealth"), None);
 
         let server_url = url.clone();
         let server_task = tokio::spawn(async move {

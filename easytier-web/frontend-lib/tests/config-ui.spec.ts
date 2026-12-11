@@ -2,12 +2,17 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, nextTick, reactive } from 'vue'
 import Config from '../src/components/Config.vue'
+import UrlInput from '../src/components/UrlInput.vue'
 import { ScalarType } from '@protobuf-ts/runtime'
 import type { FlagMeta } from '../src/generated/proto/annotations'
 import { NetworkConfig as NetworkConfigPb } from '../src/generated/proto/api_manage'
 import { Flags as FlagsPb } from '../src/generated/proto/common'
 import {
+  COMPATIBILITY_FIRST_LISTENER_URLS,
   DEFAULT_NETWORK_CONFIG,
+  PEER_PROTOCOLS,
+  STEALTH_FALLBACK_LISTENER_URLS,
+  STEALTH_FIRST_LISTENER_URLS,
   normalizeNetworkConfig,
   toBackendNetworkConfig,
   type NetworkConfig,
@@ -665,5 +670,68 @@ describe('Config.vue network config projection', () => {
 
     expect(wrapper.emitted('runNetwork')?.[0]).toEqual([curNetwork])
     expect((wrapper.emitted('runNetwork')?.[0][0] as NetworkConfig).network_name).toBe('mesh-running')
+  })
+
+  it('synchronizes untouched listener_urls across transport priority presets and preserves custom listeners', async () => {
+    const { curNetwork, wrapper } = mountConfig(DEFAULT_NETWORK_CONFIG())
+    await nextTick()
+
+    expect(curNetwork.listener_urls).toEqual([...STEALTH_FALLBACK_LISTENER_URLS])
+
+    await wrapper.find('button[data-label="transport_priority_preset_stealth_first"]').trigger('click')
+    await nextTick()
+    expect(curNetwork.transport_priority).toBe('stealth-first')
+    expect(curNetwork.listener_urls).toEqual([...STEALTH_FIRST_LISTENER_URLS])
+
+    await wrapper.find('button[data-label="transport_priority_preset_compatibility_first"]').trigger('click')
+    await nextTick()
+    expect(curNetwork.transport_priority).toBe('compatibility-first')
+    expect(curNetwork.listener_urls).toEqual([...COMPATIBILITY_FIRST_LISTENER_URLS])
+
+    await wrapper.find('button[data-label="transport_priority_preset_auto"]').trigger('click')
+    await nextTick()
+    expect(curNetwork.transport_priority).toBe('auto')
+    expect(curNetwork.listener_urls).toEqual([...STEALTH_FALLBACK_LISTENER_URLS])
+
+    await setInput(wrapper, 'input[data-add-label="add_listener_url"]', 'quic-hy2://0.0.0.0:443,tls-stealth://0.0.0.0:443')
+    await wrapper.find('button[data-label="transport_priority_preset_stealth_first"]').trigger('click')
+    await nextTick()
+    expect(curNetwork.transport_priority).toBe('stealth-first')
+    expect(curNetwork.listener_urls).toEqual(['quic-hy2://0.0.0.0:443', 'tls-stealth://0.0.0.0:443'])
+  })
+
+  it('exposes query-parameter editing in UrlInput for quic-hy2 and tls-stealth URLs', async () => {
+    const state = reactive({ url: 'quic-hy2://203.0.113.10:11014' })
+    const wrapper = mount(UrlInput, {
+      props: {
+        modelValue: state.url,
+        'onUpdate:modelValue': (val: string) => { state.url = val },
+        protos: PEER_PROTOCOLS,
+      },
+      global: {
+        stubs: {
+          AutoComplete: InputTextStub,
+          Button: ButtonStub,
+          Dialog: DialogStub,
+          InputGroup: PassThrough,
+          InputGroupAddon: PassThrough,
+          InputNumber: InputNumberStub,
+          InputText: InputTextStub,
+        },
+      },
+    })
+    await nextTick()
+
+    const queryInput = wrapper.find('input[placeholder="?sni=&stealth=salamander&profile=hybrid-stream"]')
+    expect(queryInput.exists()).toBe(true)
+    await queryInput.setValue('?sni=edge.example.com&stealth=salamander&profile=hybrid-stream')
+    await nextTick()
+    expect(state.url).toBe('quic-hy2://203.0.113.10:11014?sni=edge.example.com&stealth=salamander&profile=hybrid-stream')
+
+    await wrapper.setProps({ modelValue: 'tls-stealth://0.0.0.0:11014?alpn=h2&fallback=127.0.0.1:8080' })
+    await nextTick()
+    const tlsQueryInput = wrapper.find('input[placeholder="?sni=&alpn=&fallback="]')
+    expect(tlsQueryInput.exists()).toBe(true)
+    expect((tlsQueryInput.element as HTMLInputElement).value).toBe('?alpn=h2&fallback=127.0.0.1:8080')
   })
 })

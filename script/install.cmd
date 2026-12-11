@@ -393,10 +393,21 @@ function Get-LocalVersion {
         throw "获取本地版本失败`n$_"
     }
 }
+function ConvertTo-ComparableVersion {
+    param([string]$RawTag)
+    $clean = $RawTag.Trim().TrimStart("v", "V")
+    if ($clean -match "^([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)") {
+        return [System.Version]"$($matches[1]).$($matches[2])"
+    }
+    if ($clean -match "^([0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?)") {
+        return [System.Version]$matches[1]
+    }
+    throw "无法解析版本号: $RawTag"
+}
 function Get-RemoteVersion {
     param([PSCustomObject]$response)
     try {
-        return [System.Version]$response.tag_name.TrimStart("v")
+        return ConvertTo-ComparableVersion -RawTag $response.tag_name
     }
     catch {
         throw "无法从 GitHub 获取最新版本信息`n$response"
@@ -406,6 +417,7 @@ function Get-EasyTier {
     $Arch = Get-SystemArchitecture
 
     $tempDirectory = Join-Path $ScriptRoot "easytier_update"
+    $versionMarkerPath = Join-Path $ScriptRoot ".easytier_version"
 
     try {
         if (-not (Test-Path $tempDirectory)) {
@@ -418,7 +430,8 @@ function Get-EasyTier {
 
     try {
         Write-Host "检查最新版本..." -ForegroundColor Green
-        $response = Invoke-RestMethodCompatible -Uri "https://api.github.com/repos/EasyTier/EasyTier/releases/latest"
+        $response = Invoke-RestMethodCompatible -Uri "https://api.github.com/repos/lovitus/EasyTier/releases/latest"
+        $latestTag = $response.tag_name.Trim()
         $latestVersion = Get-RemoteVersion($response)
     }
     catch {
@@ -426,14 +439,15 @@ function Get-EasyTier {
     }
 
     $localVersion = Get-LocalVersion($EasyTierPath)
-    if ($localVersion -ge $latestVersion) {
-        Write-Host "EasyTier 已是最新版本 $localVersion" -ForegroundColor Green
+    $installedTag = if (Test-Path $versionMarkerPath) { (Get-Content -Path $versionMarkerPath -Raw).Trim() } else { "" }
+    if ((Test-Path $EasyTierPath) -and (($installedTag -eq $latestTag) -or ($localVersion -ge $latestVersion))) {
+        Write-Host "EasyTier 已是最新版本 $latestTag" -ForegroundColor Green
         return
     }
 
     $asset = $response.assets | Where-Object { $_.name -like "easytier-$Arch*.zip" } | Select-Object -First 1
     if ($asset) {
-        Write-Output "发现新版本 $latestVersion"
+        Write-Output "发现新版本 $latestTag"
         $downloadUrl = $asset.browser_download_url
         if ($UseGitHubProxy) {
             $downloadUrl = "$GitHubProxy$downloadUrl"
@@ -485,7 +499,8 @@ function Get-EasyTier {
     }
 
     $localVersion = Get-LocalVersion($EasyTierPath)
-    if ($localVersion -ge $latestVersion) {
+    if ($localVersion -gt [System.Version]"0.0.0") {
+        Set-Content -Path $versionMarkerPath -Value $latestTag -Encoding UTF8 -Force
         if ($activeServices) {
             try {
                 Write-Host "启动服务..." -ForegroundColor Green
@@ -495,7 +510,7 @@ function Get-EasyTier {
                 throw "服务启动失败!`n$_"
             }
         }
-        Write-Host "EasyTier 已成功更新到版本 $latestVersion" -ForegroundColor Green
+        Write-Host "EasyTier 已成功更新到版本 $latestTag" -ForegroundColor Green
     }
     else {
         throw "更新文件失败! 请检查脚本是否过时或者文件/文件夹是否被其他程序占用"
@@ -557,10 +572,14 @@ EasyTier 服务管理脚本
 
     2. Remote 模式: 
         从服务器集中管理配置，可输入自定义管理服务器地址
-        (例如: udp://x.x.x.x:22020/admin)
+        (例如: udp://203.0.113.10:22020/admin)
 
     3. CLI 模式: 
         直接通过命令行参数传递任意配置
+
+【默认端口与防火墙放行】
+    * 默认 auto (StealthFallback): 放行 11014/UDP+TCP (quic-hy2 + tls-stealth) 与 11010/UDP+TCP (兼容回退/STUN)
+    * 严格隐蔽锁定 (--transport-priority stealth-first): 仅需放行 11014/UDP+TCP
 
 【代理设置说明】
     * UseGitHubProxy 和 UseProxy 参数不能同时使用
@@ -574,7 +593,7 @@ EasyTier 服务管理脚本
         install.cmd -ConfigType Remote -ServiceName EasyTierService
 
     3. 使用命令行传参: 
-        install.cmd -ConfigType CLI --ipv4 x.x.x.x --network-name xxx --network-secret yyy --peers tcp://peer_host:11010
+        install.cmd -ConfigType CLI --ipv4 10.144.144.2/24 --network-name xxx --network-secret yyy --peers quic-hy2://203.0.113.10:11014
 
     4. 使用 GitHub 镜像代理更新: 
         install.cmd -Update -UseGitHubProxy

@@ -1,14 +1,73 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import ts from 'typescript'
 
+const require = createRequire(import.meta.url)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const projectRoot = path.resolve(__dirname, '..')
+const protoRoot = path.resolve(projectRoot, '../../easytier-proto/proto')
+const srcRoot = path.join(projectRoot, 'src')
 const generatedApiManagePath = path.join(projectRoot, 'src/generated/proto/api_manage.ts')
 const distPath = path.join(projectRoot, 'dist/easytier-frontend-lib.js')
+
+function newestMtimeMs(targetPath, ignoreDirName) {
+  if (!fs.existsSync(targetPath)) {
+    return 0
+  }
+  const stat = fs.statSync(targetPath)
+  if (!stat.isDirectory()) {
+    return stat.mtimeMs
+  }
+  let newest = 0
+  for (const entry of fs.readdirSync(targetPath)) {
+    if (entry === ignoreDirName) {
+      continue
+    }
+    const childNewest = newestMtimeMs(path.join(targetPath, entry), ignoreDirName)
+    if (childNewest > newest) {
+      newest = childNewest
+    }
+  }
+  return newest
+}
+
+function ensureFreshFrontendLibBuild() {
+  const generatedMtime = fs.existsSync(generatedApiManagePath)
+    ? fs.statSync(generatedApiManagePath).mtimeMs
+    : 0
+  if (generatedMtime === 0 || newestMtimeMs(protoRoot) > generatedMtime) {
+    const codegen = spawnSync(process.execPath, [path.join(__dirname, 'codegen-proto.mjs')], {
+      cwd: projectRoot,
+      stdio: 'inherit',
+    })
+    if ((codegen.status ?? 1) !== 0) {
+      process.exit(codegen.status ?? 1)
+    }
+  }
+
+  const distMtime = fs.existsSync(distPath) ? fs.statSync(distPath).mtimeMs : 0
+  const newestSourceMtime = Math.max(
+    newestMtimeMs(srcRoot, 'generated'),
+    fs.existsSync(generatedApiManagePath) ? fs.statSync(generatedApiManagePath).mtimeMs : 0,
+  )
+  if (distMtime === 0 || newestSourceMtime > distMtime) {
+    const viteBin = path.join(path.dirname(require.resolve('vite/package.json')), 'bin/vite.js')
+    const build = spawnSync(process.execPath, [viteBin, 'build'], {
+      cwd: projectRoot,
+      stdio: 'inherit',
+    })
+    if ((build.status ?? 1) !== 0) {
+      process.exit(build.status ?? 1)
+    }
+  }
+}
+
+ensureFreshFrontendLibBuild()
 
 const { NetworkTypes } = await import(pathToFileURL(distPath))
 
@@ -16,12 +75,22 @@ const {
   AclAction,
   AclChainType,
   AclProtocol,
+  COMPATIBILITY_FIRST_LISTENER_URLS,
   CompressionAlgoPb,
   DEFAULT_NETWORK_CONFIG,
   NetworkingMethod,
   PEER_PROTOCOLS,
+  STEALTH_FALLBACK_LISTENER_URLS,
+  STEALTH_FIRST_LISTENER_URLS,
+  applyTransportPriorityPreset,
+  buildEndpointUrl,
+  getCanonicalPresetListenerUrls,
+  isUntouchedPresetListenerUrls,
   normalizeNetworkConfig,
   normalizeVpnPortalInfo,
+  parseEndpointUrl,
+  supportsEndpointUrlPath,
+  supportsEndpointUrlQuery,
   toBackendNetworkConfig,
 } = NetworkTypes
 
@@ -616,7 +685,14 @@ function assertNumberBoundaries() {
 
 function assertStealthDefaultsAndProtocols() {
   assert.equal(PEER_PROTOCOLS['quic-hy2'], 11014)
-  assert.deepEqual(DEFAULT_NETWORK_CONFIG().listener_urls, ['quic-hy2://0.0.0.0:11014'])
+  assert.equal(PEER_PROTOCOLS['tls-stealth'], 11014)
+  assert.deepEqual(DEFAULT_NETWORK_CONFIG().listener_urls, [
+    'quic-hy2://0.0.0.0:11014',
+    'tls-stealth://0.0.0.0:11014',
+    'tcp://0.0.0.0:11010',
+    'udp://0.0.0.0:11010',
+  ])
+  assert.deepEqual(DEFAULT_NETWORK_CONFIG().listener_urls, [...STEALTH_FALLBACK_LISTENER_URLS])
 
   const clearedRates = normalizeNetworkConfig({
     ...DEFAULT_NETWORK_CONFIG(),
@@ -667,6 +743,145 @@ function assertStealthDefaultsAndProtocols() {
   assert.equal(backendOutOfRange.quic_rx_mbps, undefined)
 }
 
+function assertTransportPriorityPresetListenerSync() {
+  assert.deepEqual(getCanonicalPresetListenerUrls('stealth-first'), [...STEALTH_FIRST_LISTENER_URLS])
+  assert.deepEqual(getCanonicalPresetListenerUrls('auto'), [...STEALTH_FALLBACK_LISTENER_URLS])
+  assert.deepEqual(getCanonicalPresetListenerUrls(''), [...STEALTH_FALLBACK_LISTENER_URLS])
+  assert.deepEqual(getCanonicalPresetListenerUrls('stealth-fallback'), [...STEALTH_FALLBACK_LISTENER_URLS])
+  assert.deepEqual(getCanonicalPresetListenerUrls('compatibility-first'), [...COMPATIBILITY_FIRST_LISTENER_URLS])
+  assert.deepEqual(getCanonicalPresetListenerUrls('latency-first'), [...COMPATIBILITY_FIRST_LISTENER_URLS])
+  assert.equal(getCanonicalPresetListenerUrls('quic-hy2,tls-stealth,tcp'), null)
+
+  // Switching across presets updates untouched canonical listener_urls automatically.
+  const cfg = DEFAULT_NETWORK_CONFIG()
+  applyTransportPriorityPreset(cfg, 'stealth-first')
+  assert.equal(cfg.transport_priority, 'stealth-first')
+  assert.deepEqual(cfg.listener_urls, [
+    'quic-hy2://0.0.0.0:11014',
+    'tls-stealth://0.0.0.0:11014',
+  ])
+
+  applyTransportPriorityPreset(cfg, 'compatibility-first')
+  assert.equal(cfg.transport_priority, 'compatibility-first')
+  assert.deepEqual(cfg.listener_urls, [
+    'quic-hy2://0.0.0.0:11014',
+    'tls-stealth://0.0.0.0:11014',
+    'tcp://0.0.0.0:11010',
+    'udp://0.0.0.0:11010',
+    'wg://0.0.0.0:11011',
+    'ws://0.0.0.0:11011',
+    'wss://0.0.0.0:11012',
+    'quic://0.0.0.0:11012',
+  ])
+
+  applyTransportPriorityPreset(cfg, 'auto')
+  assert.equal(cfg.transport_priority, 'auto')
+  assert.deepEqual(cfg.listener_urls, [
+    'quic-hy2://0.0.0.0:11014',
+    'tls-stealth://0.0.0.0:11014',
+    'tcp://0.0.0.0:11010',
+    'udp://0.0.0.0:11010',
+  ])
+
+  // Legacy untouched defaults (v4.0.0-5 single-URL and v2.x TCP/UDP/WG defaults) also sync cleanly.
+  for (const legacyListeners of [
+    ['quic-hy2://0.0.0.0:11014'],
+    ['tcp://0.0.0.0:11010', 'udp://0.0.0.0:11010'],
+    ['tcp://0.0.0.0:11010', 'udp://0.0.0.0:11010', 'wg://0.0.0.0:11011'],
+    ['tcp://0.0.0.0:11010', 'udp://0.0.0.0:11010', 'wg://0.0.0.0:11011', 'ws://0.0.0.0:11011/', 'wss://0.0.0.0:11012/'],
+  ]) {
+    assert.equal(isUntouchedPresetListenerUrls(legacyListeners), true)
+    const migrated = { ...DEFAULT_NETWORK_CONFIG(), listener_urls: [...legacyListeners] }
+    applyTransportPriorityPreset(migrated, 'stealth-fallback')
+    assert.deepEqual(migrated.listener_urls, [...STEALTH_FALLBACK_LISTENER_URLS])
+  }
+
+  // Custom user-edited ports, hosts, query strings, or empty outbound-only lists are never clobbered.
+  for (const customListeners of [
+    ['quic-hy2://0.0.0.0:443', 'tls-stealth://0.0.0.0:443'],
+    ['quic-hy2://198.51.100.10:11014', 'tls-stealth://198.51.100.10:11014'],
+    ['quic-hy2://0.0.0.0:11014?stealth=salamander', 'tls-stealth://0.0.0.0:11014?fallback=127.0.0.1:8080'],
+    [],
+  ]) {
+    assert.equal(isUntouchedPresetListenerUrls(customListeners), false)
+    const customized = { ...DEFAULT_NETWORK_CONFIG(), listener_urls: [...customListeners] }
+    applyTransportPriorityPreset(customized, 'compatibility-first')
+    assert.equal(customized.transport_priority, 'compatibility-first')
+    assert.deepEqual(customized.listener_urls, customListeners)
+  }
+}
+
+function assertStealthQueryUrlParsingAndFormatting() {
+  assert.equal(supportsEndpointUrlQuery('quic-hy2'), true)
+  assert.equal(supportsEndpointUrlQuery('tls-stealth'), true)
+  assert.equal(supportsEndpointUrlQuery('tcp'), false)
+  assert.equal(supportsEndpointUrlPath('ws'), true)
+  assert.equal(supportsEndpointUrlPath('quic-hy2'), false)
+
+  // Empty URL defaults to quic-hy2:11014 instead of legacy tcp:11010.
+  const emptyParsed = parseEndpointUrl('', PEER_PROTOCOLS)
+  assert.deepEqual(emptyParsed, {
+    proto: 'quic-hy2',
+    host: '',
+    port: 11014,
+    path: '',
+  })
+  assert.equal(buildEndpointUrl(emptyParsed, PEER_PROTOCOLS, true), 'quic-hy2://0.0.0.0:11014')
+
+  // quic-hy2 query parameters (?sni=, ?stealth=salamander, ?profile=hybrid-stream) parse and round-trip.
+  const hy2Url = 'quic-hy2://203.0.113.10:11014?sni=edge.example.com&stealth=salamander&profile=hybrid-stream'
+  const parsedHy2 = parseEndpointUrl(hy2Url, PEER_PROTOCOLS)
+  assert.deepEqual(parsedHy2, {
+    proto: 'quic-hy2',
+    host: '203.0.113.10',
+    port: 11014,
+    path: '?sni=edge.example.com&stealth=salamander&profile=hybrid-stream',
+  })
+  assert.equal(buildEndpointUrl(parsedHy2, PEER_PROTOCOLS), hy2Url)
+
+  // tls-stealth query parameters (?sni=, ?alpn=, ?fallback=) over IPv6 parse and round-trip.
+  const tlsStealthUrl = 'tls-stealth://[2001:db8::10]:11014?sni=cdn.example.com&alpn=h2&fallback=127.0.0.1:8080'
+  const parsedTlsStealth = parseEndpointUrl(tlsStealthUrl, PEER_PROTOCOLS)
+  assert.deepEqual(parsedTlsStealth, {
+    proto: 'tls-stealth',
+    host: '[2001:db8::10]',
+    port: 11014,
+    path: '?sni=cdn.example.com&alpn=h2&fallback=127.0.0.1:8080',
+  })
+  assert.equal(buildEndpointUrl(parsedTlsStealth, PEER_PROTOCOLS), tlsStealthUrl)
+
+  // Query entered without a leading '?' or with '/?' normalizes cleanly to '?...'.
+  assert.equal(
+    buildEndpointUrl(
+      { proto: 'tls-stealth', host: '0.0.0.0', port: 11014, path: 'sni=edge.example.com&fallback=127.0.0.1:8080' },
+      PEER_PROTOCOLS,
+    ),
+    'tls-stealth://0.0.0.0:11014?sni=edge.example.com&fallback=127.0.0.1:8080',
+  )
+  assert.equal(
+    buildEndpointUrl(
+      parseEndpointUrl('quic-hy2://198.51.100.20:11014/?stealth=salamander', PEER_PROTOCOLS),
+      PEER_PROTOCOLS,
+    ),
+    'quic-hy2://198.51.100.20:11014?stealth=salamander',
+  )
+
+  // Backend round-trip preserves stealth listener and peer query strings intact.
+  const roundTripped = toBackendNetworkConfig(normalizeNetworkConfig({
+    ...DEFAULT_NETWORK_CONFIG(),
+    listener_urls: [
+      'quic-hy2://0.0.0.0:11014?stealth=salamander&profile=hybrid-stream',
+      'tls-stealth://0.0.0.0:11014?alpn=h2&fallback=127.0.0.1:8080',
+    ],
+    peer_urls: [hy2Url, tlsStealthUrl],
+  }))
+  assert.deepEqual(roundTripped.listener_urls, [
+    'quic-hy2://0.0.0.0:11014?stealth=salamander&profile=hybrid-stream',
+    'tls-stealth://0.0.0.0:11014?alpn=h2&fallback=127.0.0.1:8080',
+  ])
+  assert.deepEqual(roundTripped.peer_urls, [hy2Url, tlsStealthUrl])
+}
+
 const tests = [
   assertFixtureCoversGeneratedFields,
   assertFullFieldRoundTrip,
@@ -679,6 +894,8 @@ const tests = [
   assertPeerPublicKeysPreserved,
   assertNumberBoundaries,
   assertStealthDefaultsAndProtocols,
+  assertTransportPriorityPresetListenerSync,
+  assertStealthQueryUrlParsingAndFormatting,
 ]
 
 for (const test of tests) {

@@ -381,6 +381,36 @@ impl L4MuxTcpFrame {
         Ok(finalize_zc_packet(buf, packet_type))
     }
 
+    /// Encodes a TCP `Data` frame directly from `payload` into a newly allocated
+    /// [`ZCPacket`] buffer without an intermediate `Bytes::copy_from_slice` heap allocation.
+    pub fn encode_data_slice_to_zc_packet(
+        stream_id: u32,
+        from_responder: bool,
+        window_delta: u32,
+        payload: &[u8],
+    ) -> Result<ZCPacket, L4MuxCodecError> {
+        if payload.len() > L4_MUX_MAX_DATA_CHUNK {
+            return Err(L4MuxCodecError::DataChunkTooLarge(payload.len()));
+        }
+        let (mut buf, packet_type) = new_zc_packet_buf(PacketType::L4MuxTcp, payload.len());
+        L4MuxHeader {
+            version: L4_MUX_VERSION,
+            msg_type: L4MuxMsgType::Data as u8,
+            flags: if from_responder {
+                L4_MUX_FLAG_FROM_RESPONDER
+            } else {
+                0
+            },
+            stream_id,
+            window_delta_or_err_or_epoch: window_delta,
+            payload_len: payload.len() as u16,
+            reserved_or_port: 0,
+        }
+        .encode_into(&mut buf);
+        buf.extend_from_slice(payload);
+        Ok(finalize_zc_packet(buf, packet_type))
+    }
+
     fn encoded_payload_len(&self) -> Result<usize, L4MuxCodecError> {
         match self {
             Self::Syn(syn) => {
@@ -1133,5 +1163,46 @@ mod tests {
             L4MuxTcpFrame::decode_bytes(too_large_rx.freeze()),
             Err(L4MuxCodecError::DataChunkTooLarge(16_385))
         ));
+    }
+
+    #[test]
+    fn encode_data_slice_to_zc_packet_matches_frame_encoding_and_enforces_max_chunk() {
+        let payload: Vec<u8> = (0..L4_MUX_MAX_DATA_CHUNK)
+            .map(|idx| (idx & 0xff) as u8)
+            .collect();
+        for from_responder in [false, true] {
+            let direct_pkt =
+                L4MuxTcpFrame::encode_data_slice_to_zc_packet(42, from_responder, 65_536, &payload)
+                    .unwrap();
+            let legacy_pkt = L4MuxTcpFrame::Data(L4MuxData {
+                stream_id: 42,
+                from_responder,
+                window_delta: 65_536,
+                payload: Bytes::copy_from_slice(&payload),
+            })
+            .encode_to_zc_packet()
+            .unwrap();
+
+            assert_eq!(direct_pkt.into_bytes(), legacy_pkt.into_bytes());
+        }
+
+        let empty_pkt = L4MuxTcpFrame::encode_data_slice_to_zc_packet(9, false, 0, b"").unwrap();
+        let decoded = L4MuxTcpFrame::decode_bytes(Bytes::copy_from_slice(empty_pkt.payload()))
+            .expect("empty data slice packet must decode");
+        assert_eq!(
+            decoded,
+            L4MuxTcpFrame::Data(L4MuxData {
+                stream_id: 9,
+                from_responder: false,
+                window_delta: 0,
+                payload: Bytes::new(),
+            })
+        );
+
+        let too_big = vec![0xAA; L4_MUX_MAX_DATA_CHUNK + 1];
+        assert_eq!(
+            L4MuxTcpFrame::encode_data_slice_to_zc_packet(1, false, 0, &too_big).unwrap_err(),
+            L4MuxCodecError::DataChunkTooLarge(L4_MUX_MAX_DATA_CHUNK + 1)
+        );
     }
 }

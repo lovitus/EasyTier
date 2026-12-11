@@ -313,7 +313,15 @@ async fn all_upstream_schemes_smoke() {
     }
 
     #[cfg(feature = "tls-stealth")]
-    run_scheme_roundtrip_smoke("tls-stealth", Some("tls-stealth://127.0.0.1:0"), "auto").await;
+    {
+        run_scheme_roundtrip_smoke("tls-stealth", Some("tls-stealth://127.0.0.1:0"), "auto").await;
+        run_scheme_roundtrip_smoke(
+            "tls-stealth",
+            Some("tls-stealth://127.0.0.1:0"),
+            "stealth-first",
+        )
+        .await;
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "faketcp", feature = "quic"))]
@@ -616,7 +624,14 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
     crate::utils::init_crypto_provider();
     let process_runtime = CoreProcessRuntime::new();
 
-    // Start a dual-protocol server exposing tcp://127.0.0.1 and quic-hy2://[::1].
+    // Start a multi-protocol server exposing tcp://127.0.0.1, quic-hy2://[::1], and tls-stealth://127.0.0.1.
+    let mut srv_listeners = vec![
+        "tcp://127.0.0.1:0".parse().unwrap(),
+        "quic-hy2://[::1]:0".parse().unwrap(),
+    ];
+    #[cfg(feature = "tls-stealth")]
+    srv_listeners.push("tls-stealth://127.0.0.1:0".parse().unwrap());
+
     let mut server = start_compat_node(
         process_runtime.clone(),
         build_compat_toml(
@@ -624,10 +639,7 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
             "disc-mesh",
             "disc-secret",
             "10.144.63.1/24",
-            vec![
-                "tcp://127.0.0.1:0".parse().unwrap(),
-                "quic-hy2://[::1]:0".parse().unwrap(),
-            ],
+            srv_listeners,
             |_, flags| {
                 flags.enable_ipv6 = true;
                 flags.transport_priority = "compatibility-first".to_owned();
@@ -639,8 +651,12 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
 
     let tcp_url = server.first_listener("tcp");
     let hy2_url = server.first_listener("quic-hy2");
+    #[cfg(feature = "tls-stealth")]
+    let tls_stealth_url = server.first_listener("tls-stealth");
     let tcp_port = tcp_url.port().unwrap();
     let hy2_port = hy2_url.port().unwrap();
+    #[cfg(feature = "tls-stealth")]
+    let tls_stealth_port = tls_stealth_url.port().unwrap();
 
     let dns = Arc::new(MockDiscoveryDns::default());
 
@@ -851,6 +867,102 @@ async fn srv_and_txt_discovery_respects_transport_priority() {
         )
         .await;
         compat_client.stop().await;
+    }
+
+    #[cfg(feature = "tls-stealth")]
+    {
+        // 5. TXT & SRV with `tls-stealth` vs `tcp` (when `quic-hy2` is absent): default `auto`
+        //    ranks `tls-stealth` ahead of 10 `tcp` records and queries `_easytier._tls-stealth.*`.
+        let mut tls_txt_entries = vec![tcp_url.to_string(); 10];
+        tls_txt_entries.push(tls_stealth_url.to_string());
+        dns.txt.lock().unwrap().insert(
+            "txt-tls-stealth.example".to_owned(),
+            tls_txt_entries.join(" "),
+        );
+        dns.srv.lock().unwrap().insert(
+            "_easytier._tcp.srv-tls-stealth.example".to_owned(),
+            vec![DnsSrvRecord {
+                priority: 1,
+                weight: 10,
+                port: tcp_port,
+                target: "127.0.0.1".to_owned(),
+            }],
+        );
+        dns.srv.lock().unwrap().insert(
+            "_easytier._tls-stealth.srv-tls-stealth.example".to_owned(),
+            vec![DnsSrvRecord {
+                priority: 50,
+                weight: 1,
+                port: tls_stealth_port,
+                target: "127.0.0.1".to_owned(),
+            }],
+        );
+
+        let tls_txt_client = start_node_with_dns(
+            process_runtime.clone(),
+            build_compat_toml(
+                "disc-txt-tls-stealth",
+                "disc-mesh",
+                "disc-secret",
+                "10.144.63.6/24",
+                Vec::new(),
+                |_, flags| {
+                    flags.transport_priority = "auto".to_owned();
+                    flags.disable_p2p = true;
+                },
+            ),
+            dns.clone(),
+        )
+        .await;
+        tls_txt_client
+            .instance
+            .add_connector("txt://txt-tls-stealth.example".parse().unwrap())
+            .unwrap();
+        wait_direct_scheme_conn(
+            &tls_txt_client,
+            server.peer_id(),
+            "txt-tls-stealth",
+            Duration::from_secs(15),
+        )
+        .await;
+        tls_txt_client.stop().await;
+
+        let tls_srv_client = start_node_with_dns(
+            process_runtime,
+            build_compat_toml(
+                "disc-srv-tls-stealth",
+                "disc-mesh",
+                "disc-secret",
+                "10.144.63.7/24",
+                Vec::new(),
+                |_, flags| {
+                    flags.transport_priority = "auto".to_owned();
+                    flags.disable_p2p = true;
+                },
+            ),
+            dns.clone(),
+        )
+        .await;
+        tls_srv_client
+            .instance
+            .add_connector("srv://srv-tls-stealth.example".parse().unwrap())
+            .unwrap();
+        wait_direct_scheme_conn(
+            &tls_srv_client,
+            server.peer_id(),
+            "srv-tls-stealth",
+            Duration::from_secs(15),
+        )
+        .await;
+        assert!(
+            dns.queried_srv
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|q| q == "_easytier._tls-stealth.srv-tls-stealth.example"),
+            "SRV discovery must query _easytier._tls-stealth.*"
+        );
+        tls_srv_client.stop().await;
     }
 
     server.stop().await;

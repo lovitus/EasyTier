@@ -28,6 +28,8 @@ const ORDINARY_QUEUE_CAPACITY: usize = 32;
 pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
 pub const L4MUX_DATA_MAX_SLOTS: usize = 64;
 pub const L4MUX_CTRL_SLOTS: usize = 128;
+pub const MAX_FLUSH_PACKETS: usize = 32;
+pub const MAX_FLUSH_BYTES: usize = 64 * 1024;
 const L4MUX_MSG_TYPE_DATA: u8 = 0x03;
 
 struct QueuedPacket {
@@ -326,6 +328,8 @@ pub(crate) struct MpscTunnelReceiver {
     receiver: Receiver<QueuedPacket>,
     heartbeat: Option<Receiver<QueuedPacket>>,
     max_queue_delay_us: Option<Arc<AtomicU32>>,
+    peeked_heartbeat: Option<ZCPacket>,
+    peeked_ordinary: Option<ZCPacket>,
     pending: std::vec::IntoIter<ZCPacket>,
 }
 
@@ -358,6 +362,8 @@ impl MpscTunnelReceiver {
                 receiver,
                 heartbeat: heartbeat_rx,
                 max_queue_delay_us,
+                peeked_heartbeat: None,
+                peeked_ordinary: None,
                 pending: Vec::new().into_iter(),
             },
         )
@@ -384,10 +390,16 @@ impl MpscTunnelReceiver {
 
     fn try_recv(&mut self) -> Option<ZCPacket> {
         loop {
+            if let Some(packet) = self.peeked_heartbeat.take() {
+                return Some(packet);
+            }
             if let Some(heartbeat) = &mut self.heartbeat
                 && let Ok(packet) = heartbeat.try_recv()
             {
                 return Some(packet.packet);
+            }
+            if let Some(packet) = self.peeked_ordinary.take() {
+                return Some(packet);
             }
             if let Some(packet) = self.pending.next() {
                 if self.pending.as_slice().is_empty() {
@@ -427,6 +439,9 @@ impl MpscTunnelReceiver {
         if let Some(heartbeat) = &mut self.heartbeat {
             heartbeat.close();
         }
+        self.peeked_heartbeat = None;
+        self.peeked_ordinary = None;
+        self.pending = Vec::new().into_iter();
     }
 }
 
@@ -498,25 +513,77 @@ impl<T: Tunnel> MpscTunnel<T> {
     ) -> Result<(), TunnelError> {
         let connection = rx.heartbeat.is_some();
         let heartbeat = connection && is_heartbeat(&initial_item);
+        let mut flushed_bytes = initial_item.buf_len();
+        let mut flushed_packets = 1usize;
         sink.feed(initial_item).await?;
         if heartbeat {
             return sink.flush().await;
         }
 
-        // Bound each flush/timeout round; a large RPC must not own one
-        // seven-second send future. Check for Ping/Pong between every fragment.
-        let limit = if connection { 8 } else { usize::MAX };
-        for _ in 1..limit {
+        // Bound each flush/timeout round by dual packet + byte budgets
+        // (MAX_FLUSH_PACKETS = 32, MAX_FLUSH_BYTES = 64 KiB) so small TUN frames
+        // coalesce into full 16 KiB TLS records while 16 KiB L4Mux chunks flush
+        // promptly without owning one seven-second send future or starving Ping/Pong.
+        let max_packets = if connection {
+            MAX_FLUSH_PACKETS
+        } else {
+            usize::MAX
+        };
+        let max_bytes = if connection {
+            MAX_FLUSH_BYTES
+        } else {
+            usize::MAX
+        };
+        while flushed_packets < max_packets && flushed_bytes < max_bytes {
             let Some(item) = rx.try_recv() else {
                 break;
             };
-            let heartbeat = connection && is_heartbeat(&item);
-            if let Err(e) = sink.feed(item).await {
-                tracing::error!(?e, "feed error");
-                return Err(e);
-            }
-            if heartbeat {
+            let item_bytes = item.buf_len();
+            if flushed_bytes.saturating_add(item_bytes) > max_bytes {
+                if connection && is_heartbeat(&item) {
+                    rx.peeked_heartbeat = Some(item);
+                } else {
+                    rx.peeked_ordinary = Some(item);
+                }
                 break;
+            }
+            if connection {
+                match std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(sink.as_mut().poll_ready(cx))
+                })
+                .await
+                {
+                    std::task::Poll::Ready(Ok(())) => {}
+                    std::task::Poll::Ready(Err(e)) => {
+                        tracing::error!(?e, "feed error");
+                        return Err(e);
+                    }
+                    std::task::Poll::Pending => {
+                        if is_heartbeat(&item) {
+                            rx.peeked_heartbeat = Some(item);
+                        } else {
+                            rx.peeked_ordinary = Some(item);
+                        }
+                        break;
+                    }
+                }
+                let heartbeat = is_heartbeat(&item);
+                if let Err(e) = sink.as_mut().start_send(item) {
+                    tracing::error!(?e, "feed error");
+                    return Err(e);
+                }
+                flushed_packets += 1;
+                flushed_bytes = flushed_bytes.saturating_add(item_bytes);
+                if heartbeat {
+                    break;
+                }
+            } else {
+                if let Err(e) = sink.feed(item).await {
+                    tracing::error!(?e, "feed error");
+                    return Err(e);
+                }
+                flushed_packets += 1;
+                flushed_bytes = flushed_bytes.saturating_add(item_bytes);
             }
         }
 
@@ -994,5 +1061,147 @@ mod tests {
         }
         assert_eq!(saturated_rx.recv().await.unwrap().payload()[1], 0x06);
         assert_eq!(saturated_rx.recv().await.unwrap().payload()[1], 0x04);
+    }
+
+    #[tokio::test]
+    async fn forward_one_round_enforces_dual_32_packet_and_64kib_byte_flush_budgets() {
+        use futures::Sink;
+        use std::task::{Context, Poll};
+
+        struct RecordingBatchSink {
+            in_flight_packets: usize,
+            in_flight_bytes: usize,
+            flushes: Arc<parking_lot::Mutex<Vec<(usize, usize)>>>,
+        }
+
+        impl Sink<ZCPacket> for RecordingBatchSink {
+            type Error = TunnelError;
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, item: ZCPacket) -> Result<(), Self::Error> {
+                self.in_flight_packets += 1;
+                self.in_flight_bytes += item.buf_len();
+                Ok(())
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                if self.in_flight_packets > 0 {
+                    let batch = (self.in_flight_packets, self.in_flight_bytes);
+                    self.flushes.lock().push(batch);
+                    self.in_flight_packets = 0;
+                    self.in_flight_bytes = 0;
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        assert_eq!(MAX_FLUSH_PACKETS, 32);
+        assert_eq!(MAX_FLUSH_BYTES, 64 * 1024);
+
+        let network_slots = Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS));
+        let (mut sender, mut receiver) = MpscTunnelReceiver::channel(true);
+        sender.set_network_slots(network_slots);
+
+        let flushes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut sink: Pin<Box<dyn ZCPacketSink>> = Box::pin(RecordingBatchSink {
+            in_flight_packets: 0,
+            in_flight_bytes: 0,
+            flushes: flushes.clone(),
+        });
+
+        // 1. 40 small 128 B packets -> flushes at 32 packets (MAX_FLUSH_PACKETS), then 8 packets on drain.
+        for _ in 0..40 {
+            let mut pkt = ZCPacket::new_with_payload(&[0x11; 128]);
+            pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            sender.try_send(pkt).unwrap();
+        }
+        MpscTunnel::<crate::tunnel::ring::RingTunnel>::forward_one_round(
+            &mut receiver,
+            &mut sink,
+            None,
+        )
+        .await
+        .unwrap();
+        MpscTunnel::<crate::tunnel::ring::RingTunnel>::forward_one_round(
+            &mut receiver,
+            &mut sink,
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = flushes.lock();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].0, 32);
+            assert!(recorded[0].1 < MAX_FLUSH_BYTES);
+            assert_eq!(recorded[1].0, 8);
+        }
+        flushes.lock().clear();
+
+        // 2. 8 large 16,256 B chunks -> flushes at <= 64 KiB (4 packets = 65,104 B <= 65,536 B), then remaining 4.
+        let large_payload = vec![0x22; 16_256];
+        for _ in 0..8 {
+            let mut pkt = ZCPacket::new_with_payload(&large_payload);
+            pkt.fill_peer_manager_hdr(1, 2, PacketType::L4MuxTcp as u8);
+            sender.try_send(pkt).unwrap();
+        }
+        MpscTunnel::<crate::tunnel::ring::RingTunnel>::forward_one_round(
+            &mut receiver,
+            &mut sink,
+            None,
+        )
+        .await
+        .unwrap();
+        MpscTunnel::<crate::tunnel::ring::RingTunnel>::forward_one_round(
+            &mut receiver,
+            &mut sink,
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = flushes.lock();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].0, 4);
+            assert!((60 * 1024..=MAX_FLUSH_BYTES).contains(&recorded[0].1));
+            assert_eq!(recorded[1].0, 4);
+            assert!((60 * 1024..=MAX_FLUSH_BYTES).contains(&recorded[1].1));
+        }
+        flushes.lock().clear();
+
+        // 3. A single jumbo packet exceeding MAX_FLUSH_BYTES still flushes immediately as initial_item.
+        let jumbo_payload = vec![0x33; 65_536];
+        let mut jumbo_pkt = ZCPacket::new_with_payload(&jumbo_payload);
+        jumbo_pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        sender.try_send(jumbo_pkt).unwrap();
+        MpscTunnel::<crate::tunnel::ring::RingTunnel>::forward_one_round(
+            &mut receiver,
+            &mut sink,
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = flushes.lock();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, 1);
+            assert!(recorded[0].1 > MAX_FLUSH_BYTES);
+        }
     }
 }

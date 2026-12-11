@@ -64,6 +64,7 @@ impl PeerConnLiveness {
         Some(token)
     }
 
+    #[cfg(test)]
     pub(super) async fn wait_for_echo(&self, token: u8) {
         let expected = Self::encode_probe(token);
         loop {
@@ -73,6 +74,10 @@ impl PeerConnLiveness {
             }
             notified.await;
         }
+    }
+
+    pub(super) fn is_probe_acknowledged(&self, token: u8) -> bool {
+        self.inner.acknowledged_probe.load(Ordering::Acquire) == Self::encode_probe(token)
     }
 
     pub(super) fn finish_probe(&self, token: u8) {

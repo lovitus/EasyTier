@@ -5,6 +5,7 @@ import InputGroup from 'primevue/inputgroup'
 import InputGroupAddon from 'primevue/inputgroupaddon'
 import {
   addRow,
+  applyTransportPriorityPreset,
   DEFAULT_NETWORK_CONFIG,
   defaultFlagValue,
   formFlags,
@@ -301,7 +302,7 @@ function isTransportPriorityPresetActive(preset: (typeof TRANSPORT_PRIORITY_PRES
 }
 
 function selectTransportPriorityPreset(preset: (typeof TRANSPORT_PRIORITY_PRESETS)[number]): void {
-  curNetwork.value.transport_priority = preset
+  applyTransportPriorityPreset(curNetwork.value, preset)
 }
 
 const stealthModeLabelKey: Record<(typeof STEALTH_MODE_OPTIONS)[number], string> = {

@@ -1,12 +1,11 @@
 instance_name = "default"
 dhcp = false
-#ipv4="本机ip"
+#ipv4 = "10.144.144.2/24"
 listeners = [
+    "quic-hy2://0.0.0.0:11014",
+    "tls-stealth://0.0.0.0:11014",
     "tcp://0.0.0.0:11010",
     "udp://0.0.0.0:11010",
-    "wg://0.0.0.0:11011",
-    "ws://0.0.0.0:11011/",
-    "wss://0.0.0.0:11012/",
 ]
 mapped_listeners = []
 exit_nodes = []
@@ -17,10 +16,12 @@ network_name = "default"
 network_secret = ""
 
 #[[peer]]
-#uri = "协议://中转ip:端口"
+#uri = "quic-hy2://203.0.113.10:11014"
 
 [flags]
-default_protocol = "tcp"
+default_protocol = "quic-hy2"
+transport_priority = "auto"
+stealth_mode = "h3"
 dev_name = ""
 enable_encryption = true
 enable_ipv6 = true

@@ -1,7 +1,7 @@
 id=easytier_magisk
 name=EasyTier_Magisk
-version=v2.7.1
-versionCode=1
-author=EasyTier
-description=easytier magisk module @EasyTier(https://github.com/EasyTier/EasyTier)
-updateJson=https://raw.githubusercontent.com/EasyTier/EasyTier/refs/heads/main/easytier-contrib/easytier-magisk/magisk_update.json
+version=v4.0.0-6
+versionCode=40006
+author=lovitus
+description=easytier magisk module @lovitus(https://github.com/lovitus/EasyTier)
+updateJson=https://raw.githubusercontent.com/lovitus/EasyTier/refs/heads/codex/v4-trunk/easytier-contrib/easytier-magisk/magisk_update.json

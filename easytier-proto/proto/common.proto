@@ -101,6 +101,7 @@ message Flags {
   string stealth_cert_path = 185 [(easytier.flag) = { default: "", form: false }];
   string stealth_key_path = 186 [(easytier.flag) = { default: "", form: false }];
   string quic_hy2_profile = 187 [(easytier.flag) = { default: "", form: false }];
+  string stealth_fallback_addr = 188 [(easytier.flag) = { default: "", form: false }];
 }
 
 

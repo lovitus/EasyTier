@@ -60,6 +60,10 @@ pub(super) fn compose_native_core_instance(
         runtime_core_host_config()
     };
     let normalized = CoreInstanceConfig::from_toml_with_host(&toml_config, &host_config)?;
+    {
+        use crate::common::config::ConfigLoader as _;
+        crate::tunnel::validate_stealth_cert_key_files(&toml_config.get_flags())?;
+    }
     let global_ctx = Arc::new(GlobalCtx::new_with_runtime_config(
         toml_config.clone(),
         &normalized,
@@ -620,5 +624,54 @@ mod tests {
 
         instance_b.stop().await;
         instance_a.stop().await;
+    }
+
+    #[cfg(any(feature = "quic", feature = "tls-stealth"))]
+    #[tokio::test]
+    async fn compose_native_core_instance_validates_stealth_cert_and_key_files() {
+        use std::io::Write as _;
+
+        use crate::common::config::ConfigLoader as _;
+
+        crate::utils::init_crypto_provider();
+        let cert_a =
+            rcgen::generate_simple_self_signed(vec!["rpc-a.example.net".to_owned()]).unwrap();
+        let cert_b =
+            rcgen::generate_simple_self_signed(vec!["rpc-b.example.net".to_owned()]).unwrap();
+
+        let mut cert_a_file = tempfile::NamedTempFile::new().unwrap();
+        cert_a_file.write_all(cert_a.cert.pem().as_bytes()).unwrap();
+        let mut key_b_file = tempfile::NamedTempFile::new().unwrap();
+        key_b_file
+            .write_all(cert_b.signing_key.serialize_pem().as_bytes())
+            .unwrap();
+
+        let bad_toml = TomlConfig::default();
+        let mut flags = bad_toml.get_flags();
+        flags.no_tun = true;
+        flags.stealth_cert_path = cert_a_file.path().display().to_string();
+        flags.stealth_key_path = key_b_file.path().display().to_string();
+        bad_toml.set_flags(flags);
+
+        assert!(
+            crate::instance::factory::create_native_instance(bad_toml).is_err(),
+            "RPC/GUI instance creation must reject mismatched stealth_cert_path / stealth_key_path"
+        );
+
+        let missing_toml = TomlConfig::default();
+        let mut missing_flags = missing_toml.get_flags();
+        missing_flags.no_tun = true;
+        missing_flags.stealth_cert_path = cert_a_file
+            .path()
+            .with_file_name("nonexistent-rpc-cert.pem")
+            .display()
+            .to_string();
+        missing_flags.stealth_key_path = key_b_file.path().display().to_string();
+        missing_toml.set_flags(missing_flags);
+
+        assert!(
+            crate::instance::factory::create_native_instance(missing_toml).is_err(),
+            "RPC/GUI instance creation must reject missing stealth_cert_path"
+        );
     }
 }

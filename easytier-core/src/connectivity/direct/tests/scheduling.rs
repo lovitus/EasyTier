@@ -835,7 +835,7 @@ async fn external_tunnel_dialing_and_cooldown_guarded_priority_upgrade() {
 async fn stealth_first_filters_unmasked_direct_schemes_and_suppresses_hole_punch_rpc() {
     let (tcp_attempts, mut tcp_rx) = tokio::sync::mpsc::unbounded_channel();
     let (external_attempts, mut external_rx) = tokio::sync::mpsc::unbounded_channel();
-    let remote_pm = peer_manager_with_priority("auto", "salamander");
+    let remote_pm = peer_manager_with_priority("stealth-first", "salamander");
     let protocol = Arc::new(PeerProtocol {
         remote: remote_pm.clone(),
         tasks: Mutex::new(JoinSet::new()),
@@ -861,7 +861,7 @@ async fn stealth_first_filters_unmasked_direct_schemes_and_suppresses_hole_punch
         Vec::new(),
         Vec::new(),
     ));
-    let local_pm = peer_manager_with_priority("auto", "salamander");
+    let local_pm = peer_manager_with_priority("stealth-first", "salamander");
     let data = Arc::new(DirectConnectorData {
         peer_manager: local_pm.clone(),
         host: host.clone(),
@@ -1156,6 +1156,255 @@ async fn stealth_fallback_never_dials_tcp_before_both_quic_hy2_and_tls_stealth_e
     );
     task.await.unwrap().unwrap();
     assert!(data.peer_manager.has_directly_connected_conn(peer_id));
+
+    stop(&data, &protocol).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stealth_phase_a_failure_blacklists_dead_stealth_candidates_for_60s_without_restalling() {
+    let (data, protocol, mut tcp_rx, mut ext_rx) = stealth_race_connector(
+        "auto",
+        DialResult::Pending,
+        [(11014, DialResult::Pending), (11010, DialResult::Success)]
+            .into_iter()
+            .collect(),
+    );
+    let peer_id = protocol.remote.my_peer_id();
+    let list = GetIpListResponse {
+        public_ipv4: Some(PUBLIC_IP.into()),
+        listeners: vec![
+            Url::parse("quic-hy2://0.0.0.0:11014").unwrap().into(),
+            Url::parse("tls-stealth://0.0.0.0:11014").unwrap().into(),
+            Url::parse("tcp://0.0.0.0:11010").unwrap().into(),
+        ],
+        ..Default::default()
+    };
+
+    // 1. First dial stalls 3.4s across dead Phase-A :11014 UDP+TCP before falling back to :11010.
+    let first_started = tokio::time::Instant::now();
+    data.try_direct_connect_with_ip_list(peer_id, list.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::Instant::now() - first_started,
+        STEALTH_HAPPY_EYEBALLS_DELAY + DIRECT_CONNECT_TIMEOUT
+    );
+    assert_eq!(ext_rx.try_recv().unwrap().0.scheme(), "quic-hy2");
+    assert_eq!(
+        tcp_rx.try_recv().unwrap().0,
+        SocketAddr::new(PUBLIC_IP.into(), 11014)
+    );
+    assert_eq!(
+        tcp_rx.try_recv().unwrap().0,
+        SocketAddr::new(PUBLIC_IP.into(), 11010)
+    );
+    assert!(data.peer_manager.has_directly_connected_conn(peer_id));
+
+    // Disconnect and redial 10s later (inside 60s Phase-A cooldown): must skip dead :11014
+    // candidates immediately with 0ms stall and connect :11010 directly!
+    let _ = data.peer_manager.get_peer_map().close_peer(peer_id).await;
+    let _ = protocol
+        .remote
+        .get_peer_map()
+        .close_peer(data.peer_manager.my_peer_id())
+        .await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+
+    let second_started = tokio::time::Instant::now();
+    data.try_direct_connect_with_ip_list(peer_id, list.clone())
+        .await
+        .unwrap();
+    let second_elapsed = tokio::time::Instant::now() - second_started;
+    assert!(
+        second_elapsed < Duration::from_millis(50),
+        "redial within 60s Phase-A cooldown must not re-stall 3.4s: {second_elapsed:?}"
+    );
+    assert!(
+        ext_rx.try_recv().is_err(),
+        "blacklisted quic-hy2 must be skipped during 60s cooldown"
+    );
+    assert_eq!(
+        tcp_rx.try_recv().unwrap().0,
+        SocketAddr::new(PUBLIC_IP.into(), 11010)
+    );
+    assert!(tcp_rx.try_recv().is_err());
+
+    // Disconnect, advance past 60s cooldown, and allow quic-hy2 to succeed -> Phase A probes again!
+    let _ = data.peer_manager.get_peer_map().close_peer(peer_id).await;
+    let _ = protocol
+        .remote
+        .get_peer_map()
+        .close_peer(data.peer_manager.my_peer_id())
+        .await;
+    *data.host.external_quic_hy2.lock().unwrap() = Some(DialResult::Success);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+
+    data.try_direct_connect_with_ip_list(peer_id, list)
+        .await
+        .unwrap();
+    assert_eq!(ext_rx.try_recv().unwrap().0.scheme(), "quic-hy2");
+    assert!(tcp_rx.try_recv().is_err());
+    assert!(data.peer_manager.has_directly_connected_conn(peer_id));
+
+    stop(&data, &protocol).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn multi_address_dns_listener_dials_all_resolved_ips_and_bounds_hanging_dns() {
+    struct MultiRecordDns;
+
+    #[async_trait]
+    impl DnsResolver for MultiRecordDns {
+        async fn resolve(&self, query: crate::host::dns::DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
+            match query.host.as_str() {
+                "multi.example" => Ok(vec![IpAddr::V4(PUBLIC_IP), IpAddr::V4(FALLBACK_IP)]),
+                "hanging.example" => std::future::pending().await,
+                other => anyhow::bail!("unexpected host {other}"),
+            }
+        }
+    }
+
+    // PUBLIC_IP fails, FALLBACK_IP succeeds: multi-record DNS must dial BOTH IPs instead of
+    // dropping one via addrs.pop() or resolving only addrs[0] in connect_ordinary.
+    let (mut data, protocol, mut attempts) = connector(DialResult::Failure, DialResult::Failure);
+    Arc::get_mut(&mut data).unwrap().dns = Arc::new(MultiRecordDns);
+    let peer_id = protocol.remote.my_peer_id();
+
+    let multi_list = GetIpListResponse {
+        listeners: vec![
+            Url::parse("tls-stealth://multi.example:11014")
+                .unwrap()
+                .into(),
+        ],
+        ..Default::default()
+    };
+    data.try_direct_connect_with_ip_list(peer_id, multi_list)
+        .await
+        .unwrap();
+    assert!(data.peer_manager.has_directly_connected_conn(peer_id));
+
+    let mut dialed_ips = Vec::new();
+    while let Ok((addr, _)) = attempts.try_recv() {
+        dialed_ips.push(addr.ip());
+    }
+    assert!(
+        dialed_ips.contains(&IpAddr::V4(PUBLIC_IP))
+            && dialed_ips.contains(&IpAddr::V4(FALLBACK_IP)),
+        "expected both multi-A DNS records to be dialed, got {dialed_ips:?}"
+    );
+
+    // Hanging DNS lookup must terminate cleanly within DIRECT_CONNECT_TIMEOUT (3s).
+    let _ = data.peer_manager.get_peer_map().close_peer(peer_id).await;
+    let _ = protocol
+        .remote
+        .get_peer_map()
+        .close_peer(data.peer_manager.my_peer_id())
+        .await;
+    let started = tokio::time::Instant::now();
+    let hanging_list = GetIpListResponse {
+        listeners: vec![Url::parse("tcp://hanging.example:11010").unwrap().into()],
+        ..Default::default()
+    };
+    data.try_direct_connect_with_ip_list(peer_id, hanging_list)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::Instant::now() - started,
+        DIRECT_CONNECT_TIMEOUT
+    );
+    assert!(!data.peer_manager.has_directly_connected_conn(peer_id));
+
+    stop(&data, &protocol).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_priority_upgrade_to_rank1_preserves_holdoff_while_rank0_is_cooled_down() {
+    let (data, protocol, mut tcp_rx, mut ext_rx) = stealth_race_connector(
+        "auto",
+        DialResult::Failure,
+        [(11014, DialResult::Success), (11010, DialResult::Success)]
+            .into_iter()
+            .collect(),
+    );
+    let peer_id = protocol.remote.my_peer_id();
+    let priority = data.peer_manager.transport_priority();
+
+    // Seed an existing rank-2 TCP direct connection.
+    {
+        let (c_ring, s_ring) = create_ring_tunnel_pair();
+        let tcp_url: Url = format!("tcp://{PUBLIC_IP}:11010").parse().unwrap();
+        let (c_r, c_w) = c_ring.split();
+        let c_tcp: Box<dyn Tunnel> = Box::new(crate::tunnel::wrapper::TunnelWrapper::new(
+            c_r,
+            c_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: "tcp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(tcp_url.clone().into()),
+                resolved_remote_addr: None,
+            }),
+        ));
+        let (s_r, s_w) = s_ring.split();
+        let s_tcp: Box<dyn Tunnel> = Box::new(crate::tunnel::wrapper::TunnelWrapper::new(
+            s_r,
+            s_w,
+            Some(crate::proto::common::TunnelInfo {
+                tunnel_type: "tcp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(tcp_url.into()),
+                resolved_remote_addr: None,
+            }),
+        ));
+        let (c_res, s_res) = tokio::join!(
+            data.admit(c_tcp, peer_id),
+            protocol.remote.add_tunnel_as_server(s_tcp),
+        );
+        c_res.unwrap();
+        s_res.unwrap();
+    }
+
+    assert_eq!(
+        data.peer_manager
+            .peer_best_direct_priority_rank(peer_id, &priority),
+        2
+    );
+
+    let remote_list = GetIpListResponse {
+        public_ipv4: Some(PUBLIC_IP.into()),
+        listeners: vec![
+            Url::parse("quic-hy2://0.0.0.0:11014").unwrap().into(),
+            Url::parse("tls-stealth://0.0.0.0:11014").unwrap().into(),
+            Url::parse("tcp://0.0.0.0:11010").unwrap().into(),
+        ],
+        ..Default::default()
+    };
+
+    // Upgrade attempt: rank 0 (quic-hy2) fails -> 60s cooldown; rank 1 (tls-stealth) succeeds!
+    data.refresh_upgrade_context().await;
+    data.try_upgrade_direct_connect_with_ip_list(peer_id, remote_list, &priority, 2)
+        .await
+        .unwrap();
+    assert_eq!(ext_rx.try_recv().unwrap().0.scheme(), "quic-hy2");
+    assert_eq!(
+        tcp_rx.try_recv().unwrap().0,
+        SocketAddr::new(PUBLIC_IP.into(), 11014)
+    );
+    assert_eq!(
+        data.peer_manager
+            .peer_best_direct_priority_rank(peer_id, &priority),
+        1
+    );
+
+    // At t + 5s, peer MUST remain in upgrade holdoff until rank 0's 60s cooldown expires!
+    let check_at_5s = crate::foundation::time::Instant::now() + Duration::from_secs(5);
+    assert!(
+        data.upgrade_cooldowns
+            .lock()
+            .is_peer_in_holdoff(peer_id, check_at_5s),
+        "rank 2 -> 1 partial upgrade must preserve peer holdoff so no wasted 5s get_ip_list RPC fires"
+    );
 
     stop(&data, &protocol).await;
 }

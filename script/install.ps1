@@ -7,7 +7,7 @@
     Copies binaries to the install directory and updates the system PATH.
 
 .PARAMETER Version
-    Target version: "latest", "stable", or a specific tag like "v2.6.2".
+    Target version: "latest", "stable", or a specific tag like "v4.0.0-6".
     Default: "latest"
 
 .PARAMETER InstallDir
@@ -16,13 +16,15 @@
 
 .EXAMPLE
     .\install.ps1
-    .\install.ps1 -Version v2.6.2
+    .\install.ps1 -Version v4.0.0-6
     .\install.ps1 -InstallDir "C:\EasyTier"
 
 .NOTES
     Administrator privileges are required.
     After installation, run: easytier-cli service install
     to register EasyTier as a system service.
+    Firewall ports: allow 11014/UDP+TCP and 11010/UDP+TCP for default auto (StealthFallback),
+    or 11014/UDP+TCP only under --transport-priority stealth-first.
 #>
 param(
     [Parameter(Position = 0)]
@@ -231,6 +233,8 @@ Write-Host ''
 Write-Host "  [OK] EasyTier $releaseVersion installation complete!" -ForegroundColor Green
 Write-Host ''
 Write-Host "  Install dir : $InstallDir" -ForegroundColor White
+Write-Host '  Firewall    : Allow 11014/UDP+TCP + 11010/UDP+TCP (default auto / StealthFallback),' -ForegroundColor White
+Write-Host '                or 11014/UDP+TCP only under --transport-priority stealth-first' -ForegroundColor DarkGray
 Write-Host "  User guide  : https://github.com/$GITHUB_REPO/blob/codex/v4-trunk/docs/GUIDE.md" -ForegroundColor DarkGray
 Write-Host ''
 Write-Host '  NOTE: If PATH was just updated, please restart your terminal.' -ForegroundColor DarkYellow

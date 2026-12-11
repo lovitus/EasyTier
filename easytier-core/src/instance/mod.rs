@@ -1225,6 +1225,25 @@ mod posture_hot_reload_tests {
         let instance = CoreInstance::new(config.clone(), adapters).unwrap();
         instance.start().await.unwrap();
 
+        // Default `""` (`auto` == `StealthFallback`) starts with STUN + UDP/TCP hole-punch enabled.
+        assert!(instance.udp_stun_responder_gate.load(Ordering::Acquire));
+        assert!(instance.udp_v4_hole_punch_gate.load(Ordering::Acquire));
+        assert!(instance.udp_hole_punch.as_ref().unwrap().is_started());
+        #[cfg(feature = "tcp-hole-punch")]
+        assert!(instance.tcp_hole_punch.as_ref().unwrap().is_started());
+
+        let mut stealth_first_runtime = CoreInstanceRuntimeConfig {
+            services: config.connectivity.runtime.clone(),
+            peer: Arc::new(config.peer.snapshot.clone()),
+        };
+        Arc::make_mut(&mut stealth_first_runtime.peer)
+            .flags
+            .transport_priority = "stealth-first".to_owned();
+        instance
+            .update_runtime_config(stealth_first_runtime)
+            .await
+            .unwrap();
+
         assert!(!instance.udp_stun_responder_gate.load(Ordering::Acquire));
         assert!(!instance.udp_v4_hole_punch_gate.load(Ordering::Acquire));
         assert!(!instance.udp_hole_punch.as_ref().unwrap().is_started());
@@ -1264,12 +1283,33 @@ mod posture_hot_reload_tests {
         #[cfg(feature = "tcp-hole-punch")]
         assert!(!instance.tcp_hole_punch.as_ref().unwrap().is_started());
 
-        let stealth_runtime = CoreInstanceRuntimeConfig {
+        let mut csv_tcp_runtime = CoreInstanceRuntimeConfig {
             services: config.connectivity.runtime.clone(),
             peer: Arc::new(config.peer.snapshot.clone()),
         };
+        Arc::make_mut(&mut csv_tcp_runtime.peer)
+            .flags
+            .transport_priority = "quic-hy2,tls-stealth,tcp".to_owned();
         instance
-            .update_runtime_config(stealth_runtime)
+            .update_runtime_config(csv_tcp_runtime)
+            .await
+            .unwrap();
+
+        assert!(instance.udp_stun_responder_gate.load(Ordering::Acquire));
+        assert!(!instance.udp_v4_hole_punch_gate.load(Ordering::Acquire));
+        assert!(!instance.udp_hole_punch.as_ref().unwrap().is_started());
+        #[cfg(feature = "tcp-hole-punch")]
+        assert!(instance.tcp_hole_punch.as_ref().unwrap().is_started());
+
+        let mut stealth_only_runtime = CoreInstanceRuntimeConfig {
+            services: config.connectivity.runtime.clone(),
+            peer: Arc::new(config.peer.snapshot.clone()),
+        };
+        Arc::make_mut(&mut stealth_only_runtime.peer)
+            .flags
+            .transport_priority = "stealth-only".to_owned();
+        instance
+            .update_runtime_config(stealth_only_runtime)
             .await
             .unwrap();
 

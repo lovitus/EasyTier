@@ -438,12 +438,21 @@ mod tests {
         let raw_before = std::fs::read_to_string(&path).unwrap();
 
         let loaded = load_bootstrap_peers_snapshot(dir.path(), "filter-inst");
-        let stealth_filtered =
-            filter_bootstrap_peer_urls_for_priority(loaded.clone(), &TransportPriority::auto());
+        let stealth_filtered = filter_bootstrap_peer_urls_for_priority(
+            loaded.clone(),
+            &TransportPriority::stealth_first(),
+        );
         assert_eq!(
             stealth_filtered,
             vec![mixed[1].clone(), mixed[3].clone()],
             "StealthFirst restore must skip unmasked tcp/udp schemes"
+        );
+
+        let auto_filtered =
+            filter_bootstrap_peer_urls_for_priority(loaded.clone(), &TransportPriority::auto());
+        assert_eq!(
+            auto_filtered, mixed,
+            "default auto (StealthFallback) restore must preserve fallback tcp/udp entries"
         );
 
         let compat_filtered = filter_bootstrap_peer_urls_for_priority(

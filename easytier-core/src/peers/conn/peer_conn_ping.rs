@@ -265,29 +265,23 @@ impl PeerConnPinger {
             }
             Ok(())
         };
-        let resp = timeout(Duration::from_secs(2), async {
-            if let Some(token) = liveness_token {
-                tokio::select! {
-                    ret = wait_for_pong => ret.map(|()| PingResponse::Pong(now.elapsed().as_micros())),
-                    () = self.liveness.wait_for_echo(token) => Ok(PingResponse::LivenessEcho),
+        let resp = match timeout(Duration::from_secs(2), wait_for_pong).await {
+            Ok(Ok(())) => Ok(PingResponse::Pong(now.elapsed().as_micros())),
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                if liveness_token.is_some_and(|token| self.liveness.is_probe_acknowledged(token)) {
+                    Ok(PingResponse::LivenessEcho)
+                } else {
+                    Err(Error::WaitRespError(
+                        "wait ping response timeout".to_owned(),
+                    ))
                 }
-            } else {
-                wait_for_pong
-                    .await
-                    .map(|()| PingResponse::Pong(now.elapsed().as_micros()))
             }
-        })
-        .await;
+        };
 
         tracing::trace!(?resp, "wait ping response done");
 
-        if resp.is_err() {
-            return Err(Error::WaitRespError(
-                "wait ping response timeout".to_owned(),
-            ));
-        }
-
-        resp.unwrap()
+        resp
     }
 
     pub async fn pingpong(&mut self) {
@@ -326,6 +320,7 @@ impl PeerConnPinger {
         });
 
         let mut req_seq = 0u32;
+        let mut dead_loss_counter = 0u32;
         let mut queue_delay_estimate = QueueDelayEstimate::default();
         while trigger_receiver.recv().await.is_some() {
             tracing::debug!(
@@ -334,7 +329,8 @@ impl PeerConnPinger {
                 my_node_id,
             );
 
-            let liveness_token = (loss_counter.load(Ordering::Relaxed) > 0)
+            let liveness_token = (dead_loss_counter > 0
+                || loss_counter.load(Ordering::Relaxed) > 0)
                 .then(|| self.liveness.start_probe())
                 .flatten();
             let mut receiver = self.ctrl_sender.subscribe();
@@ -343,23 +339,35 @@ impl PeerConnPinger {
                 .await;
             req_seq = req_seq.wrapping_add(1);
 
-            if let Ok(response) = &ret {
-                // A liveness echo proves reachability, not prompt delivery of a
-                // queued packet. Only a matching Pong supplies an RTT sample.
-                if let PingResponse::Pong(lat) = response {
+            match &ret {
+                Ok(PingResponse::Pong(lat)) => {
                     let rtt_us = *lat as u32;
                     self.latency_stats.record_latency(rtt_us);
                     let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
                     self.sink.set_max_queue_delay_us(max_delay_us);
+                    if let Some(token) = liveness_token {
+                        self.liveness.finish_probe(token);
+                    }
+                    loss_rate_stats_1.record_latency(0);
+                    loss_counter.store(0, Ordering::Relaxed);
+                    dead_loss_counter = 0;
                 }
-                if let Some(token) = liveness_token {
-                    self.liveness.finish_probe(token);
+                Ok(PingResponse::LivenessEcho) => {
+                    // A liveness echo proves the busy link is still alive (preventing
+                    // false dead-connection teardown), while preserving true ping-loss
+                    // rate and consecutive ping-loss streak for degraded-path failover.
+                    if let Some(token) = liveness_token {
+                        self.liveness.finish_probe(token);
+                    }
+                    dead_loss_counter = 0;
+                    loss_rate_stats_1.record_latency(1);
+                    loss_counter.fetch_add(1, Ordering::Relaxed);
                 }
-                loss_rate_stats_1.record_latency(0);
-                loss_counter.store(0, Ordering::Relaxed);
-            } else {
-                loss_rate_stats_1.record_latency(1);
-                loss_counter.fetch_add(1, Ordering::Relaxed);
+                Err(_) => {
+                    loss_rate_stats_1.record_latency(1);
+                    loss_counter.fetch_add(1, Ordering::Relaxed);
+                    dead_loss_counter = dead_loss_counter.saturating_add(1);
+                }
             }
 
             let loss_rate_1: f64 = loss_rate_stats_1.get_latency_us();
@@ -372,8 +380,9 @@ impl PeerConnPinger {
             );
 
             tracing::debug!(
-                "loss_counter: {:?}, loss_rate_1: {}, node_id: {}",
+                "loss_counter: {:?}, dead_loss_counter: {}, loss_rate_1: {}, node_id: {}",
                 loss_counter,
+                dead_loss_counter,
                 loss_rate_1,
                 my_node_id
             );
@@ -381,12 +390,13 @@ impl PeerConnPinger {
             self.loss_rate_stats
                 .store((loss_rate_1 * 100.0).round() as u32, Ordering::Relaxed);
 
-            if loss_counter.load(Ordering::Relaxed) >= 5 {
+            if dead_loss_counter >= 5 {
                 tracing::warn!(
                     ?ret,
                     ?self,
                     ?loss_rate_1,
                     ?loss_counter,
+                    dead_loss_counter,
                     "too many consecutive pingpong failures, closing the connection",
                 );
                 break;
@@ -610,14 +620,16 @@ mod tests {
         });
 
         let (ctrl_sender, _) = broadcast::channel(16);
+        let loss_rate_stats = Arc::new(AtomicU32::new(0));
+        let loss_counter = Arc::new(AtomicU32::new(0));
         let mut pinger = PeerConnPinger::new(
             1,
             2,
             local_tunnel.get_sink(),
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
-            Arc::new(AtomicU32::new(0)),
-            Arc::new(AtomicU32::new(0)),
+            loss_rate_stats.clone(),
+            loss_counter.clone(),
             Arc::new(Throughput::new()),
             Arc::new(NoopPeerContext::default()),
             "test".to_owned(),
@@ -633,5 +645,125 @@ mod tests {
             result.is_err(),
             "matching business-packet echoes did not keep the connection alive"
         );
+        assert!(
+            loss_rate_stats.load(Ordering::Relaxed) >= 5,
+            "LivenessEcho must not push 0% into ping loss rate when pongs are lost"
+        );
+        assert!(
+            loss_counter.load(Ordering::Relaxed) >= 2,
+            "LivenessEcho must not wipe consecutive ping loss streak when pongs are lost"
+        );
+    }
+
+    #[cfg_attr(
+        not(target_os = "wasi"),
+        tokio::test(flavor = "multi_thread", worker_threads = 2)
+    )]
+    #[cfg_attr(target_os = "wasi", tokio::test)]
+    async fn liveness_echo_preserves_ping_loss_degradation_until_real_pong_recovers() {
+        use crate::connectivity::transport_priority::is_conn_health_degraded;
+
+        let local_liveness = PeerConnLiveness::new();
+        let remote_liveness = PeerConnLiveness::new();
+        local_liveness.set_enabled(true);
+        remote_liveness.set_enabled(true);
+
+        let (local_transport, remote_transport) = create_ring_tunnel_pair();
+        let local_transport = TunnelWithFilter::new(local_transport, local_liveness.clone());
+        let mut local_tunnel = MpscTunnel::new(local_transport, None);
+        let mut local_stream = local_tunnel.get_stream();
+        let local_reader =
+            tokio::spawn(async move { while local_stream.next().await.is_some() {} });
+
+        let drop_pongs = Arc::new(AtomicBool::new(false));
+        let drop_pongs_remote = drop_pongs.clone();
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let ctrl_sender_remote = ctrl_sender.clone();
+        let remote_transport = TunnelWithFilter::new(remote_transport, remote_liveness);
+        let (mut remote_stream, mut remote_sink) = remote_transport.split();
+        let remote = tokio::spawn(async move {
+            while let Some(Ok(packet)) = remote_stream.next().await {
+                // Always echo business data back immediately so LivenessEcho fires in < 5ms.
+                let mut reply = ZCPacket::new_with_payload(b"business traffic");
+                reply.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+                remote_sink.send(reply).await.unwrap();
+
+                if packet
+                    .peer_manager_header()
+                    .is_some_and(|hdr| hdr.packet_type == PacketType::Ping as u8)
+                    && !drop_pongs_remote.load(Ordering::Relaxed)
+                {
+                    crate::foundation::time::sleep(Duration::from_millis(15)).await;
+                    let _ = ctrl_sender_remote.send(packet);
+                }
+            }
+        });
+
+        let loss_rate_stats = Arc::new(AtomicU32::new(0));
+        let loss_counter = Arc::new(AtomicU32::new(0));
+        let latency_stats = Arc::new(WindowLatency::new(15));
+        let mut pinger = PeerConnPinger::new(
+            1,
+            2,
+            local_tunnel.get_sink(),
+            ctrl_sender,
+            latency_stats.clone(),
+            loss_rate_stats.clone(),
+            loss_counter.clone(),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            local_liveness,
+            Duration::from_secs(1),
+        );
+
+        let pinger_task = tokio::spawn(async move {
+            pinger.pingpong().await;
+        });
+
+        // Wait for initial healthy Pong -> 0% loss, 0 consecutive losses.
+        timeout(Duration::from_secs(3), async {
+            while latency_stats.get_latency_us::<u64>() == 0 {
+                crate::foundation::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("initial Pong must record RTT");
+        assert_eq!(loss_rate_stats.load(Ordering::Relaxed), 0);
+        assert_eq!(loss_counter.load(Ordering::Relaxed), 0);
+
+        // Drop Pongs while business traffic keeps echoing LivenessEcho -> connection stays alive
+        // AND is_conn_health_degraded becomes true after 2 missed Pongs!
+        drop_pongs.store(true, Ordering::Relaxed);
+        timeout(Duration::from_secs(6), async {
+            while loss_counter.load(Ordering::Relaxed) < 2 {
+                crate::foundation::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("LivenessEcho must not mask consecutive ping losses");
+        assert!(!pinger_task.is_finished());
+        assert!(loss_rate_stats.load(Ordering::Relaxed) >= 50);
+        assert!(is_conn_health_degraded(
+            latency_stats.get_latency_us::<u64>(),
+            latency_stats.get_latency_us::<u64>(),
+            loss_rate_stats.load(Ordering::Relaxed),
+            loss_counter.load(Ordering::Relaxed),
+        ));
+
+        // Re-enable Pongs (delayed 15ms behind 0ms LivenessEcho) -> real Pong still resets streak!
+        drop_pongs.store(false, Ordering::Relaxed);
+        timeout(Duration::from_secs(4), async {
+            while loss_counter.load(Ordering::Relaxed) != 0 {
+                crate::foundation::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("real Pong recovery must reset consecutive ping loss streak");
+        assert!(!pinger_task.is_finished());
+
+        pinger_task.abort();
+        remote.abort();
+        local_reader.abort();
     }
 }

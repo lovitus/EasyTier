@@ -1186,7 +1186,7 @@ const switchTab = async (tab: string) => {
                 </div>
                 <div class="items-center flex flex-col p-fluid gap-y-2">
                     <UrlListInput id="settings-initial-nodes" v-model="initialNodes" :protos="protos"
-                        defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
+                        defaultUrl="quic-hy2://:11014" :add-label="t('add_initial_node')"
                         :placeholder="t('initial_node_placeholder')" />
                 </div>
                 <div class="flex gap-2">
