@@ -552,8 +552,26 @@ sudo easytier-core \
    - 将旧版 `--transport-priority "wan:quic-hy2,tcp;lan:udp,tcp"` 简化为 `--transport-priority auto`（默认 `StealthFallback`）、`stealth-first`（仅 `:11014` 严格锁定）、`stealth-fallback`、`speed-first`、`compatibility-first` 或 `quic-hy2,tls-stealth,tcp,udp`。
    - 若旧版使用 `[vpn_portal_config]` 的 `client_cidr`，请迁移为 `wireguard_private_key` + `[[vpn_portal_config.clients]]`。
    - 完整逐字段迁移表请查阅 [`docs/v4-performance-and-migration.md`](v4-performance-and-migration.md#2-exhaustive-v3-cec4ad83---v4-migration-inventory)。
-2. **从官方原版 `v2.x` 平滑灰度升级**：
-   - `v4.0.0-6+` 默认 `auto`（`StealthFallback`）在不传 `-l` 或传 `-l 11010` 时，自动监听 **`11014/UDP`（`quic-hy2`）+ `11014/TCP`（`tls-stealth`）**，同时保留 **`11010/TCP+UDP`、`0xdeadbeef` STUN 与打洞**。因此已升级的 `v4` 节点间会自动优先建立 `:11014` 隐蔽隧道，同时无需任何额外参数即可继续与未升级的 `v2.x` 节点在 `:11010` 互通（仅当存量节点依赖 `11011/11012` 上的 `ws`/`wg`/`wss`/`quic` 时才需临时加 `--transport-priority compatibility-first`）。待全集群升级为 `v4` 后，可按需加上 `--transport-priority stealth-first` 关闭 `:11010`。
+2. **从旧版 `v3` / 官方原版 `v2.x` 分批灰度升级（推荐“先公网 Hub、后内网边缘”）**：
+   - `v4.0.0-6+` 默认 `auto`（`StealthFallback`）在不传 `-l` 或传 `-l 11010` 时，自动监听 **`11014/UDP`（`quic-hy2`）+ `11014/TCP`（`tls-stealth`）**，同时保留 **`11010/TCP+UDP`、`0xdeadbeef` STUN 与打洞**。建议**优先升级公网中继 / 种子 Hub 节点**：已升级的 `v4` 节点间会自动优先建立 `:11014` 隐蔽隧道，而尚未升级的旧版 `v3`（含开启了旧版 `Stealth-v1` 的节点）与官方 `v2.x` 节点会自动回退并在 `:11010` 上与 `v4` Hub 保持互通（仅当存量节点依赖 `11011/11012` 上的 `ws`/`wg`/`wss`/`quic` 时才需临时加 `--transport-priority compatibility-first`）。待全集群升级为 `v4` 后，可按需加上 `--transport-priority stealth-first` 关闭 `:11010`。
+   - **Linux 内核 TUN 大网段（如 `/16`）混合组网注意 `rp_filter`**：在开启了严格反向路径校验（`net.ipv4.conf.*.rp_filter=1`）的 Linux 内核 TUN 节点上，与旧版节点混合组网时建议**不要额外开启 `--enable-kcp-proxy` / `--enable-quic-proxy`**（保持 `v4` 默认直通转发或内置 `L4Mux`），避免代理回包路径不对称被内核 `rp_filter=1` 丢弃（或对虚拟网卡设置 `rp_filter=2` 宽松模式）。
+3. **混合集群过渡期（存量 `v3` 节点并存）的日志降噪配置（`RUST_LOG`）**：
+   - **为什么默认裸跑不刷屏，而 `systemd` / 文件日志会刷屏？** 不传 `--console-log-level` 与 `--file-log-level` 且未设置 `RUST_LOG` 时，EasyTier 默认仅向控制台输出 `CORE=info` 并关闭文件日志，不会打印底层模块告警；但生产环境（如 `systemd` 服务或运维脚本）一旦配置了 `--console-log-level info` / `warn`（`ET_CONSOLE_LOG_LEVEL`）或 `--file-log-level info` / `warn`（`ET_FILE_LOG_LEVEL`），会放开所有模块的 `warn`（及 `info`）日志。在存量旧版 `v3` 隐蔽节点尚未全部升级前，旧版节点发往 `:11010/UDP` 的 32 字节旧式握手探测包会持续触发 `WARN easytier_core::socket::udp::layer: udp syn packet payload len not match payload_len=32`，造成 `journald` 或滚动日志文件高频写入。
+   - **推荐配置（注意 `RUST_LOG` 会完整接管已启用输出端的过滤规则）**：设置环境变量 **`RUST_LOG=<基础级别>,easytier_core::socket::udp::layer=error`**——例如期望全局 `info` 时填 `info,easytier_core::socket::udp::layer=error`，若服务原本运行在 `--console-log-level warn` 则填 `warn,easytier_core::socket::udp::layer=error`。非空的 `RUST_LOG` 会**直接替换**（而非叠加在）所有已开启日志端（非 `off` 的控制台 `journald` 与文件日志）的默认级别上；若漏写开头的 `<基础级别>` 则其他模块默认会变为 `off`，若 `warn` 节点误填 `info,...` 则会把全局日志抬高到 `info`。（注意：内置 `RUST_LOG` 解析器仅支持逗号分隔的 `<level>` 与 `<模块前缀>=<level>`，不支持 `[span]` / `{field}` 括号语法。）
+   - **`systemd` 服务单元（或 `EnvironmentFile`）配置示例**：
+     ```ini
+     [Service]
+     # 若服务使用 --console-log-level warn，请将下方开头的 info 改为 warn
+     Environment="RUST_LOG=info,easytier_core::socket::udp::layer=error"
+     ExecStart=/usr/local/bin/easytier-core -i 10.144.144.1/24 --network-name my-corp-mesh --network-secret strong-secret -l 11010 --console-log-level info
+     ```
+   - **Shell / 启动脚本配置示例**：
+     ```bash
+     export RUST_LOG="info,easytier_core::socket::udp::layer=error" # warn 级别节点请改为 warn,easytier_core::socket::udp::layer=error
+     sudo -E easytier-core -i 10.144.144.1/24 \
+       --network-name my-corp-mesh --network-secret strong-secret \
+       -l 11010 --console-log-level info --file-log-level info --file-log-dir /var/log/easytier
+     ```
 
 ---
 
@@ -580,5 +598,6 @@ easytier-cli connector     # 查看主动连接器状态与连接失败原因
   - 传入纯端口 `--socks5 1080` 会绑定 `0.0.0.0:1080`（纯 IPv6 主机为 `[::]:1080`）。若仅给本机 Clash / Mihomo / `sing-box` 使用，请明确指定回环地址并建议加账密：`--socks5 socks5://user:pass@127.0.0.1:1080`。
 - **Q5：启用了外置 Clash / Mihomo / `sing-box` 的系统 TUN 后，EasyTier 频繁断线或延迟飙升？**
   - 这是外层流量被外置代理 TUN 拦截形成回环导致的。请按 [4.4 节防回环规则](#44-无特权容器--路由器---no-tun--l4mux--socks5-与外部-clash--mihomo--sing-box-串联) 排除 `easytier-core` 进程/UID 或配置 `--socket-mark`。
-- **Q6：日志配置写在 TOML 的 `[file_logger]` / `[console_logger]` 里为什么提示被忽略？**
+- **Q6：日志配置写在 TOML 的 `[file_logger]` / `[console_logger]` 里为什么提示被忽略？以及与旧版 `v3` 混跑时如何屏蔽 `udp syn packet payload len not match payload_len=32` 刷屏？**
   - 在 `v4`（上游 `easytier-core`）中，日志订阅器是进程级全局初始化的，请改用 CLI 参数（`--console-log-level info`、`--file-log-level info --file-log-dir /var/log/easytier`）或环境变量 `ET_CONSOLE_LOG_LEVEL` / `ET_FILE_LOG_LEVEL`。
+  - 默认不传 `--console-log-level` / `--file-log-level` 且未设 `RUST_LOG` 时仅输出 `CORE=info`；当显式开启 `--console-log-level <info|warn>` 或 `--file-log-level <info|warn>` 且网格中仍有未升级的旧版 `v3` 节点向 `:11010/UDP` 发送 32 字节探测包时，可在 `systemd` 或启动脚本中设置 `RUST_LOG=<基础级别>,easytier_core::socket::udp::layer=error`（例如 `info` 节点设 `info,easytier_core::socket::udp::layer=error`，`warn` 节点设 `warn,easytier_core::socket::udp::layer=error`；由于非空 `RUST_LOG` 会完整替换 `--console-log-level` / `--file-log-level` 的默认级别，开头务必写明目标基础级别，且切勿使用 `[...]` / `{...}` span 过滤语法，详见 [第 6 节第 3 条](#6-从旧版-v3-或官方原版迁移时的注意事项)）。
