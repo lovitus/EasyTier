@@ -1773,32 +1773,7 @@ fn parse_socks5_cli_arg(value: &str) -> Result<String, String> {
 
 #[cfg(feature = "socks5")]
 fn parse_socks5_portal(raw: &str, prefer_ipv6_bind: bool) -> anyhow::Result<url::Url> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("socks5 portal address cannot be empty");
-    }
-    if let Ok(port) = trimmed.parse::<u16>() {
-        let host = if prefer_ipv6_bind { "[::]" } else { "0.0.0.0" };
-        return Ok(url::Url::parse(&format!("socks5://{host}:{port}"))?);
-    }
-    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Ok(url::Url::parse(&format!("socks5://{addr}"))?);
-    }
-    let url = url::Url::parse(trimmed)
-        .with_context(|| format!("invalid socks5 portal address: {trimmed}"))?;
-    if !url.scheme().eq_ignore_ascii_case("socks5") {
-        anyhow::bail!("socks5 portal URL must use socks5:// scheme: {trimmed}");
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("socks5 portal URL missing host: {trimmed}"))?;
-    let port = url
-        .port()
-        .ok_or_else(|| anyhow::anyhow!("socks5 portal URL missing port: {trimmed}"))?;
-    let _: SocketAddr = format!("{host}:{port}")
-        .parse()
-        .with_context(|| format!("invalid socks5 bind socket address in {trimmed}"))?;
-    Ok(url)
+    easytier_core::config::parse_socks5_portal_url(raw, prefer_ipv6_bind)
 }
 
 fn validate_stealth_cert_key_files(flags: &Flags) -> anyhow::Result<()> {

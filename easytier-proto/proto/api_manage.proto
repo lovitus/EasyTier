@@ -122,6 +122,7 @@ message NetworkConfig {
   optional string stealth_sni = 182;
   optional uint32 quic_tx_mbps = 183;
   optional uint32 quic_rx_mbps = 184;
+  optional string socks5_proxy = 189;
 }
 
 message ManagedCredentialConfig {

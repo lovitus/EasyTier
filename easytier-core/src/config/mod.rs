@@ -267,6 +267,75 @@ pub fn validate_stealth_fallback_addr(raw: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parses and validates a SOCKS5 listener specification accepted by CLI `--socks5`,
+/// management `NetworkConfig.socks5_proxy`, and TOML `socks5_proxy`:
+/// - bare port (`"1080"` -> `socks5://0.0.0.0:1080`, or `socks5://[::]:1080` when `prefer_ipv6_bind`),
+/// - `<ip>:<port>` (`"127.0.0.1:1080"`, `"[::1]:1080"`),
+/// - `[user:pass@]<ip>:<port>`, or
+/// - `socks5://[user:pass@]<ip>:<port>` (validating UTF-8 percent-decoded RFC 1929 credentials).
+pub fn parse_socks5_portal_url(raw: &str, prefer_ipv6_bind: bool) -> anyhow::Result<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("socks5 portal address cannot be empty");
+    }
+    if let Ok(port) = trimmed.parse::<u16>() {
+        let host = if prefer_ipv6_bind { "[::]" } else { "0.0.0.0" };
+        return Ok(Url::parse(&format!("socks5://{host}:{port}"))?);
+    }
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        return Ok(Url::parse(&format!("socks5://{addr}"))?);
+    }
+    let candidate = if !trimmed.contains("://") && trimmed.contains('@') {
+        std::borrow::Cow::Owned(format!("socks5://{trimmed}"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let url = Url::parse(&candidate)
+        .with_context(|| format!("invalid socks5 portal address: {trimmed}"))?;
+    if !url.scheme().eq_ignore_ascii_case("socks5") {
+        anyhow::bail!("socks5 portal URL must use socks5:// scheme: {trimmed}");
+    }
+    if (!url.path().is_empty() && url.path() != "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        anyhow::bail!(
+            "socks5 portal URL must not include a path, query, or fragment (percent-encode '/', '?', and '#' in credentials): {trimmed}"
+        );
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("socks5 portal URL missing host: {trimmed}"))?;
+    let port = url
+        .port()
+        .ok_or_else(|| anyhow::anyhow!("socks5 portal URL missing port: {trimmed}"))?;
+    let _: std::net::SocketAddr = format!("{host}:{port}")
+        .parse()
+        .with_context(|| format!("invalid socks5 bind socket address in {trimmed}"))?;
+
+    if !url.username().is_empty() || url.password().is_some() {
+        let username = percent_encoding::percent_decode_str(url.username())
+            .decode_utf8()
+            .map_err(|error| {
+                anyhow::anyhow!("invalid socks5 portal username encoding in {trimmed}: {error}")
+            })?;
+        let password = url
+            .password()
+            .map(|raw_pw| percent_encoding::percent_decode_str(raw_pw).decode_utf8())
+            .transpose()
+            .map_err(|error| {
+                anyhow::anyhow!("invalid socks5 portal password encoding in {trimmed}: {error}")
+            })?
+            .unwrap_or_default();
+        anyhow::ensure!(
+            (1..=255).contains(&username.len()) && (1..=255).contains(&password.len()),
+            "socks5 portal username and password must both be 1..=255 bytes in {trimmed}"
+        );
+    }
+
+    Ok(url)
+}
+
 /// Emits high-visibility security/downgrade warnings when `StealthFirst` posture is combined
 /// with unmasked vanilla listeners, or when stealth listeners are active with an empty
 /// `network_secret`.

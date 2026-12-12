@@ -238,6 +238,7 @@ function allFieldFixture() {
     disable_encryption: true,
     enable_socks5: true,
     socks5_port: 1081,
+    socks5_proxy: 'socks5://alice:secret@127.0.0.1:1081',
     disable_udp_hole_punching: true,
     mtu: 1280,
     mapped_listeners: ['tcp://127.0.0.1:13010'],
@@ -405,6 +406,7 @@ function assertFullFieldRoundTrip() {
   assert.equal(backend.stealth_sni, 'edge.example.net')
   assert.equal(backend.quic_tx_mbps, 100)
   assert.equal(backend.quic_rx_mbps, 200)
+  assert.equal(backend.socks5_proxy, 'socks5://alice:secret@127.0.0.1:1081')
 }
 
 function assertLegacyVpnPortalFieldsReachBackendValidation() {
@@ -882,6 +884,71 @@ function assertStealthQueryUrlParsingAndFormatting() {
   assert.deepEqual(roundTripped.peer_urls, [hy2Url, tlsStealthUrl])
 }
 
+function assertLegacyV3StorageAndSocks5ProxyCompatibility() {
+  for (const legacyStealthValue of [true, false, 'true', 'FALSE']) {
+    const legacyV3Payload = {
+      instance_id: '22222222-3333-4444-5555-666666666666',
+      network_name: 'legacy-v3-mesh',
+      network_secret: 'legacy-secret',
+      dhcp: true,
+      stealth_mode: legacyStealthValue,
+      stealth_window_secs: 60,
+      stealth_protocols: 'udp,tcp',
+      disable_legacy_udp_hole_punch: true,
+      underlay_candidate_guard: true,
+      underlay_exclude_cidrs: ['198.51.100.0/24'],
+      disable_p2p_storm_throttle: false,
+      enable_policy_proxy: true,
+      policy_config_inline: '[General]',
+      transport_priority: 'wan:quic-brutal,quic,tcp;lan:udp',
+      listener_urls: ['quic-brutal://0.0.0.0:11014', 'tcp://0.0.0.0:11010'],
+      mapped_listeners: ['quic-brutal://203.0.113.10:11014'],
+      peer_urls: ['quic-brutal://203.0.113.10:11014?tx_mbps=150&rx_mbps=300'],
+      peers: [
+        {
+          uri: 'quic-brutal://203.0.113.10:11014?tx_mbps=150&rx_mbps=300',
+          peer_public_key: 'legacy-peer-key',
+        },
+      ],
+      enable_socks5: true,
+      socks5_port: '',
+      socks5_proxy: ' socks5://meshuser:meshpass@127.0.0.1:1080 ',
+    }
+
+    const normalized = normalizeNetworkConfig(legacyV3Payload)
+    assert.equal(normalized.stealth_mode, '')
+    assert.equal(normalized.transport_priority, 'wan:quic-hy2,quic,tcp;lan:udp')
+    assert.deepEqual(normalized.listener_urls, ['quic-hy2://0.0.0.0:11014', 'tcp://0.0.0.0:11010'])
+    assert.deepEqual(normalized.mapped_listeners, ['quic-hy2://203.0.113.10:11014'])
+    assert.deepEqual(normalized.peer_urls, ['quic-hy2://203.0.113.10:11014?tx_mbps=150&rx_mbps=300'])
+    assert.equal(normalized.peers[0].peer_public_key, 'legacy-peer-key')
+    assert.equal(normalized.socks5_port, undefined)
+
+    const backend = toBackendNetworkConfig(normalized)
+    assert.equal(backend.stealth_mode, '')
+    assert.equal(backend.transport_priority, 'wan:quic-hy2,quic,tcp;lan:udp')
+    assert.equal(backend.socks5_proxy, 'socks5://meshuser:meshpass@127.0.0.1:1080')
+    assert.equal('stealth_window_secs' in backend, false)
+    assert.equal('enable_policy_proxy' in backend, false)
+  }
+
+  const legacyPublicServer = normalizeNetworkConfig({
+    ...DEFAULT_NETWORK_CONFIG(),
+    networking_method: 'PublicServer',
+    public_server_url: 'quic-brutal://203.0.113.20:11014',
+  })
+  assert.deepEqual(legacyPublicServer.peer_urls, ['quic-hy2://203.0.113.20:11014'])
+
+  const blankProxy = toBackendNetworkConfig({
+    ...DEFAULT_NETWORK_CONFIG(),
+    enable_socks5: true,
+    socks5_port: 1086,
+    socks5_proxy: '   ',
+  })
+  assert.equal(blankProxy.socks5_port, 1086)
+  assert.equal(blankProxy.socks5_proxy, undefined)
+}
+
 const tests = [
   assertFixtureCoversGeneratedFields,
   assertFullFieldRoundTrip,
@@ -896,6 +963,7 @@ const tests = [
   assertStealthDefaultsAndProtocols,
   assertTransportPriorityPresetListenerSync,
   assertStealthQueryUrlParsingAndFormatting,
+  assertLegacyV3StorageAndSocks5ProxyCompatibility,
 ]
 
 for (const test of tests) {

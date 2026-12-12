@@ -694,6 +694,8 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
   backend.instance_recv_bps_limit = toBackendUint64(config.instance_recv_bps_limit)
   backend.quic_tx_mbps = normalizeOptionalUint32(config.quic_tx_mbps)
   backend.quic_rx_mbps = normalizeOptionalUint32(config.quic_rx_mbps)
+  const socks5Proxy = typeof config.socks5_proxy === 'string' ? config.socks5_proxy.trim() : ''
+  backend.socks5_proxy = socks5Proxy || undefined
   if (config.acl === undefined || isAclEmpty(config.acl)) {
     backend.acl = undefined
   }

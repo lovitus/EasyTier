@@ -573,6 +573,121 @@ impl TomlConfig {
                 credential.credential_secret = REDACTED.to_owned();
             }
         }
+        if let Some(socks5_url) = config.socks5_proxy.as_mut()
+            && socks5_url.password().is_some()
+        {
+            let _ = socks5_url.set_password(Some("redacted"));
+        }
+    }
+
+    fn migrate_legacy_v3_toml_table(source_name: &str, table: &mut toml::Table) -> bool {
+        const REMOVED_V3_FLAG_KEYS: &[&str] = &[
+            "stealth_window_secs",
+            "stealthWindowSecs",
+            "stealth_protocols",
+            "stealthProtocols",
+            "disable_legacy_udp_hole_punch",
+            "disableLegacyUdpHolePunch",
+            "underlay_candidate_guard",
+            "underlayCandidateGuard",
+            "underlay_exclude_cidrs",
+            "underlayExcludeCidrs",
+            "disable_p2p_storm_throttle",
+            "disableP2pStormThrottle",
+        ];
+
+        let mut changed = false;
+        if let Some(toml::Value::Table(flags)) = table.get_mut("flags") {
+            for key in REMOVED_V3_FLAG_KEYS {
+                if flags.remove(*key).is_some() {
+                    changed = true;
+                }
+            }
+            for stealth_key in ["stealth_mode", "stealthMode"] {
+                if matches!(flags.get(stealth_key), Some(toml::Value::Boolean(_))) {
+                    flags.insert(stealth_key.to_owned(), toml::Value::String(String::new()));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            tracing::warn!(
+                target: "easytier::config::toml",
+                source = %source_name,
+                "migrated legacy v3 [flags] keys during TOML config load"
+            );
+        }
+        changed
+    }
+
+    fn rewrite_legacy_v3_url(url: &mut url::Url) {
+        if url.scheme().eq_ignore_ascii_case("quic-brutal") {
+            let raw = url.as_str();
+            if let Some(rest) = raw.get("quic-brutal://".len()..)
+                && let Ok(migrated) = url::Url::parse(&format!("quic-hy2://{rest}"))
+            {
+                *url = migrated;
+            }
+        }
+    }
+
+    fn rewrite_legacy_v3_transport_priority(raw: &str) -> Option<String> {
+        let mut changed = false;
+        let mut out = String::with_capacity(raw.len());
+        for (clause_idx, clause) in raw.split(';').enumerate() {
+            if clause_idx > 0 {
+                out.push(';');
+            }
+            let (prefix, schemes) = match clause.split_once(':') {
+                Some((scope, rest)) => (Some(scope), rest),
+                None => (None, clause),
+            };
+            if let Some(scope) = prefix {
+                out.push_str(scope);
+                out.push(':');
+            }
+            for (tok_idx, token) in schemes.split(',').enumerate() {
+                if tok_idx > 0 {
+                    out.push(',');
+                }
+                if token.trim().eq_ignore_ascii_case("quic-brutal") {
+                    out.push_str("quic-hy2");
+                    changed = true;
+                } else {
+                    out.push_str(token);
+                }
+            }
+        }
+        changed.then_some(out)
+    }
+
+    fn normalize_legacy_v3_config(config: &mut Config) {
+        if let Some(mode) = config.flags.stealth_mode.as_mut()
+            && (mode.trim().eq_ignore_ascii_case("true")
+                || mode.trim().eq_ignore_ascii_case("false"))
+        {
+            mode.clear();
+        }
+        if let Some(priority) = config.flags.transport_priority.as_deref()
+            && let Some(rewritten) = Self::rewrite_legacy_v3_transport_priority(priority)
+        {
+            config.flags.transport_priority = Some(rewritten);
+        }
+        if let Some(peers) = config.peer.as_mut() {
+            for peer in peers {
+                Self::rewrite_legacy_v3_url(&mut peer.uri);
+            }
+        }
+        if let Some(listeners) = config.listeners.as_mut() {
+            for listener in listeners {
+                Self::rewrite_legacy_v3_url(listener);
+            }
+        }
+        if let Some(mapped) = config.mapped_listeners.as_mut() {
+            for listener in mapped {
+                Self::rewrite_legacy_v3_url(listener);
+            }
+        }
     }
 
     pub fn new_from_str(config_str: &str) -> Result<Self, anyhow::Error> {
@@ -583,12 +698,29 @@ impl TomlConfig {
         source_name: &str,
         config_str: &str,
     ) -> Result<Self, anyhow::Error> {
-        let mut config = toml::de::from_str::<Config>(config_str).map_err(|err| {
-            let message = format_toml_parse_error(source_name, config_str, &err);
-            anyhow::Error::new(err).context(message)
-        })?;
+        let mut config = match toml::de::from_str::<Config>(config_str) {
+            Ok(config) => config,
+            Err(err) => {
+                if let Ok(mut table) = toml::from_str::<toml::Table>(config_str)
+                    && Self::migrate_legacy_v3_toml_table(source_name, &mut table)
+                {
+                    match toml::Value::Table(table).try_into::<Config>() {
+                        Ok(migrated) => migrated,
+                        Err(migrated_err) => {
+                            let message =
+                                format_toml_parse_error(source_name, config_str, &migrated_err);
+                            return Err(anyhow::Error::new(migrated_err).context(message));
+                        }
+                    }
+                } else {
+                    let message = format_toml_parse_error(source_name, config_str, &err);
+                    return Err(anyhow::Error::new(err).context(message));
+                }
+            }
+        };
 
         Self::normalize_config_source(&mut config);
+        Self::normalize_legacy_v3_config(&mut config);
 
         Self::new_from_config(config).map_err(|err| {
             let message = format!("failed to load config from {source_name}: {err}");
@@ -2069,5 +2201,64 @@ mod diagnostic_compatibility_tests {
                 .chain()
                 .any(|cause| cause.downcast_ref::<toml::de::Error>().is_some())
         );
+    }
+
+    #[test]
+    fn legacy_v3_toml_stealth_bool_and_quic_brutal_migrate_cleanly_while_preserving_strict_errors()
+    {
+        let legacy_toml = r#"
+listeners = ["quic-brutal://0.0.0.0:11014"]
+mapped_listeners = ["quic-brutal://203.0.113.10:11014"]
+socks5_proxy = "socks5://meshuser:supersecret@127.0.0.1:1080"
+
+[[peer]]
+uri = "quic-brutal://203.0.113.10:11014?tx_mbps=150&rx_mbps=300"
+
+[policy_proxy]
+enabled = true
+backend = "leaf"
+
+[flags]
+stealth_mode = true
+stealth_window_secs = 60
+stealth_protocols = "udp,tcp"
+disable_legacy_udp_hole_punch = true
+underlay_candidate_guard = true
+underlay_exclude_cidrs = ["198.51.100.0/24"]
+disable_p2p_storm_throttle = false
+transport_priority = "wan:quic-brutal,quic,tcp;lan:udp"
+"#;
+        let loaded = TomlConfig::new_from_str(legacy_toml).unwrap();
+        let flags = loaded.get_flags();
+        assert_eq!(flags.stealth_mode, "");
+        assert_eq!(flags.transport_priority, "wan:quic-hy2,quic,tcp;lan:udp");
+        assert_eq!(
+            loaded.get_listeners().unwrap(),
+            vec!["quic-hy2://0.0.0.0:11014".parse().unwrap()]
+        );
+        assert_eq!(
+            loaded.get_mapped_listeners(),
+            vec!["quic-hy2://203.0.113.10:11014".parse().unwrap()]
+        );
+        assert_eq!(
+            loaded.get_peers()[0].uri.as_str(),
+            "quic-hy2://203.0.113.10:11014?tx_mbps=150&rx_mbps=300"
+        );
+
+        #[cfg(feature = "config-write")]
+        {
+            let redacted = loaded.dump_redacted();
+            assert!(!redacted.contains("supersecret"));
+            assert!(redacted.contains("socks5://meshuser:redacted@127.0.0.1:1080"));
+        }
+
+        let legacy_false = TomlConfig::new_from_str("[flags]\nstealth_mode = false\n").unwrap();
+        assert_eq!(legacy_false.get_flags().stealth_mode, "");
+
+        // Genuine unknown or mistyped [flags] keys still fail and name the real offending key.
+        let bogus_err = TomlConfig::new_from_str("[flags]\nstealth_mode = true\nbogus_flag = 1\n")
+            .unwrap_err()
+            .to_string();
+        assert!(bogus_err.contains("bogus_flag"), "{bogus_err}");
     }
 }

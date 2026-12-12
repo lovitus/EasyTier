@@ -219,7 +219,7 @@ bind_device: 仅使用物理网卡
 bind_device_help: 仅使用物理网卡，避免 EasyTier 通过其他虚拟网建立连接。
 
 no_tun: 无 TUN 模式
-no_tun_help: 不使用 TUN 网卡，适合无管理员权限时使用。本节点仅允许被访问。访问其他节点需要使用 SOCK5
+no_tun_help: 不创建系统 TUN 网卡（无管理员权限环境也会自动回退至此模式）。访问虚拟网络内其他节点或串联外部代理时，可配合内置 SOCKS5 或端口转发（自动经 L4Mux 加速）。
 
 enable_exit_node: 启用出口节点
 enable_exit_node_help: 允许此节点成为出口节点
@@ -272,9 +272,11 @@ relay_network_whitelist_help: |
 manual_routes: 自定义路由
 manual_routes_help: 手动分配路由CIDR，将禁用子网代理和从对等节点传播的wireguard路由。例如：192.168.0.0/16
 
-socks5: socks5服务器
+socks5: SOCKS5 服务器
+socks5_placeholder: "1080、127.0.0.1:1080 或 socks5://user:pass@127.0.0.1:1080"
 socks5_help: |
-  启用 socks5 服务器，允许 socks5 客户端访问虚拟网络. 格式: <端口>，例如：1080
+  启用内置 SOCKS5 服务器（支持 CONNECT、UDP ASSOCIATE 与 RFC 1929 账密认证），允许客户端访问虚拟网络或出口节点。
+  支持填写纯端口（如 1080，默认绑定 0.0.0.0）、地址:端口（如 127.0.0.1:1080 / [::1]:1080）或完整 URL（如 socks5://user:pass@127.0.0.1:1080）。
 
 exit_nodes: 出口节点列表
 exit_nodes_help: 转发所有流量的出口节点，虚拟IPv4地址，优先级由列表顺序决定

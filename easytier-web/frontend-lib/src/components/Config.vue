@@ -245,6 +245,41 @@ const instanceRecvBpsLimitInput = computed<string>({
   },
 })
 
+const socks5EndpointInput = computed<string>({
+  get: () => {
+    const proxy = curNetwork.value.socks5_proxy
+    if (proxy !== undefined && proxy !== '') {
+      return proxy
+    }
+    return curNetwork.value.socks5_port != null ? String(curNetwork.value.socks5_port) : ''
+  },
+  set: (value: string | number | null | undefined) => {
+    const text = value == null ? '' : String(value)
+    const trimmed = text.trim()
+    if (trimmed === '') {
+      curNetwork.value.socks5_proxy = undefined
+      curNetwork.value.socks5_port = undefined
+      return
+    }
+    if (/^(0|[1-9]\d*)$/.test(trimmed)) {
+      const port = Number(trimmed)
+      if (Number.isInteger(port) && port >= 0 && port <= 65535) {
+        curNetwork.value.socks5_port = port
+        curNetwork.value.socks5_proxy = undefined
+        return
+      }
+    }
+    curNetwork.value.socks5_proxy = text
+    const portMatch = trimmed.match(/:(\d{1,5})$/)
+    if (portMatch) {
+      const port = Number(portMatch[1])
+      if (Number.isInteger(port) && port >= 0 && port <= 65535) {
+        curNetwork.value.socks5_port = port
+      }
+    }
+  },
+})
+
 const vpnPortalEnabled = computed({
   get: () => curNetwork.value.vpn_portal_config !== undefined
     && curNetwork.value.vpn_portal_config.enabled !== false,
@@ -637,8 +672,8 @@ function selectStealthMode(mode: (typeof STEALTH_MODE_OPTIONS)[number]): void {
                     :on-label="t('off_text')" :off-label="t('on_text')" class="w-48" />
                   <div v-if="curNetwork.enable_socks5" class="items-center flex flex-row gap-x-4">
                     <div class="min-w-64 w-full">
-                      <InputNumber id="socks5_port" v-model="curNetwork.socks5_port" aria-describedby="rpc_port-help"
-                        :format="false" :allow-empty="false" :min="0" :max="65535" class="w-full" />
+                      <InputText id="socks5_port" v-model="socks5EndpointInput" aria-describedby="rpc_port-help"
+                        :placeholder="t('socks5_placeholder')" class="w-full" />
                     </div>
                   </div>
                 </div>

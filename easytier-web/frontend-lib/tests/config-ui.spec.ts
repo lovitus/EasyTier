@@ -734,4 +734,53 @@ describe('Config.vue network config projection', () => {
     expect(tlsQueryInput.exists()).toBe(true)
     expect((tlsQueryInput.element as HTMLInputElement).value).toBe('?alpn=h2&fallback=127.0.0.1:8080')
   })
+
+  it('edits and round-trips SOCKS5 port, loopback bind address, and RFC 1929 auth URL', async () => {
+    const initial = normalizeNetworkConfig({
+      ...DEFAULT_NETWORK_CONFIG(),
+      enable_socks5: true,
+      socks5_port: 1085,
+      socks5_proxy: 'socks5://alice:secret@127.0.0.1:1085',
+    })
+    const { curNetwork, wrapper } = mountConfig(initial)
+    await nextTick()
+
+    expect(input(wrapper, '#socks5_port').value).toBe('socks5://alice:secret@127.0.0.1:1085')
+    expect(toBackendNetworkConfig(curNetwork)).toMatchObject({
+      enable_socks5: true,
+      socks5_port: 1085,
+      socks5_proxy: 'socks5://alice:secret@127.0.0.1:1085',
+    })
+
+    await setInput(wrapper, '#socks5_port', '127.0.0.1:1088')
+    expect(curNetwork.socks5_proxy).toBe('127.0.0.1:1088')
+    expect(curNetwork.socks5_port).toBe(1088)
+    expect(toBackendNetworkConfig(curNetwork)).toMatchObject({
+      enable_socks5: true,
+      socks5_port: 1088,
+      socks5_proxy: '127.0.0.1:1088',
+    })
+
+    await setInput(wrapper, '#socks5_port', '1090')
+    expect(curNetwork.socks5_port).toBe(1090)
+    expect(curNetwork.socks5_proxy).toBeUndefined()
+    const barePortBackend = toBackendNetworkConfig(curNetwork)
+    expect(barePortBackend.socks5_port).toBe(1090)
+    expect(barePortBackend.socks5_proxy).toBeUndefined()
+  })
+
+  it('migrates legacy v3 localStorage config with boolean stealth_mode and quic-brutal URLs', async () => {
+    const legacyV3 = normalizeNetworkConfig({
+      ...DEFAULT_NETWORK_CONFIG(),
+      stealth_mode: true as unknown as string,
+      transport_priority: 'wan:quic-brutal,quic,tcp;lan:udp',
+      peer_urls: ['quic-brutal://203.0.113.10:11014?tx_mbps=120'],
+    })
+    const { curNetwork, wrapper } = mountConfig(legacyV3)
+    await nextTick()
+
+    expect(curNetwork.stealth_mode).toBe('')
+    expect(curNetwork.transport_priority).toBe('wan:quic-hy2,quic,tcp;lan:udp')
+    expect(input(wrapper, '#initial_nodes').value).toBe('quic-hy2://203.0.113.10:11014?tx_mbps=120')
+  })
 })

@@ -354,7 +354,7 @@ sudo easytier-core \
      --quic-hy2-profile hybrid-stream \
      --socks5 "socks5://meshuser:meshpass@127.0.0.1:1080"
    ```
-   `--socks5` accepts a bare port (`1080`), `<ip>:<port>` (`127.0.0.1:1080` or `[::1]:1080`), or a full `socks5://[user:pass@]<ip>:<port>` URL (in TOML, set top-level `socks5_proxy`).
+   `--socks5` (and the GUI `SOCKS5 Server` input) accepts a bare port (`1080`), `<ip>:<port>` (`127.0.0.1:1080` or `[::1]:1080`), or a full `socks5://[user:pass@]<ip>:<port>` URL (in TOML, set top-level `socks5_proxy`), and round-trips bind addresses and credentials across GUI Form and TOML editing.
 
 3. **External Router Outbound Snippets**:
    - **Mihomo / Clash**:

@@ -119,6 +119,7 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
     if let Some(socks5_portal) = config.get_socks5_portal() {
         result.enable_socks5 = Some(true);
         result.socks5_port = socks5_portal.port().map(|port| port as i32);
+        result.socks5_proxy = Some(socks5_portal.to_string());
     }
     let mapped_listeners = config.get_mapped_listeners();
     if !mapped_listeners.is_empty() {

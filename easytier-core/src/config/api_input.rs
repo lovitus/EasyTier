@@ -458,12 +458,27 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_exit_nodes(exit_nodes);
         }
 
-        if self.enable_socks5.unwrap_or_default()
-            && let Some(socks5_port) = self.socks5_port
-        {
-            cfg.set_socks5_portal(Some(
-                format!("socks5://0.0.0.0:{}", socks5_port).parse().unwrap(),
-            ));
+        if self.enable_socks5.unwrap_or_default() {
+            let prefer_ipv6_bind = self.disable_ipv6 != Some(true)
+                && !cfg.get_dhcp()
+                && cfg.get_ipv4().is_none()
+                && (cfg.get_dhcpv6() || cfg.get_ipv6().is_some());
+            if let Some(raw_proxy) = self
+                .socks5_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let url = crate::config::parse_socks5_portal_url(raw_proxy, prefer_ipv6_bind)?;
+                cfg.set_socks5_portal(Some(url));
+            } else if let Some(socks5_port) = self.socks5_port {
+                let port = u16::try_from(socks5_port)
+                    .context("invalid socks5_port: expected an integer in 0..=65535")?;
+                let host = if prefer_ipv6_bind { "[::]" } else { "0.0.0.0" };
+                cfg.set_socks5_portal(Some(format!("socks5://{host}:{port}").parse().unwrap()));
+            } else {
+                anyhow::bail!("socks5 portal address cannot be empty when socks5 is enabled");
+            }
         }
 
         if !self.mapped_listeners.is_empty() {
@@ -705,6 +720,7 @@ impl NetworkConfigExt for NetworkConfig {
         if let Some(socks5_portal) = config.get_socks5_portal() {
             result.enable_socks5 = Some(true);
             result.socks5_port = socks5_portal.port().map(|p| p as i32);
+            result.socks5_proxy = Some(socks5_portal.to_string());
         }
 
         let mapped_listeners = config.get_mapped_listeners();
@@ -1565,5 +1581,160 @@ transport_priority = "bogus-preset"
 
         let default_toml = TomlConfigLoader::default();
         assert!(default_toml.get_listener_uris().is_empty());
+    }
+
+    #[test]
+    fn socks5_portal_host_and_auth_survive_api_and_toml_round_trips() {
+        for expected_url in [
+            "socks5://0.0.0.0:1080",
+            "socks5://127.0.0.1:1080",
+            "socks5://[::1]:1080",
+            "socks5://[::]:1080",
+            "socks5://alice:p%40ss%3A1@127.0.0.1:1080",
+            "socks5://meshuser:meshpass@[::1]:1085",
+        ] {
+            let raw_toml = format!("socks5_proxy = \"{expected_url}\"\n");
+            let parsed = TomlConfigLoader::new_from_str(&raw_toml).unwrap();
+            assert_eq!(parsed.get_socks5_portal().unwrap().as_str(), expected_url);
+
+            let api_cfg = NetworkConfig::new_from_config(&parsed).unwrap();
+            assert_eq!(api_cfg.enable_socks5, Some(true));
+            assert_eq!(api_cfg.socks5_proxy.as_deref(), Some(expected_url));
+
+            let json = serde_json::to_value(&api_cfg).unwrap();
+            let decoded: NetworkConfig = serde_json::from_value(json).unwrap();
+            let generated = decoded.gen_config().unwrap();
+            assert_eq!(
+                generated.get_socks5_portal().unwrap().as_str(),
+                expected_url
+            );
+
+            #[cfg(feature = "config-write")]
+            {
+                let dumped = TomlConfigLoader::new_from_str(&generated.dump()).unwrap();
+                assert_eq!(dumped.get_socks5_portal().unwrap().as_str(), expected_url);
+            }
+            #[cfg(feature = "browser-config")]
+            {
+                let merged = merge_network_config_toml(&raw_toml, &decoded).unwrap();
+                let merged_cfg = TomlConfigLoader::new_from_str(&merged).unwrap();
+                assert_eq!(
+                    merged_cfg.get_socks5_portal().unwrap().as_str(),
+                    expected_url
+                );
+            }
+            #[cfg(feature = "web-client")]
+            {
+                let web_projected = super::super::api::network_config_from_toml(&parsed);
+                assert_eq!(web_projected.enable_socks5, Some(true));
+                assert_eq!(web_projected.socks5_proxy.as_deref(), Some(expected_url));
+                assert_eq!(
+                    web_projected
+                        .gen_config()
+                        .unwrap()
+                        .get_socks5_portal()
+                        .unwrap()
+                        .as_str(),
+                    expected_url
+                );
+            }
+        }
+
+        // Shorthand inputs accepted by GUI text input: bare port, <ip>:<port>, user:pass@<ip>:<port>.
+        for (shorthand, expected) in [
+            ("1089", "socks5://0.0.0.0:1089"),
+            ("127.0.0.1:1089", "socks5://127.0.0.1:1089"),
+            ("[::1]:1089", "socks5://[::1]:1089"),
+            (
+                "alice:secret@127.0.0.1:1089",
+                "socks5://alice:secret@127.0.0.1:1089",
+            ),
+        ] {
+            let cfg = NetworkConfig {
+                enable_socks5: Some(true),
+                socks5_port: Some(1080),
+                socks5_proxy: Some(shorthand.to_owned()),
+                ..standalone_config()
+            }
+            .gen_config()
+            .unwrap();
+            assert_eq!(cfg.get_socks5_portal().unwrap().as_str(), expected);
+        }
+
+        // Legacy bare socks5_port (without socks5_proxy) binds 0.0.0.0:<port>, or [::]:<port> on IPv6-only.
+        let v4_legacy = NetworkConfig {
+            enable_socks5: Some(true),
+            socks5_port: Some(1081),
+            ..standalone_config()
+        }
+        .gen_config()
+        .unwrap();
+        assert_eq!(
+            v4_legacy.get_socks5_portal().unwrap().as_str(),
+            "socks5://0.0.0.0:1081"
+        );
+
+        let v6_only_legacy = NetworkConfig {
+            dhcp: Some(false),
+            dhcpv6: Some(true),
+            enable_socks5: Some(true),
+            socks5_port: Some(1081),
+            ..standalone_config()
+        }
+        .gen_config()
+        .unwrap();
+        assert_eq!(
+            v6_only_legacy.get_socks5_portal().unwrap().as_str(),
+            "socks5://[::]:1081"
+        );
+
+        // Invalid SOCKS5 inputs must be rejected cleanly at config validation time.
+        for bad_proxy in [
+            "",
+            "99999",
+            "http://127.0.0.1:1080",
+            "socks5://example.com:1080",
+            "socks5://alice@127.0.0.1:1080",
+            "socks5://:secret@127.0.0.1:1080",
+            "socks5://127.0.0.1:1080/extra",
+            "socks5://127.0.0.1:1080?foo=bar",
+            "socks5://alice:pa#ss@127.0.0.1:1080",
+        ] {
+            assert!(
+                NetworkConfig {
+                    enable_socks5: Some(true),
+                    socks5_proxy: Some(bad_proxy.to_owned()),
+                    ..standalone_config()
+                }
+                .gen_config()
+                .is_err(),
+                "expected invalid socks5_proxy {bad_proxy:?} to be rejected"
+            );
+        }
+
+        for bad_port in [-1, 65536] {
+            assert!(
+                NetworkConfig {
+                    enable_socks5: Some(true),
+                    socks5_port: Some(bad_port),
+                    ..standalone_config()
+                }
+                .gen_config()
+                .is_err(),
+                "expected out-of-range socks5_port {bad_port} to be rejected"
+            );
+        }
+
+        assert!(
+            NetworkConfig {
+                enable_socks5: Some(true),
+                socks5_port: None,
+                socks5_proxy: None,
+                ..standalone_config()
+            }
+            .gen_config()
+            .is_err(),
+            "enable_socks5=true with neither socks5_port nor socks5_proxy must fail validation"
+        );
     }
 }
