@@ -69,7 +69,40 @@ function ensureFreshFrontendLibBuild() {
 
 ensureFreshFrontendLibBuild()
 
-const { NetworkTypes } = await import(pathToFileURL(distPath))
+function hasUsableLocalStorage() {
+  try {
+    if (typeof globalThis.localStorage?.getItem !== 'function' || typeof globalThis.localStorage?.setItem !== 'function') {
+      return false
+    }
+    globalThis.localStorage.getItem('__easytier_probe__')
+    return true
+  } catch {
+    return false
+  }
+}
+
+if (!hasUsableLocalStorage()) {
+  const memoryStorage = new Map()
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key) => (memoryStorage.has(key) ? memoryStorage.get(key) : null),
+      setItem: (key, value) => {
+        memoryStorage.set(key, String(value))
+      },
+      removeItem: (key) => {
+        memoryStorage.delete(key)
+      },
+      clear: () => {
+        memoryStorage.clear()
+      },
+    },
+  })
+}
+
+process.env.NODE_ENV = 'production'
+
+const { I18nUtils, NetworkTypes } = await import(pathToFileURL(distPath))
 
 const {
   AclAction,
@@ -949,6 +982,77 @@ function assertLegacyV3StorageAndSocks5ProxyCompatibility() {
   assert.equal(blankProxy.socks5_proxy, undefined)
 }
 
+function collectLocaleLeafEntries(node, prefix = '', entries = []) {
+  for (const [key, value] of Object.entries(node ?? {})) {
+    const nextPath = prefix ? `${prefix}.${key}` : key
+    if (typeof value === 'string') {
+      entries.push([nextPath, value])
+    } else if (value && typeof value === 'object') {
+      collectLocaleLeafEntries(value, nextPath, entries)
+    }
+  }
+  return entries
+}
+
+async function assertProductionI18nMessagesCompileCleanly() {
+  const originalConsoleError = console.error
+  const originalConsoleWarn = console.warn
+  const trapI18nCompileError = (...args) => {
+    const message = args.map((item) => String(item)).join(' ')
+    if (message.includes('Message compilation error') || message.includes('Invalid linked format')) {
+      throw new SyntaxError(message)
+    }
+  }
+  console.error = (...args) => {
+    trapI18nCompileError(...args)
+    originalConsoleError(...args)
+  }
+  console.warn = (...args) => {
+    trapI18nCompileError(...args)
+    originalConsoleWarn(...args)
+  }
+
+  try {
+    for (const lang of ['cn', 'en']) {
+      await I18nUtils.loadLanguageAsync(lang)
+      const entries = collectLocaleLeafEntries(I18nUtils.localesMap[lang])
+      assert.ok(entries.length > 0, `expected locale entries for ${lang}`)
+
+      for (const [key, template] of entries) {
+        const namedParams = {}
+        for (const match of template.matchAll(/\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g)) {
+          namedParams[match[1]] = 'sample'
+        }
+        const rendered = I18nUtils.i18n.global.t(key, namedParams)
+        assert.equal(typeof rendered, 'string', `expected string translation for ${lang}:${key}`)
+      }
+    }
+
+    await I18nUtils.loadLanguageAsync('cn')
+    assert.equal(
+      I18nUtils.i18n.global.t('socks5_placeholder'),
+      '1080、127.0.0.1:1080 或 socks5://user:pass@127.0.0.1:1080',
+    )
+    assert.equal(
+      I18nUtils.i18n.global.t('socks5_help').includes('socks5://user:pass@127.0.0.1:1080'),
+      true,
+    )
+
+    await I18nUtils.loadLanguageAsync('en')
+    assert.equal(
+      I18nUtils.i18n.global.t('socks5_placeholder'),
+      '1080, 127.0.0.1:1080, or socks5://user:pass@127.0.0.1:1080',
+    )
+    assert.equal(
+      I18nUtils.i18n.global.t('socks5_help').includes('socks5://user:pass@127.0.0.1:1080'),
+      true,
+    )
+  } finally {
+    console.error = originalConsoleError
+    console.warn = originalConsoleWarn
+  }
+}
+
 const tests = [
   assertFixtureCoversGeneratedFields,
   assertFullFieldRoundTrip,
@@ -964,10 +1068,11 @@ const tests = [
   assertTransportPriorityPresetListenerSync,
   assertStealthQueryUrlParsingAndFormatting,
   assertLegacyV3StorageAndSocks5ProxyCompatibility,
+  assertProductionI18nMessagesCompileCleanly,
 ]
 
 for (const test of tests) {
-  test()
+  await test()
   console.log(`ok ${test.name}`)
 }
 

@@ -273,10 +273,10 @@ manual_routes_help: |
   Assign routes cidr manually, will disable subnet proxy and wireguard routes propagated from peers. e.g.:192.168.0.0/16
 
 socks5: SOCKS5 Server
-socks5_placeholder: "1080, 127.0.0.1:1080, or socks5://user:pass@127.0.0.1:1080"
+socks5_placeholder: "1080, 127.0.0.1:1080, or socks5://user:pass{'@'}127.0.0.1:1080"
 socks5_help: |
   Enable the built-in SOCKS5 server (CONNECT, UDP ASSOCIATE, and RFC 1929 username/password auth) to access the virtual network or exit nodes.
-  Accepts a bare port (e.g. 1080, binding 0.0.0.0), <ip>:<port> (e.g. 127.0.0.1:1080 / [::1]:1080), or a full URL (e.g. socks5://user:pass@127.0.0.1:1080).
+  Accepts a bare port (e.g. 1080, binding 0.0.0.0), <ip>:<port> (e.g. 127.0.0.1:1080 / [::1]:1080), or a full URL (e.g. socks5://user:pass{'@'}127.0.0.1:1080).
 
 exit_nodes: Exit Nodes
 exit_nodes_help: Exit nodes to forward all traffic to, a virtual ipv4 address, priority is determined by the order of the list
