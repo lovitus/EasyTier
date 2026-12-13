@@ -302,9 +302,11 @@ Select a transport tuning profile via `--quic-hy2-profile`, `ET_QUIC_HY2_PROFILE
 
 | Profile | Best For | Wire Compatible with `v4.0.0-2`? |
 | --- | --- | --- |
-| `auto` / `jitter-bbr` (**default**) | General LAN / WAN / moderate jitter (`packet_threshold=64`, `1200..PMTU` DPLPMTUD, tuned Quinn BBR) | Yes |
-| **`hybrid-stream`** (**recommended for lossy / cross-border**) | Lossy (1–5%) or long-haul cross-border links: shards TCP flows across `8` reliable QUIC uni-streams while keeping UDP/FEC on `DATAGRAM` (`6.8x–26x` throughput under loss) | **No — requires `v4.0.0-3+` on both ends** |
-| `jitter-brutal` + `--quic-tx-mbps N` | ISP rate-throttled paths where explicit Brutal pacing is desired (capped by peer `--quic-rx-mbps` and `0.5x` loss step-down) | Yes |
+| `auto` / `jitter-bbr` (**default**) | General LAN / WAN / moderate jitter (`packet_threshold=6`, `1200..PMTU` DPLPMTUD, tuned Quinn BBR, fast `L4MuxTcp` recovery) | Yes |
+| **`hybrid-stream`** (**recommended for lossy / cross-border**) | Lossy (1–20%+) or long-haul cross-border links: shards TCP flows across `8` reliable QUIC uni-streams with RFC 9002 fast retransmit (`packet_threshold=3`, immediate gap-ACK) while keeping UDP/FEC on `DATAGRAM` (`6.8x–26x` throughput under loss) | **No — requires `v4.0.0-3+` on both ends** |
+| `jitter-brutal` + `--quic-tx-mbps N` | ISP rate-throttled paths where explicit Brutal pacing is desired (shared across actively transmitting peers, capped by peer `--quic-rx-mbps`, and `0.5x` loss step-down) | Yes |
+
+> **Host Kernel Tuning Tip (Linux Hubs & Exit Nodes)**: Because EasyTier binds physical NIC sockets (`2 MiB` target UDP buffers with GSO/GRO offload) and forwards L3 TUN IP packets through the host kernel stack, ensure Linux hosts enable TCP BBR and >= `16 MiB` UDP socket buffers (`sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr net.core.rmem_max=16777216 net.core.wmem_max=16777216`). EasyTier automatically checks these parameters once at startup and logs a `WARN` advisory if suboptimal OS limits are detected.
 
 ```bash
 # Lossy / cross-border pair (both peers v4.0.0-3+)

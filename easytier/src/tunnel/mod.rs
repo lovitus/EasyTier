@@ -28,6 +28,7 @@ use strum::{Display, EnumString, IntoStaticStr, VariantArray};
 
 pub mod common;
 pub(crate) mod protocol;
+pub mod sys_tuning;
 
 #[cfg(any(feature = "quic", feature = "tls-stealth"))]
 pub mod stealth_tls;

@@ -96,6 +96,8 @@ pub struct GlobalCtx {
 
     flags: ArcSwap<Flags>,
     runtime_endpoint_protocols: Option<HashSet<String>>,
+    #[cfg(feature = "quic")]
+    quic_hy2_brutal_pool: Arc<crate::tunnel::quic_hy2::brutal::BrutalActivityPool>,
 }
 
 impl std::fmt::Debug for GlobalCtx {
@@ -210,7 +212,16 @@ impl GlobalCtx {
 
             flags: ArcSwap::new(Arc::new(flags)),
             runtime_endpoint_protocols,
+            #[cfg(feature = "quic")]
+            quic_hy2_brutal_pool: Arc::new(
+                crate::tunnel::quic_hy2::brutal::BrutalActivityPool::new(),
+            ),
         }
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn quic_hy2_brutal_pool(&self) -> Arc<crate::tunnel::quic_hy2::brutal::BrutalActivityPool> {
+        self.quic_hy2_brutal_pool.clone()
     }
 
     pub(crate) fn runtime_ipv4(peer: &PeerRuntimeSnapshot) -> Option<cidr::Ipv4Inet> {

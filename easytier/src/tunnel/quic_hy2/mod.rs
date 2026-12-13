@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -53,8 +53,8 @@ use crate::{
 
 use self::{
     brutal::{
-        BrutalSharedState, QuicHy2Profile, build_endpoint_config, build_hy2_transport_config,
-        mbps_to_bytes_per_sec, resolve_mbps_param,
+        BrutalActivityPool, BrutalSharedState, QuicHy2Profile, build_endpoint_config,
+        build_hy2_transport_config, mbps_to_bytes_per_sec, resolve_mbps_param,
     },
     stealth_udp::{
         BoundStealthUdpOptions, StealthMode, bind_quinn_stealth_socket, derive_salamander_psk,
@@ -94,6 +94,7 @@ pub struct QuicHy2Options {
     pub socket_context: SocketContext,
     pub need_protect: bool,
     pub active_conns: Option<Arc<AtomicUsize>>,
+    pub brutal_activity_pool: Option<Arc<BrutalActivityPool>>,
 }
 
 impl QuicHy2Options {
@@ -114,6 +115,7 @@ impl QuicHy2Options {
             socket_context: SocketContext::default(),
             need_protect: true,
             active_conns: None,
+            brutal_activity_pool: None,
         }
     }
 
@@ -144,11 +146,17 @@ impl QuicHy2Options {
             socket_context,
             need_protect: true,
             active_conns: None,
+            brutal_activity_pool: Some(global_ctx.quic_hy2_brutal_pool()),
         }
     }
 
     pub fn with_active_conns(mut self, active_conns: Arc<AtomicUsize>) -> Self {
         self.active_conns = Some(active_conns);
+        self
+    }
+
+    pub fn with_brutal_activity_pool(mut self, pool: Arc<BrutalActivityPool>) -> Self {
+        self.brutal_activity_pool = Some(pool);
         self
     }
 }
@@ -258,6 +266,7 @@ struct QuicHy2PacketSink {
     conn: Connection,
     _guard: Arc<QuicHy2ConnGuard>,
     profile: QuicHy2Profile,
+    brutal_state: Option<Arc<BrutalSharedState>>,
     hybrid_shards: Option<[HybridShard; HYBRID_TCP_SHARD_COUNT]>,
 }
 
@@ -267,6 +276,7 @@ impl QuicHy2PacketSink {
         conn: Connection,
         guard: Arc<QuicHy2ConnGuard>,
         profile: QuicHy2Profile,
+        brutal_state: Option<Arc<BrutalSharedState>>,
     ) -> Self {
         let hybrid_shards = (!matches!(profile, QuicHy2Profile::Baseline))
             .then(|| std::array::from_fn(|_| HybridShard::Unopened));
@@ -279,6 +289,7 @@ impl QuicHy2PacketSink {
             conn,
             _guard: guard,
             profile,
+            brutal_state,
             hybrid_shards,
         }
     }
@@ -359,6 +370,10 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
 
     fn start_send(self: Pin<&mut Self>, pkt: ZCPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
+        if let Some(brutal) = &this.brutal_state {
+            let wire_bytes = (PEER_MANAGER_HEADER_SIZE + pkt.payload_len()) as u64;
+            brutal.record_tx_bytes(Instant::now(), wire_bytes);
+        }
         if this.hybrid_shards.is_some()
             && let Some(hdr) = pkt.peer_manager_header()
         {
@@ -664,12 +679,18 @@ fn build_quic_hy2_tunnel(
     local_ctrl_stream: SendStream,
     active_conns: Arc<AtomicUsize>,
     profile: QuicHy2Profile,
+    brutal_state: Option<Arc<BrutalSharedState>>,
     info: TunnelInfo,
 ) -> Box<dyn Tunnel> {
     let guard = QuicHy2ConnGuard::new(conn.clone(), local_ctrl_stream, endpoint, active_conns);
     let packet_stream = build_hybrid_packet_stream(recv, conn.clone(), guard.clone());
-    let packet_sink =
-        Box::pin(QuicHy2PacketSink::new(send, conn, guard, profile)) as Pin<Box<dyn ZCPacketSink>>;
+    let packet_sink = Box::pin(QuicHy2PacketSink::new(
+        send,
+        conn,
+        guard,
+        profile,
+        brutal_state,
+    )) as Pin<Box<dyn ZCPacketSink>>;
     Box::new(TunnelWrapper::new(packet_stream, packet_sink, Some(info)))
 }
 
@@ -752,6 +773,7 @@ async fn run_accept_loop(
     profile: QuicHy2Profile,
     server_tls_cache: Arc<CachedServerTlsConfig>,
     active_conns: Arc<AtomicUsize>,
+    brutal_pool: Arc<BrutalActivityPool>,
     completed_tx: Sender<Box<dyn Tunnel>>,
 ) {
     let handshakes = Arc::new(Semaphore::new(QUIC_HY2_MAX_CONCURRENT_HANDSHAKES));
@@ -788,8 +810,13 @@ async fn run_accept_loop(
                     )));
                 }
                 let remote_addr = incoming.remote_address();
-                let brutal_state = (server_tx_mbps > 0)
-                    .then(|| BrutalSharedState::from_mbps(server_tx_mbps, active_conns.clone()));
+                let brutal_state = (server_tx_mbps > 0).then(|| {
+                    BrutalSharedState::from_mbps_with_pool(
+                        server_tx_mbps,
+                        active_conns.clone(),
+                        brutal_pool.clone(),
+                    )
+                });
                 let per_conn_transport =
                     build_hy2_transport_config(is_ipv6, brutal_state.clone(), stealth_mode, profile);
                 let per_conn_server_cfg = Arc::new(build_server_config(server_crypto, per_conn_transport));
@@ -838,6 +865,7 @@ async fn run_accept_loop(
                                 ctrl_send,
                                 active_conns_clone,
                                 profile,
+                                brutal_state,
                                 info,
                             ))
                         });
@@ -859,6 +887,7 @@ pub struct QuicHy2TunnelListener {
     completed_rx: Option<Receiver<Box<dyn Tunnel>>>,
     accept_task: Option<AbortOnDropHandle<()>>,
     active_conns: Arc<AtomicUsize>,
+    brutal_pool: Arc<BrutalActivityPool>,
 }
 
 impl fmt::Debug for QuicHy2TunnelListener {
@@ -877,6 +906,10 @@ impl QuicHy2TunnelListener {
             .active_conns
             .clone()
             .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+        let brutal_pool = options
+            .brutal_activity_pool
+            .clone()
+            .unwrap_or_else(|| Arc::new(BrutalActivityPool::new()));
         Self {
             listen_url,
             bound_url: None,
@@ -885,6 +918,7 @@ impl QuicHy2TunnelListener {
             completed_rx: None,
             accept_task: None,
             active_conns,
+            brutal_pool,
         }
     }
 
@@ -993,6 +1027,7 @@ impl SocketListener for QuicHy2TunnelListener {
             profile,
             server_tls_cache,
             self.active_conns.clone(),
+            self.brutal_pool.clone(),
             completed_tx,
         )));
 
@@ -1060,6 +1095,7 @@ pub struct QuicHy2TunnelConnector {
     remote_url: url::Url,
     options: QuicHy2Options,
     active_conns: Arc<AtomicUsize>,
+    brutal_pool: Arc<BrutalActivityPool>,
 }
 
 impl fmt::Debug for QuicHy2TunnelConnector {
@@ -1103,10 +1139,15 @@ impl QuicHy2TunnelConnector {
             .active_conns
             .clone()
             .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+        let brutal_pool = options
+            .brutal_activity_pool
+            .clone()
+            .unwrap_or_else(|| Arc::new(BrutalActivityPool::new()));
         Self {
             remote_url,
             options,
             active_conns,
+            brutal_pool,
         }
     }
 
@@ -1190,8 +1231,13 @@ impl QuicHy2TunnelConnector {
 
         let tx_mbps = resolve_mbps_param(&self.remote_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.remote_url, "rx_mbps", self.options.quic_rx_mbps);
-        let brutal_state =
-            (tx_mbps > 0).then(|| BrutalSharedState::from_mbps(tx_mbps, self.active_conns.clone()));
+        let brutal_state = (tx_mbps > 0).then(|| {
+            BrutalSharedState::from_mbps_with_pool(
+                tx_mbps,
+                self.active_conns.clone(),
+                self.brutal_pool.clone(),
+            )
+        });
 
         let client_crypto = build_client_quic_crypto()?;
         let transport = build_hy2_transport_config(
@@ -1269,6 +1315,7 @@ impl QuicHy2TunnelConnector {
             ctrl_send,
             self.active_conns.clone(),
             profile,
+            brutal_state,
             info,
         ))
     }
@@ -2519,5 +2566,162 @@ mod tests {
             .and_then(|f| f.set_modified(bumped));
 
         assert_eq!(fetch_presented_der(server_addr).await, der_v2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_stream_and_l4_mux_recover_promptly_under_sub_64_packet_loss() {
+        use std::sync::atomic::AtomicBool;
+
+        async fn run_lossy_burst_profile(profile_name: &str, use_l4_mux: bool) -> Duration {
+            let mut server_opts = QuicHy2Options::new("loss-fast-retx", "loss-fast-secret");
+            server_opts.bind_device = false;
+            server_opts.quic_hy2_profile = profile_name.to_owned();
+            let listen_url: url::Url = format!("quic-hy2://127.0.0.1:0?profile={profile_name}")
+                .parse()
+                .unwrap();
+            let mut listener = QuicHy2TunnelListener::new(listen_url, server_opts);
+            listener.listen().await.unwrap();
+            let server_addr: SocketAddr =
+                format!("127.0.0.1:{}", listener.local_url().port().unwrap())
+                    .parse()
+                    .unwrap();
+
+            // Delayed UDP proxy (95ms each way => 190ms base RTT) that drops 1 data packet
+            // per 16-packet flight (< 64 packets trailing the gap!).
+            // With packet_threshold=64 & time_threshold=2.0, < 64 trailing packets cannot
+            // trigger fast retransmit, forcing >= 3.0 * RTT (570ms+) per round (5 rounds >= 2850ms).
+            // With packet_threshold <= 6 & prompt gap-ACK, fast retransmit completes in ~2.0 * RTT
+            // (~380ms/round => 5 rounds ~1900ms).
+            let proxy_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let proxy_addr = proxy_sock.local_addr().unwrap();
+            let drop_next_c2s = Arc::new(AtomicBool::new(false));
+            let drop_flag_proxy = drop_next_c2s.clone();
+            let proxy_sock_rx = proxy_sock.clone();
+
+            let one_way = Duration::from_millis(95);
+            let proxy_task = AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut client_addr: Option<SocketAddr> = None;
+                let mut buf = vec![0u8; 2048];
+                loop {
+                    let Ok((len, src)) = proxy_sock_rx.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let payload = buf[..len].to_vec();
+                    let dst = if src == server_addr {
+                        let Some(c) = client_addr else {
+                            continue;
+                        };
+                        c
+                    } else {
+                        client_addr = Some(src);
+                        if len > 600 && drop_flag_proxy.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
+                        server_addr
+                    };
+                    let tx_sock = proxy_sock_rx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(one_way).await;
+                        let _ = tx_sock.send_to(&payload, dst).await;
+                    });
+                }
+            }));
+
+            const ROUNDS: usize = 5;
+            const BURST_PKTS: usize = 16;
+
+            let server_task = tokio::spawn(async move {
+                let server_tunnel = listener.accept().await.unwrap();
+                let (mut rx, mut tx) = server_tunnel.split();
+                for round in 0..ROUNDS {
+                    for _ in 0..BURST_PKTS {
+                        let pkt = rx.next().await.unwrap().unwrap();
+                        assert_eq!(pkt.payload()[0], round as u8);
+                    }
+                    let ack = make_test_packet(&[round as u8], PacketType::Pong);
+                    tx.send(ack).await.unwrap();
+                    tx.flush().await.unwrap();
+                }
+                let _ = rx.next().await;
+            });
+
+            let mut client_opts = QuicHy2Options::new("loss-fast-retx", "loss-fast-secret");
+            client_opts.bind_device = false;
+            client_opts.quic_hy2_profile = profile_name.to_owned();
+            client_opts.quic_tx_mbps = 100;
+            let dial_url: url::Url = format!("quic-hy2://{proxy_addr}?profile={profile_name}")
+                .parse()
+                .unwrap();
+            let connector = QuicHy2TunnelConnector::new(dial_url, client_opts);
+            let client_tunnel = connector.connect_tunnel().await.unwrap();
+            let (mut rx, mut tx) = client_tunnel.split();
+
+            let tcp_flow = FlowKey {
+                src: "192.0.2.1:41000".parse().unwrap(),
+                dst: "198.51.100.2:443".parse().unwrap(),
+                protocol: 6,
+            };
+
+            let start = Instant::now();
+            for round in 0..ROUNDS {
+                let mut payload = vec![0x42u8; 900];
+                payload[0] = round as u8;
+                for i in 0..BURST_PKTS {
+                    if i == 1 {
+                        drop_next_c2s.store(true, Ordering::Release);
+                    }
+                    let mut pkt = make_test_packet(
+                        &payload,
+                        if use_l4_mux {
+                            PacketType::L4MuxTcp
+                        } else {
+                            PacketType::Data
+                        },
+                    );
+                    if use_l4_mux {
+                        pkt.set_l4_mux_shard_key(Some(0));
+                    } else {
+                        pkt.set_flow_key(Some(tcp_flow));
+                    }
+                    tx.send(pkt).await.unwrap();
+                    tx.flush().await.unwrap();
+                }
+                let reply = rx.next().await.unwrap().unwrap();
+                assert_eq!(reply.payload(), &[round as u8]);
+            }
+            let elapsed = start.elapsed();
+
+            tx.close().await.unwrap();
+            server_task.await.unwrap();
+            drop(proxy_task);
+            elapsed
+        }
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let ctx = crate::common::global_ctx::tests::get_mock_global_ctx();
+            let o1 = QuicHy2Options::from_global_ctx(&ctx, SocketContext::default());
+            let o2 = QuicHy2Options::from_global_ctx(&ctx, SocketContext::default());
+            assert!(
+                Arc::ptr_eq(
+                    o1.brutal_activity_pool.as_ref().unwrap(),
+                    o2.brutal_activity_pool.as_ref().unwrap(),
+                ),
+                "all inbound/outbound quic-hy2 options on an instance must share one BrutalActivityPool"
+            );
+
+            let hybrid_elapsed = run_lossy_burst_profile("hybrid-stream", false).await;
+            assert!(
+                hybrid_elapsed < Duration::from_millis(2500),
+                "hybrid-stream reliable shard took {hybrid_elapsed:?} (expected < 2500ms via RFC 9002 fast retransmit; >= 2850ms indicates packet_threshold=64 stall)"
+            );
+
+            let l4_mux_elapsed = run_lossy_burst_profile("jitter-bbr", true).await;
+            assert!(
+                l4_mux_elapsed < Duration::from_millis(2500),
+                "jitter-bbr L4MuxTcp shard took {l4_mux_elapsed:?} (expected < 2500ms via fast retransmit; >= 2850ms indicates packet_threshold=64 stall)"
+            );
+        })
+        .await
+        .unwrap();
     }
 }

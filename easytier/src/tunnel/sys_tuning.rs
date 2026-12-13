@@ -1,0 +1,273 @@
+use std::sync::Once;
+
+use crate::tunnel::common::DEFAULT_UDP_SOCKET_BUFFER_SIZE;
+
+static WARN_SUBOPTIMAL_SYS_NET_ONCE: Once = Once::new();
+
+/// Snapshot of host OS kernel networking parameters that materially affect
+/// physical-NIC UDP/QUIC offload (`SO_RCVBUF`/`SO_SNDBUF`, GSO/GRO bursts) and
+/// L3 TUN end-to-end TCP congestion control over lossy WAN links.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemNetTuningSnapshot {
+    pub rmem_max: Option<usize>,
+    pub wmem_max: Option<usize>,
+    pub tcp_congestion_control: Option<String>,
+    pub tcp_available_congestion_control: Option<String>,
+    pub default_qdisc: Option<String>,
+    pub probed_udp_recv_buf: Option<usize>,
+    pub probed_udp_send_buf: Option<usize>,
+    pub is_bsd_like: bool,
+}
+
+impl SystemNetTuningSnapshot {
+    pub fn collect_current_os() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            fn read_trimmed(path: &str) -> Option<String> {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            }
+            fn read_usize(path: &str) -> Option<usize> {
+                read_trimmed(path)?.parse::<usize>().ok()
+            }
+
+            let rmem_max = read_usize("/proc/sys/net/core/rmem_max");
+            let wmem_max = read_usize("/proc/sys/net/core/wmem_max");
+            let (probed_udp_recv_buf, probed_udp_send_buf) =
+                if rmem_max.is_none() || wmem_max.is_none() {
+                    probe_ephemeral_udp_buffers(DEFAULT_UDP_SOCKET_BUFFER_SIZE)
+                } else {
+                    (None, None)
+                };
+
+            Self {
+                rmem_max,
+                wmem_max,
+                tcp_congestion_control: read_trimmed("/proc/sys/net/ipv4/tcp_congestion_control"),
+                tcp_available_congestion_control: read_trimmed(
+                    "/proc/sys/net/ipv4/tcp_available_congestion_control",
+                ),
+                default_qdisc: read_trimmed("/proc/sys/net/core/default_qdisc"),
+                probed_udp_recv_buf,
+                probed_udp_send_buf,
+                is_bsd_like: false,
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (probed_udp_recv_buf, probed_udp_send_buf) =
+                probe_ephemeral_udp_buffers(DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+            Self {
+                probed_udp_recv_buf,
+                probed_udp_send_buf,
+                is_bsd_like: cfg!(any(target_os = "macos", target_os = "freebsd")),
+                ..Self::default()
+            }
+        }
+    }
+}
+
+fn probe_ephemeral_udp_buffers(target: usize) -> (Option<usize>, Option<usize>) {
+    let Ok(sock) = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) else {
+        return (None, None);
+    };
+    let _ = sock.set_recv_buffer_size(target);
+    let _ = sock.set_send_buffer_size(target);
+    (sock.recv_buffer_size().ok(), sock.send_buffer_size().ok())
+}
+
+/// Evaluates a [`SystemNetTuningSnapshot`] against `target_udp_buf` (typically `2 MiB`)
+/// and returns actionable human-readable recommendations for any suboptimal host setting.
+pub fn evaluate_system_net_tuning(
+    snap: &SystemNetTuningSnapshot,
+    target_udp_buf: usize,
+) -> Vec<String> {
+    let mut advisories = Vec::new();
+    let target_kib = target_udp_buf / 1024;
+
+    let rmem_low = snap.rmem_max.is_some_and(|v| v < target_udp_buf);
+    let wmem_low = snap.wmem_max.is_some_and(|v| v < target_udp_buf);
+    if rmem_low || wmem_low {
+        let rmem_desc = snap
+            .rmem_max
+            .map(|v| format!("{} KiB", v / 1024))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let wmem_desc = snap
+            .wmem_max
+            .map(|v| format!("{} KiB", v / 1024))
+            .unwrap_or_else(|| "unknown".to_owned());
+        advisories.push(format!(
+            "kernel UDP buffer ceiling is below {target_kib} KiB (net.core.rmem_max={rmem_desc}, net.core.wmem_max={wmem_desc}), which caps QUIC/UDP offload queues and causes burst drops; recommend `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216`"
+        ));
+    } else if snap.rmem_max.is_none() || snap.wmem_max.is_none() {
+        let rx_low =
+            snap.rmem_max.is_none() && snap.probed_udp_recv_buf.is_some_and(|v| v < target_udp_buf);
+        let tx_low =
+            snap.wmem_max.is_none() && snap.probed_udp_send_buf.is_some_and(|v| v < target_udp_buf);
+        if rx_low || tx_low {
+            let rx_desc = snap
+                .probed_udp_recv_buf
+                .map(|v| format!("{} KiB", v / 1024))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let tx_desc = snap
+                .probed_udp_send_buf
+                .map(|v| format!("{} KiB", v / 1024))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let hint = if snap.is_bsd_like {
+                "recommend `sysctl -w kern.ipc.maxsockbuf=8388608`"
+            } else {
+                "recommend increasing OS maximum UDP socket buffer limits (>= 2 MiB)"
+            };
+            advisories.push(format!(
+                "OS capped UDP socket buffers below {target_kib} KiB (SO_RCVBUF={rx_desc}, SO_SNDBUF={tx_desc}); {hint}"
+            ));
+        }
+    }
+
+    if let Some(raw_cc) = &snap.tcp_congestion_control {
+        let cc = raw_cc.trim();
+        if !cc.is_empty() && !cc.eq_ignore_ascii_case("bbr") {
+            let bbr_available = snap
+                .tcp_available_congestion_control
+                .as_deref()
+                .is_some_and(|avail| {
+                    avail
+                        .split_whitespace()
+                        .any(|tok| tok.eq_ignore_ascii_case("bbr"))
+                });
+            if bbr_available {
+                advisories.push(format!(
+                    "kernel TCP congestion control is '{cc}' while 'bbr' is available; L3 TUN TCP throughput degrades severely under WAN packet loss with '{cc}' — recommend `sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr`"
+                ));
+            } else {
+                advisories.push(format!(
+                    "kernel TCP congestion control is '{cc}' and 'bbr' is not loaded; recommend `modprobe tcp_bbr && sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr`, or upgrading to a kernel with TCP BBR support (Linux >= 4.9)"
+                ));
+            }
+        } else if cc.eq_ignore_ascii_case("bbr")
+            && let Some(raw_qdisc) = &snap.default_qdisc
+        {
+            let qdisc = raw_qdisc.trim();
+            if !qdisc.is_empty()
+                && !qdisc.eq_ignore_ascii_case("fq")
+                && !qdisc.eq_ignore_ascii_case("fq_codel")
+                && !qdisc.eq_ignore_ascii_case("cake")
+            {
+                advisories.push(format!(
+                    "kernel TCP BBR is active with net.core.default_qdisc='{qdisc}'; recommend `sysctl -w net.core.default_qdisc=fq` for accurate BBR pacing"
+                ));
+            }
+        }
+    }
+
+    advisories
+}
+
+/// Checks host OS networking parameters at most once per process lifetime and emits a
+/// single `tracing::warn!` if suboptimal UDP buffer ceilings or non-BBR Linux TCP defaults
+/// are detected.
+pub fn warn_suboptimal_system_network_params_once() {
+    WARN_SUBOPTIMAL_SYS_NET_ONCE.call_once(|| {
+        let snap = SystemNetTuningSnapshot::collect_current_os();
+        let advisories = evaluate_system_net_tuning(&snap, DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+        if !advisories.is_empty() {
+            tracing::warn!(
+                target: "easytier::sys_tuning",
+                issues = %advisories.join("; "),
+                "suboptimal host network parameters detected for physical NIC / QUIC / TUN offload (checked once at startup)"
+            );
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_system_net_tuning_covers_linux_bbr_buffers_and_bsd_caps() {
+        let target = 2 * 1024 * 1024;
+
+        // 1. Optimal Linux BBR + fq + 16 MiB UDP buffers -> zero warnings.
+        let optimal_linux = SystemNetTuningSnapshot {
+            rmem_max: Some(16 * 1024 * 1024),
+            wmem_max: Some(16 * 1024 * 1024),
+            tcp_congestion_control: Some("bbr".to_owned()),
+            tcp_available_congestion_control: Some("reno cubic bbr".to_owned()),
+            default_qdisc: Some("fq".to_owned()),
+            ..Default::default()
+        };
+        assert!(
+            evaluate_system_net_tuning(&optimal_linux, target).is_empty(),
+            "optimal Linux BBR + 16 MiB sysctls must emit no warnings"
+        );
+
+        // 2. Classic un-tuned VPS (wmem_max = 208 KiB, cubic active while bbr is compiled in).
+        let untuned_vps = SystemNetTuningSnapshot {
+            rmem_max: Some(4 * 1024 * 1024),
+            wmem_max: Some(212_992),
+            tcp_congestion_control: Some("cubic".to_owned()),
+            tcp_available_congestion_control: Some("reno cubic bbr".to_owned()),
+            default_qdisc: Some("fq".to_owned()),
+            ..Default::default()
+        };
+        let vps_adv = evaluate_system_net_tuning(&untuned_vps, target);
+        assert_eq!(vps_adv.len(), 2);
+        assert!(vps_adv[0].contains("net.core.wmem_max=208 KiB"));
+        assert!(vps_adv[1].contains("while 'bbr' is available"));
+        assert!(vps_adv[1].contains("net.ipv4.tcp_congestion_control=bbr"));
+
+        // 3. Stripped/older Linux kernel without tcp_bbr loaded -> advises modprobe / kernel upgrade.
+        let no_bbr_kernel = SystemNetTuningSnapshot {
+            rmem_max: Some(8 * 1024 * 1024),
+            wmem_max: Some(8 * 1024 * 1024),
+            tcp_congestion_control: Some("cubic".to_owned()),
+            tcp_available_congestion_control: Some("reno cubic".to_owned()),
+            default_qdisc: Some("pfifo_fast".to_owned()),
+            ..Default::default()
+        };
+        let no_bbr_adv = evaluate_system_net_tuning(&no_bbr_kernel, target);
+        assert_eq!(no_bbr_adv.len(), 1);
+        assert!(no_bbr_adv[0].contains("modprobe tcp_bbr"));
+        assert!(no_bbr_adv[0].contains("upgrading to a kernel with TCP BBR support"));
+
+        // 4. Linux BBR active with legacy pfifo_fast qdisc -> advises fq qdisc.
+        let bbr_bad_qdisc = SystemNetTuningSnapshot {
+            rmem_max: Some(8 * 1024 * 1024),
+            wmem_max: Some(8 * 1024 * 1024),
+            tcp_congestion_control: Some("bbr".to_owned()),
+            tcp_available_congestion_control: Some("reno cubic bbr".to_owned()),
+            default_qdisc: Some("pfifo_fast".to_owned()),
+            ..Default::default()
+        };
+        let qdisc_adv = evaluate_system_net_tuning(&bbr_bad_qdisc, target);
+        assert_eq!(qdisc_adv.len(), 1);
+        assert!(qdisc_adv[0].contains("net.core.default_qdisc=fq"));
+
+        // 5. macOS / BSD host with capped kern.ipc.maxsockbuf below 2 MiB vs healthy >= 2 MiB.
+        let capped_bsd = SystemNetTuningSnapshot {
+            probed_udp_recv_buf: Some(512 * 1024),
+            probed_udp_send_buf: Some(512 * 1024),
+            is_bsd_like: true,
+            ..Default::default()
+        };
+        let bsd_adv = evaluate_system_net_tuning(&capped_bsd, target);
+        assert_eq!(bsd_adv.len(), 1);
+        assert!(bsd_adv[0].contains("kern.ipc.maxsockbuf"));
+
+        let healthy_bsd = SystemNetTuningSnapshot {
+            probed_udp_recv_buf: Some(target),
+            probed_udp_send_buf: Some(target),
+            is_bsd_like: true,
+            ..Default::default()
+        };
+        assert!(evaluate_system_net_tuning(&healthy_bsd, target).is_empty());
+    }
+}

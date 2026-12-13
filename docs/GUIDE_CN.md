@@ -331,9 +331,11 @@ sudo easytier-core \
 
 | 档位 | 适用场景 | 与 `v4.0.0-2` 线协议兼容 |
 | --- | --- | --- |
-| `auto` / `jitter-bbr`（**默认**） | 绝大多数 LAN / 普通 WAN / 轻微抖动链路（抗乱序 `packet_threshold=64` + 1200..PMTU 探测） | 完全兼容 |
-| **`hybrid-stream`**（**弱网/跨境强推**） | 跨境高丢包（1%–5%）或高延迟链路：TCP 流量分片走 `8` 条可靠 QUIC 单向流，UDP/FEC 保持 `DATAGRAM` 无队头阻塞，实测高丢包吞吐提升 `6.8x–26x` | **需要两端均为 `v4.0.0-3+`** |
-| `jitter-brutal` + `--quic-tx-mbps N` | 运营商定向 QOS/限速场景：启用防风暴 Hysteria2 Brutal 定速拥塞控制（受对端 `--quic-rx-mbps` 上限与 `0.5x` 连续丢包退让保护） | 完全兼容 |
+| `auto` / `jitter-bbr`（**默认**） | 绝大多数 LAN / 普通 WAN / 轻微抖动链路（抗乱序 `packet_threshold=6` + `1200..PMTU` 探测 + `L4MuxTcp` 快速重传） | 完全兼容 |
+| **`hybrid-stream`**（**弱网/跨境强推**） | 跨境高丢包（1%–20%+）或高延迟链路：TCP 流量分片走 `8` 条可靠 QUIC 单向流并启用 RFC 9002 快速重传（`packet_threshold=3` + 立即 gap-ACK），UDP/FEC 保持 `DATAGRAM` 无队头阻塞，实测高丢包吞吐提升 `6.8x–26x` | **需要两端均为 `v4.0.0-3+`** |
+| `jitter-brutal` + `--quic-tx-mbps N` | 运营商定向 QOS/限速场景：启用防风暴 Hysteria2 Brutal 定速拥塞控制（仅在当前有实际发包流量的活跃连接间分摊，不受空闲驻留邻居拖累，受对端 `--quic-rx-mbps` 上限与 `0.5x` 连续丢包退让保护） | 完全兼容 |
+
+> **宿主机系统参数提示（Linux 公网 Hub / 出口节点）**：由于 EasyTier 直接走物理网卡与内核 GSO/GRO 卸载（默认请求 `2 MiB` UDP 收发缓冲），且 L3 TUN 模式下内层 TCP 经过宿主机内核协议栈，建议在 Linux 节点开启内核 BBR 与 `16 MiB` UDP 缓冲区（`sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr net.core.rmem_max=16777216 net.core.wmem_max=16777216`）。EasyTier 启动时会自动检测一次系统网络参数，若发现内核未启用 `bbr` 或 UDP 缓冲上限不足，会在日志中输出一次调优或升级内核提示。
 
 **跨境高丢包链路推荐示例（两端均为 `v4.0.0-3+`）**：
 

@@ -64,6 +64,7 @@ pub(super) fn compose_native_core_instance(
         use crate::common::config::ConfigLoader as _;
         crate::tunnel::validate_stealth_cert_key_files(&toml_config.get_flags())?;
     }
+    crate::tunnel::sys_tuning::warn_suboptimal_system_network_params_once();
     let global_ctx = Arc::new(GlobalCtx::new_with_runtime_config(
         toml_config.clone(),
         &normalized,

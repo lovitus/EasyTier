@@ -1,7 +1,7 @@
 use std::{
     any::Any,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -9,6 +9,7 @@ use std::{
 
 use atomic_shim::AtomicU64;
 use easytier_core::tunnel::TunnelError;
+use parking_lot::RwLock;
 use quinn::{
     AckFrequencyConfig, EndpointConfig, MtuDiscoveryConfig, TransportConfig, VarInt,
     congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics, CubicConfig},
@@ -39,6 +40,16 @@ const SEVERE_LOSS_RECOVERY_ACK_RATE: f64 = 0.65;
 const SEVERE_LOSS_TAPER_LOW_ACK_RATE: f64 = 0.45;
 const SEVERE_STEPDOWN_HOLD_DURATION: Duration = Duration::from_secs(2);
 const MIN_EFFECTIVE_SRTT: Duration = Duration::from_micros(200);
+
+/// Minimum accounted TX bytes within a 1-second bucket before a connection counts as an
+/// active bulk sender (`32 KiB` across enqueue + ACK/loss feedback ~= `16 KiB/s` wire rate),
+/// keeping idle mesh neighbors (periodic pings / route syncs < `1.5 KiB/s`) from dividing an
+/// active transfer's Brutal target rate while still dividing across `K >= 2` concurrent bulk
+/// transfers for storm safety.
+pub const BRUTAL_ACTIVE_TX_THRESHOLD_BYTES: u64 = 32 * 1024;
+pub const BRUTAL_ACTIVE_WINDOW: Duration = Duration::from_secs(2);
+const BRUTAL_ACTIVE_WINDOW_MS: u64 = 2_000;
+const BRUTAL_CACHE_QUANTUM_MS: u64 = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuicHy2Profile {
@@ -153,13 +164,112 @@ pub fn build_endpoint_config(stealth_mode: StealthMode) -> EndpointConfig {
     cfg
 }
 
+#[derive(Debug, Default)]
+pub struct BrutalConnSlot {
+    last_bulk_active_ms: AtomicU64,
+}
+
+/// Tracks actively transmitting `quic-hy2` connections on a shared listener or outbound pool
+/// so idle mesh peers do not divide `BrutalSharedState::effective_bps`, while concurrent bulk
+/// senders share `local_tx_bps` storm-safely.
+#[derive(Debug)]
+pub struct BrutalActivityPool {
+    epoch: Instant,
+    slots: RwLock<Vec<Weak<BrutalConnSlot>>>,
+    cached_active: AtomicU64,
+}
+
+impl Default for BrutalActivityPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BrutalActivityPool {
+    pub fn new() -> Self {
+        Self::with_epoch(Instant::now())
+    }
+
+    pub fn with_epoch(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            slots: RwLock::new(Vec::new()),
+            cached_active: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn rel_ms(&self, now: Instant) -> u64 {
+        (now.saturating_duration_since(self.epoch).as_millis() as u64).saturating_add(1)
+    }
+
+    pub fn register(&self) -> Arc<BrutalConnSlot> {
+        let slot = Arc::new(BrutalConnSlot::default());
+        let mut guard = self.slots.write();
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(&slot));
+        drop(guard);
+        self.cached_active.store(0, Ordering::Relaxed);
+        slot
+    }
+
+    pub fn record_bulk_activity(&self, slot: &BrutalConnSlot, now: Instant) {
+        let now_ms = self.rel_ms(now);
+        let prev_ms = slot.last_bulk_active_ms.load(Ordering::Relaxed);
+        if prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= BRUTAL_CACHE_QUANTUM_MS {
+            slot.last_bulk_active_ms.store(now_ms, Ordering::Relaxed);
+            if prev_ms == 0 || now_ms.saturating_sub(prev_ms) > BRUTAL_ACTIVE_WINDOW_MS {
+                self.cached_active.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn active_senders_at(&self, now: Instant) -> usize {
+        let now_ms = self.rel_ms(now);
+        let bucket = (now_ms / BRUTAL_CACHE_QUANTUM_MS).saturating_add(1);
+        let cached = self.cached_active.load(Ordering::Relaxed);
+        if (cached >> 16) == bucket {
+            return ((cached & 0xFFFF) as usize).max(1);
+        }
+
+        let count = {
+            let guard = self.slots.read();
+            let mut active = 0usize;
+            for weak in guard.iter() {
+                if let Some(slot) = weak.upgrade() {
+                    let ts = slot.last_bulk_active_ms.load(Ordering::Relaxed);
+                    if ts > 0 && now_ms.saturating_sub(ts) <= BRUTAL_ACTIVE_WINDOW_MS {
+                        active += 1;
+                    }
+                }
+            }
+            active.clamp(1, 0xFFFF)
+        };
+
+        self.cached_active
+            .store((bucket << 16) | (count as u64), Ordering::Relaxed);
+        count
+    }
+}
+
 /// Shared rate-control state between a `QuicHy2Tunnel` (which negotiates `peer_rx_bps` on
-/// Stream 0 and tracks active endpoint connections) and its live `BrutalController` instances.
+/// Stream 0 and tracks active bulk-sending connections) and its live `BrutalController` instances.
 #[derive(Debug)]
 pub struct BrutalSharedState {
     local_tx_bps: AtomicU64,
     negotiated_peer_rx_bps: AtomicU64,
     active_endpoint_conns: Arc<AtomicUsize>,
+    activity_lease: Option<(Arc<BrutalActivityPool>, Arc<BrutalConnSlot>)>,
+    tx_sec_bucket: AtomicU64,
+    tx_sec_bytes: AtomicU64,
+}
+
+impl Drop for BrutalSharedState {
+    fn drop(&mut self) {
+        if let Some((pool, _)) = &self.activity_lease {
+            pool.cached_active.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 impl BrutalSharedState {
@@ -168,11 +278,30 @@ impl BrutalSharedState {
             local_tx_bps: AtomicU64::new(local_tx_bps),
             negotiated_peer_rx_bps: AtomicU64::new(0),
             active_endpoint_conns,
+            activity_lease: None,
+            tx_sec_bucket: AtomicU64::new(0),
+            tx_sec_bytes: AtomicU64::new(0),
         })
     }
 
     pub fn from_mbps(tx_mbps: u32, active_endpoint_conns: Arc<AtomicUsize>) -> Arc<Self> {
         Self::new(mbps_to_bytes_per_sec(tx_mbps), active_endpoint_conns)
+    }
+
+    pub fn from_mbps_with_pool(
+        tx_mbps: u32,
+        active_endpoint_conns: Arc<AtomicUsize>,
+        pool: Arc<BrutalActivityPool>,
+    ) -> Arc<Self> {
+        let slot = pool.register();
+        Arc::new(Self {
+            local_tx_bps: AtomicU64::new(mbps_to_bytes_per_sec(tx_mbps)),
+            negotiated_peer_rx_bps: AtomicU64::new(0),
+            active_endpoint_conns,
+            activity_lease: Some((pool, slot)),
+            tx_sec_bucket: AtomicU64::new(0),
+            tx_sec_bytes: AtomicU64::new(0),
+        })
     }
 
     pub fn set_negotiated_peer_rx_bps(&self, peer_rx_bps: u64) {
@@ -184,8 +313,34 @@ impl BrutalSharedState {
         self.local_tx_bps.store(local_tx_bps, Ordering::Relaxed);
     }
 
-    /// Computes `min(local_tx_bps, negotiated_peer_rx_bps) / active_endpoint_conns.max(1)`.
-    pub fn effective_bps(&self) -> u64 {
+    pub fn record_tx_bytes(&self, now: Instant, bytes: u64) {
+        let Some((pool, slot)) = &self.activity_lease else {
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+        let sec = now
+            .saturating_duration_since(pool.epoch)
+            .as_secs()
+            .saturating_add(1);
+        let prev_sec = self.tx_sec_bucket.load(Ordering::Relaxed);
+        let total_in_sec = if prev_sec == sec {
+            self.tx_sec_bytes
+                .fetch_add(bytes, Ordering::Relaxed)
+                .saturating_add(bytes)
+        } else {
+            self.tx_sec_bucket.store(sec, Ordering::Relaxed);
+            self.tx_sec_bytes.store(bytes, Ordering::Relaxed);
+            bytes
+        };
+        if total_in_sec >= BRUTAL_ACTIVE_TX_THRESHOLD_BYTES {
+            pool.record_bulk_activity(slot, now);
+        }
+    }
+
+    /// Computes `min(local_tx_bps, negotiated_peer_rx_bps) / active_sending_conns.max(1)`.
+    pub fn effective_bps_at(&self, now: Instant) -> u64 {
         let local = self.local_tx_bps.load(Ordering::Relaxed);
         let peer_rx = self.negotiated_peer_rx_bps.load(Ordering::Relaxed);
         let capped = if peer_rx > 0 {
@@ -193,8 +348,16 @@ impl BrutalSharedState {
         } else {
             local
         };
-        let conns = self.active_endpoint_conns.load(Ordering::Relaxed).max(1) as u64;
+        let conns = if let Some((pool, _)) = &self.activity_lease {
+            pool.active_senders_at(now).max(1) as u64
+        } else {
+            self.active_endpoint_conns.load(Ordering::Relaxed).max(1) as u64
+        };
         (capped / conns).max(1)
+    }
+
+    pub fn effective_bps(&self) -> u64 {
+        self.effective_bps_at(Instant::now())
     }
 }
 
@@ -347,7 +510,7 @@ impl BrutalController {
             self.severe_congestion_stepdown = true;
             self.stepdown_since = Some(now);
         }
-        let effective_bps = self.shared.effective_bps();
+        let effective_bps = self.shared.effective_bps_at(now);
         if self.has_rtt_sample {
             self.current_window = Self::compute_window_bytes(
                 effective_bps,
@@ -405,6 +568,7 @@ impl Controller for BrutalController {
         _app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        self.shared.record_tx_bytes(now, bytes);
         self.record_ack_sample(now, bytes, rtt.get(), rtt.min());
     }
 
@@ -416,6 +580,7 @@ impl Controller for BrutalController {
         lost_bytes: u64,
     ) {
         self.last_now = now;
+        self.shared.record_tx_bytes(now, lost_bytes);
         {
             let slot = self.slot_mut(now);
             slot.lost_bytes = slot.lost_bytes.saturating_add(lost_bytes);
@@ -441,9 +606,9 @@ impl Controller for BrutalController {
         let mut metrics = ControllerMetrics::default();
         metrics.congestion_window = self.current_window;
         let effective = if self.severe_congestion_stepdown {
-            self.shared.effective_bps() / 2
+            self.shared.effective_bps_at(self.last_now) / 2
         } else {
-            self.shared.effective_bps()
+            self.shared.effective_bps_at(self.last_now)
         };
         metrics.pacing_rate = Some(effective.saturating_mul(8));
         metrics
@@ -506,27 +671,45 @@ pub fn build_hy2_transport_config(
             ack_freq
                 .ack_eliciting_threshold(VarInt::from_u32(2))
                 .max_ack_delay(Some(Duration::from_millis(10)))
-                .reordering_threshold(VarInt::from_u32(63));
+                .reordering_threshold(VarInt::from_u32(3));
             mtud.black_hole_cooldown(Duration::from_secs(3));
-            cfg.packet_threshold(64)
-                .time_threshold(2.0)
+            cfg.packet_threshold(6)
+                .time_threshold(1.25)
                 .ack_frequency_config(Some(ack_freq))
                 .initial_mtu(upper_bound)
                 .min_mtu(upper_bound)
                 .mtu_discovery_config(Some(mtud));
         }
-        QuicHy2Profile::JitterBbr
-        | QuicHy2Profile::JitterCubic
-        | QuicHy2Profile::JitterBrutal
-        | QuicHy2Profile::HybridStream => {
+        QuicHy2Profile::HybridStream => {
+            // Reliable 8-shard QUIC streams carry TUN TCP (`protocol == 6`) and `L4MuxTcp`.
+            // Use RFC 9002 fast retransmit (`packet_threshold = 3`, `time_threshold = 9/8`)
+            // and immediate gap-ACK (`reordering_threshold = 1`) so lost stream packets
+            // retransmit within ~1 RTT instead of stalling head-of-line for `2.0 * RTT`.
             let mut ack_freq = AckFrequencyConfig::default();
             ack_freq
                 .ack_eliciting_threshold(VarInt::from_u32(2))
                 .max_ack_delay(Some(Duration::from_millis(10)))
-                .reordering_threshold(VarInt::from_u32(63));
+                .reordering_threshold(VarInt::from_u32(1));
             mtud.black_hole_cooldown(Duration::from_secs(3));
-            cfg.packet_threshold(64)
-                .time_threshold(2.0)
+            cfg.packet_threshold(3)
+                .time_threshold(1.125)
+                .ack_frequency_config(Some(ack_freq))
+                .initial_mtu(upper_bound)
+                .min_mtu(INITIAL_QUIC_MTU)
+                .mtu_discovery_config(Some(mtud));
+        }
+        QuicHy2Profile::JitterBbr | QuicHy2Profile::JitterCubic | QuicHy2Profile::JitterBrutal => {
+            // Default profile carries TUN datagrams alongside 8-shard `L4MuxTcp` (`--socks5`)
+            // and Stream 0 control frames: tolerate mild ECMP/Wi-Fi packet reordering (`6`
+            // packets / `1.25 * RTT`) without paralyzing reliable-stream fast retransmit.
+            let mut ack_freq = AckFrequencyConfig::default();
+            ack_freq
+                .ack_eliciting_threshold(VarInt::from_u32(2))
+                .max_ack_delay(Some(Duration::from_millis(10)))
+                .reordering_threshold(VarInt::from_u32(3));
+            mtud.black_hole_cooldown(Duration::from_secs(3));
+            cfg.packet_threshold(6)
+                .time_threshold(1.25)
                 .ack_frequency_config(Some(ack_freq))
                 .initial_mtu(upper_bound)
                 .min_mtu(INITIAL_QUIC_MTU)
@@ -776,5 +959,44 @@ mod tests {
             1444,
         );
         assert_eq!(w_lan, 5_400);
+    }
+
+    #[test]
+    fn brutal_activity_pool_ignores_idle_neighbors_shares_concurrent_bursts_and_decays() {
+        let t0 = Instant::now();
+        let pool = Arc::new(BrutalActivityPool::with_epoch(t0));
+        let total_conns = Arc::new(AtomicUsize::new(10));
+
+        let peers: Vec<Arc<BrutalSharedState>> = (0..10)
+            .map(|_| BrutalSharedState::from_mbps_with_pool(100, total_conns.clone(), pool.clone()))
+            .collect();
+
+        // 1. 9 peers send only tiny mesh keepalive/heartbeat traffic (< 16 KiB/s), while
+        //    peer 0 sends bulk payload (>= 16 KiB). Peer 0 must get the full 100 Mbps
+        //    (12,500,000 B/s), NOT 100 / 10 = 10 Mbps!
+        for idle_peer in &peers[1..10] {
+            idle_peer.record_tx_bytes(t0, 512);
+        }
+        peers[0].record_tx_bytes(t0, 64 * 1024);
+        assert_eq!(pool.active_senders_at(t0), 1);
+        assert_eq!(peers[0].effective_bps_at(t0), 12_500_000);
+
+        // 2. 3 more peers start simultaneous bulk transfers: storm safety immediately clamps
+        //    all 4 active peers to 100 / 4 = 25 Mbps (3,125,000 B/s) each.
+        for active_peer in &peers[1..4] {
+            active_peer.record_tx_bytes(t0 + Duration::from_millis(50), 32 * 1024);
+        }
+        let t_burst = t0 + Duration::from_millis(50);
+        assert_eq!(pool.active_senders_at(t_burst), 4);
+        for active_peer in &peers[0..4] {
+            assert_eq!(active_peer.effective_bps_at(t_burst), 3_125_000);
+        }
+
+        // 3. Peers 1..3 stop transmitting and remain silently connected (no further packets sent).
+        //    After BRUTAL_ACTIVE_WINDOW (2s), peer 0 automatically reclaims the full 100 Mbps.
+        let t_after_idle = t_burst + BRUTAL_ACTIVE_WINDOW + Duration::from_millis(300);
+        peers[0].record_tx_bytes(t_after_idle, 64 * 1024);
+        assert_eq!(pool.active_senders_at(t_after_idle), 1);
+        assert_eq!(peers[0].effective_bps_at(t_after_idle), 12_500_000);
     }
 }
