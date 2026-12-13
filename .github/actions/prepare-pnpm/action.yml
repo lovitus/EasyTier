@@ -14,18 +14,38 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - uses: actions-rust-lang/setup-rust-toolchain@v1
-      with:
-        toolchain: 1.95
-        target: wasm32-unknown-unknown
-        cache: false
-        rustflags: ''
+    - name: Setup Rust 1.95 wasm32 toolchain
+      if: ${{ inputs.build-filter == '' || contains(inputs.build-filter, 'easytier-web') || contains(inputs.build-filter, 'config-generator') }}
+      shell: bash
+      run: |
+        cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+        export PATH="$cargo_bin:$PATH"
+        if command -v cygpath >/dev/null 2>&1; then
+          cygpath -w "$cargo_bin" >> "$GITHUB_PATH"
+        else
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+        fi
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused -fsSL https://sh.rustup.rs | sh -s -- --default-toolchain none -y
+        fi
+        rustup toolchain install 1.95 --profile minimal --no-self-update --target wasm32-unknown-unknown
+        rustup default 1.95
 
     - uses: taiki-e/install-action@v2
+      if: ${{ inputs.build-filter == '' || contains(inputs.build-filter, 'easytier-web') || contains(inputs.build-filter, 'config-generator') }}
       with:
         tool: wasm-pack
 
+    - name: Check existing protoc
+      id: check_protoc
+      shell: bash
+      run: |
+        if [[ "$(protoc --version 2>/dev/null | tr -d '\r')" == "libprotoc 35.1" ]]; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+        fi
+
     - uses: arduino/setup-protoc@v3
+      if: ${{ steps.check_protoc.outputs.ready != 'true' }}
       with:
         version: '35.1'
         repo-token: ${{ inputs.token }}
@@ -42,25 +62,47 @@ runs:
         run_install: false
 
     - name: Get pnpm store directory
+      if: ${{ runner.os == 'Linux' }}
       shell: bash
       run: |
-        echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+        echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
 
-    - name: Setup pnpm cache
-      uses: actions/cache@v5
+    - name: Restore pnpm cache
+      id: pnpm-cache
+      if: ${{ runner.os == 'Linux' }}
+      uses: actions/cache/restore@v5
       with:
         path: ${{ env.STORE_PATH }}
-        key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+        key: Linux-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
         restore-keys: |
-          ${{ runner.os }}-pnpm-store-
+          Linux-pnpm-store-
 
-    - name: Install and build
+    - name: Install workspace dependencies
       shell: bash
+      run: pnpm -r install --frozen-lockfile
+
+    - name: Save pnpm cache
+      if: >-
+        runner.os == 'Linux' &&
+        steps.pnpm-cache.outputs.cache-hit != 'true' &&
+        (
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'codex/v4-trunk') ||
+          github.ref == 'refs/heads/main' ||
+          github.ref == 'refs/heads/develop'
+        )
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ env.STORE_PATH }}
+        key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+
+    - name: Build frontend packages
+      shell: bash
+      env:
+        BUILD_FILTER: ${{ inputs.build-filter }}
       run: |
-        pnpm -r install
-        if [ -n "${{ inputs.build-filter }}" ]; then
-          echo "Building with filter: ${{ inputs.build-filter }}"
-          pnpm -r --workspace-concurrency=1 --filter "${{ inputs.build-filter }}" build
+        if [ -n "$BUILD_FILTER" ]; then
+          echo "Building with filter: $BUILD_FILTER"
+          pnpm -r --workspace-concurrency=1 --filter "$BUILD_FILTER" build
         else
           echo "No build filter provided, building all packages"
           pnpm -r --workspace-concurrency=1 build

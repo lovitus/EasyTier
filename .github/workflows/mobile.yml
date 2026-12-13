@@ -109,19 +109,9 @@ jobs:
         with:
           target: ${{ env.TARGET }}
           gui: false
-          pnpm: true
-          pnpm-build-filter: easytier-gui...
+          pnpm: ${{ needs.pre_job.outputs.full_build == 'true' }}
+          pnpm-build-filter: tauri-plugin-vpnservice-api
           token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # The prefix cache key, this can be changed to start a new cache manually.
-          # default: "v0-rust"
-          prefix-key: ""
-          shared-key: mobile-${{ env.TARGET }}-${{ needs.pre_job.outputs.full_build }}
-          cache-targets: "true"
-          cache-on-failure: "true"
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
       - name: Check Android ARM64
         if: needs.pre_job.outputs.full_build != 'true'

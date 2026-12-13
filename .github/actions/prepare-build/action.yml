@@ -20,6 +20,14 @@ inputs:
   token:
     description: 'GitHub token, used by setup-protoc action'
     required: false
+  components:
+    description: 'Optional comma-separated rustup components (e.g. rustfmt,clippy)'
+    required: false
+    default: ''
+  extra-targets:
+    description: 'Optional whitespace-separated extra rustup targets'
+    required: false
+    default: ''
 runs:
   using: 'composite'
   steps:
@@ -64,13 +72,38 @@ runs:
         libxdo-dev
       shell: bash
 
-    - uses: actions-rust-lang/setup-rust-toolchain@v1
-      with:
-        toolchain: 1.95
-        target: ${{ !contains(inputs.target, 'mips') && inputs.target || '' }}
-        components: ${{ contains(inputs.target, 'mips') && 'rust-src' || '' }}
-        cache: false
-        rustflags: ''
+    - name: Setup Rust 1.95 toolchain
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_COMPONENTS: ${{ inputs.components }}
+        INPUT_EXTRA_TARGETS: ${{ inputs.extra-targets }}
+      run: |
+        cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+        export PATH="$cargo_bin:$PATH"
+        if command -v cygpath >/dev/null 2>&1; then
+          cygpath -w "$cargo_bin" >> "$GITHUB_PATH"
+        else
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+        fi
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused -fsSL https://sh.rustup.rs | sh -s -- --default-toolchain none -y
+        fi
+        args=(--profile minimal --no-self-update)
+        if [[ -n "$INPUT_TARGET" && "$INPUT_TARGET" != *mips* ]]; then
+          args+=(--target "$INPUT_TARGET")
+        fi
+        if [[ "$INPUT_TARGET" == *mips* ]]; then
+          args+=(--component rust-src)
+        fi
+        if [[ -n "$INPUT_COMPONENTS" ]]; then
+          args+=(--component "$INPUT_COMPONENTS")
+        fi
+        for extra_target in $INPUT_EXTRA_TARGETS; do
+          args+=(--target "$extra_target")
+        done
+        rustup toolchain install 1.95 "${args[@]}"
+        rustup default 1.95
+      shell: bash
 
     - name: Install Rust (MIPS)
       if: ${{ contains(inputs.target, 'mips') }}

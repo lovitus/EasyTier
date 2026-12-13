@@ -46,7 +46,7 @@ jobs:
         ".config/nextest.toml",
         "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "easytier/**",
         "easytier-core/**", "easytier-proto/**", "easytier-rpc-build/**",
-        "easytier-web/**", "easytier-gui/src-tauri/**",
+        "easytier-web/**", "easytier-gui/**",
         "tauri-plugin-vpnservice/**", "easytier-contrib/**",
         ".github/workflows/test.yml", ".github/actions/**"]
     outputs:
@@ -94,24 +94,21 @@ jobs:
         uses: ./.github/actions/prepare-build
         with:
           gui: true
-          pnpm: ${{ needs.pre_job.outputs.full_build == 'true' }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
+          pnpm: false
           components: rustfmt,clippy
-          target: wasm32-wasip1
-          cache: false
-          rustflags: ''
+          extra-targets: wasm32-wasip1 wasm32-unknown-unknown
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-check
           cache-on-failure: "true"
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-
-      - uses: taiki-e/install-action@cargo-hack
-        if: needs.pre_job.outputs.full_build == 'true'
+          save-if: >-
+            ${{
+              github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'codex/v4-trunk') ||
+              github.ref == 'refs/heads/main' ||
+              github.ref == 'refs/heads/develop'
+            }}
 
       - name: Check formatting
         if: ${{ !cancelled() }}
@@ -119,17 +116,21 @@ jobs:
 
       - name: Check Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --all-targets --features full --all -- -D warnings
+        run: |
+          mkdir -p easytier-web/frontend/dist
+          [[ -f easytier-web/frontend/dist/index.html ]] || printf '<!doctype html><div id="app"></div>\n' > easytier-web/frontend/dist/index.html
+          cargo clippy --locked --all-targets --features full --all -- -D warnings
+          cargo clippy --locked --all-targets -p easytier-web --features embed -- -D warnings
 
-      - name: Check features
-        if: ${{ !cancelled() && needs.pre_job.outputs.full_build == 'true' }}
-        run: cargo hack check --package easytier --each-feature --exclude-features macos-ne --verbose
-
-      - name: Check WASI
+      - name: Check WASI & browser WASM
         if: ${{ !cancelled() }}
-        run: >-
-          cargo check --package easytier-core --lib --target wasm32-wasip1
-          --features management-rpc,proxy-smoltcp-stack,ring-crypto,wasi-crypto-offload
+        run: |
+          cargo check --locked --package easytier-core --lib --target wasm32-wasip1 \
+            --features management-rpc,proxy-smoltcp-stack,ring-crypto,wasi-crypto-offload
+          cargo check --locked --package easytier-core --lib --target wasm32-wasip1 \
+            --no-default-features --features wasm-host-tunnel-outbound,aes-gcm,proxy-smoltcp-stack
+          cargo check --locked --package easytier-core --lib --target wasm32-unknown-unknown \
+            --no-default-features --features browser-config
 
       - name: Check Cargo.lock is up to date
         if: ${{ !cancelled() }}
@@ -138,6 +139,115 @@ jobs:
             echo "::error::Cargo.lock is out of date. Run cargo generate-lockfile or cargo build locally, then commit Cargo.lock."
             exit 1
           fi
+
+  check-features:
+    name: Check features (${{ matrix.partition }}/2)
+    runs-on: ubuntu-latest
+    needs: pre_job
+    if: needs.pre_job.outputs.should_skip != 'true' && needs.pre_job.outputs.full_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [ 1, 2 ]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Prepare build environment
+        uses: ./.github/actions/prepare-build
+        with:
+          gui: false
+          pnpm: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-check
+          save-if: "false"
+
+      - uses: taiki-e/install-action@cargo-hack
+
+      - name: Check features
+        run: >-
+          cargo hack --package easytier --each-feature --exclude-features macos-ne
+          --partition "${{ matrix.partition }}/2" check --locked --verbose
+
+  frontend-test:
+    name: Test frontend & GUI
+    runs-on: ubuntu-latest
+    needs: pre_job
+    if: needs.pre_job.outputs.should_skip != 'true'
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: '35.1'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 10
+          run_install: false
+
+      - name: Get pnpm store directory
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Restore pnpm cache
+        id: pnpm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: Linux-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            Linux-pnpm-store-
+
+      - name: Install workspace dependencies
+        run: pnpm -r install --frozen-lockfile
+
+      - name: Save pnpm cache
+        if: >-
+          steps.pnpm-cache.outputs.cache-hit != 'true' &&
+          (
+            github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'codex/v4-trunk') ||
+            github.ref == 'refs/heads/main' ||
+            github.ref == 'refs/heads/develop'
+          )
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+
+      - name: Test frontend-lib, easytier-gui, and web dashboard
+        run: |
+          set -euo pipefail
+          pnpm --dir tauri-plugin-vpnservice build
+          pnpm --dir easytier-web/frontend-lib test
+          cat > easytier-gui/.vitest.ci.mjs <<'EOF'
+          import path from 'node:path'
+          import { fileURLToPath } from 'node:url'
+          const dir = path.dirname(fileURLToPath(import.meta.url))
+          export default {
+            resolve: {
+              alias: {
+                '~/': `${path.resolve(dir, 'src')}/`,
+              },
+            },
+            test: {
+              include: ['src/**/*.test.ts'],
+            },
+          }
+          EOF
+          trap 'rm -f easytier-gui/.vitest.ci.mjs' EXIT
+          pnpm --dir easytier-gui exec vitest run --config .vitest.ci.mjs
+          rm -f easytier-gui/.vitest.ci.mjs
+          pnpm --dir easytier-gui exec vue-tsc --noEmit
+          pnpm --dir easytier-gui exec vite build
+          pnpm --dir easytier-web/frontend build
 
   pre-test:
     name: Build test
@@ -156,15 +266,26 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test-archive
-          cache-on-failure: "true"
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          shared-key: test-check
+          save-if: "false"
 
       - uses: taiki-e/install-action@nextest
 
+      - name: Test auxiliary workspace crates & feature profiles
+        run: |
+          mkdir -p easytier-web/frontend/dist
+          [[ -f easytier-web/frontend/dist/index.html ]] || printf '<!doctype html><div id="app"></div>\n' > easytier-web/frontend/dist/index.html
+          cargo test --locked \
+            -p easytier-proto -p easytier-web -p easytier-ffi \
+            -p easytier-mini -p easytier-uptime -p easytier-ios -p easytier-ohrs \
+            --features easytier-proto/full,easytier-web/embed \
+            --lib --bins --tests -- --test-threads=1
+          cargo test --locked -p easytier-core --test feature_profiles \
+            --no-default-features --features test-utils,proxy-cidr-monitor
+
       - name: Archive test
         run: >-
-          cargo nextest archive --archive-file tests.tar.zst
+          cargo nextest archive --locked --archive-file tests.tar.zst
           --package easytier --package easytier-core --features full
 
       - uses: actions/upload-artifact@v5
@@ -219,7 +340,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    needs: [ pre_job, ci-scripts, check, pre-test, run-tests ]
+    needs: [ pre_job, ci-scripts, check, check-features, frontend-test, pre-test, run-tests ]
     if: ${{ always() }}
     steps:
       - name: Mark result as failed

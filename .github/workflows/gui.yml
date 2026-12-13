@@ -74,6 +74,9 @@ jobs:
     needs: pre_job
     if: needs.pre_job.outputs.should_skip != 'true' && needs.pre_job.outputs.full_build != 'true'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
 
@@ -86,9 +89,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: gui-check-x86_64-unknown-linux-gnu
-          cache-on-failure: "true"
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          shared-key: test-check
+          save-if: "false"
 
       - name: Check GUI
         run: cargo check --locked --all-targets --package easytier-gui --features custom-protocol
@@ -148,20 +150,24 @@ jobs:
       - name: Prepare build environment
         uses: ./.github/actions/prepare-build
         with:
-          target: ${{ matrix.TARGET }}
+          target: ${{ matrix.GUI_TARGET }}
           gui: true
           pnpm: true
-          pnpm-build-filter: easytier-gui...
+          pnpm-build-filter: tauri-plugin-vpnservice-api
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ contains(matrix.GUI_TARGET, 'apple-darwin') }}
         with:
-          # The prefix cache key, this can be changed to start a new cache manually.
-          # default: "v0-rust"
-          prefix-key: ""
           shared-key: gui-release-${{ matrix.GUI_TARGET }}
           cache-targets: "true"
           cache-on-failure: "true"
+          save-if: >-
+            ${{
+              github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'codex/v4-trunk') ||
+              github.ref == 'refs/heads/main' ||
+              github.ref == 'refs/heads/develop'
+            }}
 
       - name: copy correct DLLs
         if: ${{ contains(matrix.GUI_TARGET, 'windows') }}

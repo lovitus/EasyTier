@@ -30,6 +30,10 @@ permissions:
   actions: read
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.version }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -85,16 +89,30 @@ jobs:
           cd release_assets
           ls -l -R ./
           chmod -R 755 .
-          for x in `ls`; do
+          for x in *; do
+            [ -e "$x" ] || continue
+            case "$x" in
+              easytier-*|Easytier-Magisk) ;;
+              *)
+                echo "Skipping non-release artifact directory: $x"
+                continue
+                ;;
+            esac
             if [ "$x" = "Easytier-Magisk" ]; then
               # for Easytier-Magisk, make sure files are in the root of the zip
-              cd $x;
-              zip -r ../../zipped_assets/$x-${VERSION}.zip .;
-              cd ..;
+              (
+                cd "$x"
+                zip -r "../../zipped_assets/${x}-${VERSION}.zip" .
+              )
             else
-              zip -r ../zipped_assets/$x-${VERSION}.zip $x;
+              zip -r "../zipped_assets/${x}-${VERSION}.zip" "$x"
             fi
           done
+          (
+            cd ../zipped_assets
+            rm -f SHA256SUMS
+            sha256sum -- * > SHA256SUMS
+          )
 
       - name: Release
         uses: softprops/action-gh-release@v2

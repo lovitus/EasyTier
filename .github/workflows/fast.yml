@@ -3,8 +3,22 @@ name: EasyTier Fast
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: "Pipeline scope (auto routes by filters/changed paths; frontend/rust-targeted skip unrelated OS/language jobs)"
+        required: false
+        type: choice
+        default: auto
+        options:
+          - auto
+          - rust-targeted
+          - rust-linux
+          - frontend
+          - web-full
+          - macos-only
+          - workspace-ext
+          - all
       mode:
-        description: "Execution mode (fast-test runs Linux tests + Linux/macOS checks; check-only skips running tests)"
+        description: "Execution mode (fast-test runs checks + tests; check-only skips Rust test execution)"
         required: false
         type: choice
         default: fast-test
@@ -12,7 +26,20 @@ on:
           - fast-test
           - check-only
       test_filter:
-        description: "Optional nextest filter (substring like quic_hy2 or filterset like test(stealth_auto_mesh))"
+        description: "Optional Rust nextest filter (substring like quic_hy2 or filterset like test(stealth_auto_mesh))"
+        required: false
+        type: string
+        default: ""
+      rust_test_scope:
+        description: "Rust test target scope (core-lib = fast easytier+easytier-core --lib; all-targets adds bins/tests/proto/web)"
+        required: false
+        type: choice
+        default: core-lib
+        options:
+          - core-lib
+          - all-targets
+      frontend_filter:
+        description: "Optional frontend/GUI test filter (e.g. config-i18n, network-config, backend_compat)"
         required: false
         type: string
         default: ""
@@ -26,7 +53,7 @@ on:
           - full-debug
           - release-perf
       run_macos_tests:
-        description: "Execute portable unit tests natively on macOS in addition to clippy check"
+        description: "Execute portable unit tests natively on macOS in addition to cargo check"
         required: false
         type: boolean
         default: false
@@ -42,7 +69,7 @@ on:
       - "assets/**"
       - "LICENSE"
   pull_request:
-    branches: [ "develop", "main" ]
+    branches: [ "develop", "main", "codex/v4-trunk" ]
     types: [ opened, synchronize, reopened, converted_to_draft ]
 
 concurrency:
@@ -61,30 +88,441 @@ defaults:
     shell: bash
 
 jobs:
-  linux-check:
-    name: Fast Check (Linux & WASI)
+  changes:
+    name: Route Fast Scope
     runs-on: ubuntu-24.04
-    if: >-
-      github.event_name != 'pull_request' ||
-      (
-        github.event.pull_request.draft &&
-        (
-          github.event.pull_request.head.repo.full_name != github.repository ||
-          (
-            !startsWith(github.head_ref, 'codex/') &&
-            !startsWith(github.head_ref, 'feat/') &&
-            !startsWith(github.head_ref, 'fix/') &&
-            !startsWith(github.head_ref, 'perf/')
-          )
-        )
-      )
+    outputs:
+      intentional_skip: ${{ steps.route.outputs.intentional_skip }}
+      run_frontend: ${{ steps.route.outputs.run_frontend }}
+      run_web_full: ${{ steps.route.outputs.run_web_full }}
+      run_config_gen: ${{ steps.route.outputs.run_config_gen }}
+      run_linux_check: ${{ steps.route.outputs.run_linux_check }}
+      run_web_rust: ${{ steps.route.outputs.run_web_rust }}
+      run_workspace_ext: ${{ steps.route.outputs.run_workspace_ext }}
+      run_macos: ${{ steps.route.outputs.run_macos }}
+      run_targeted_test: ${{ steps.route.outputs.run_targeted_test }}
+      run_sharded_tests: ${{ steps.route.outputs.run_sharded_tests }}
+    steps:
+      - name: Check PR eligibility
+        id: pr_gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          eligible="true"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ "$PR_DRAFT" != "true" ]]; then
+              eligible="false"
+            elif [[ "$PR_HEAD_REPO" == "$THIS_REPO" ]] && [[ "$HEAD_REF" =~ ^(codex|feat|fix|perf)/ ]]; then
+              eligible="false"
+            fi
+          fi
+          echo "eligible=${eligible}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v5
+        if: ${{ steps.pr_gate.outputs.eligible == 'true' }}
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Compute job routing
+        id: route
+        env:
+          ELIGIBLE: ${{ steps.pr_gate.outputs.eligible }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          BASE_REF_VAL: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'codex/v4-trunk' }}
+          INPUT_SCOPE: ${{ inputs.scope }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_TEST_FILTER: ${{ inputs.test_filter }}
+          INPUT_FRONTEND_FILTER: ${{ inputs.frontend_filter }}
+          INPUT_RUN_MACOS_TESTS: ${{ inputs.run_macos_tests }}
+        run: |
+          set -euo pipefail
+          intentional_skip="false"
+          run_frontend="false"
+          run_web_full="false"
+          run_config_gen="false"
+          run_linux_check="false"
+          run_web_rust="false"
+          run_workspace_ext="false"
+          run_macos="false"
+          run_targeted_test="false"
+          run_sharded_tests="false"
+
+          emit_outputs() {
+            {
+              echo "intentional_skip=${intentional_skip}"
+              echo "run_frontend=${run_frontend}"
+              echo "run_web_full=${run_web_full}"
+              echo "run_config_gen=${run_config_gen}"
+              echo "run_linux_check=${run_linux_check}"
+              echo "run_web_rust=${run_web_rust}"
+              echo "run_workspace_ext=${run_workspace_ext}"
+              echo "run_macos=${run_macos}"
+              echo "run_targeted_test=${run_targeted_test}"
+              echo "run_sharded_tests=${run_sharded_tests}"
+            } >> "$GITHUB_OUTPUT"
+            echo "Routing summary: intentional_skip=${intentional_skip} frontend=${run_frontend} web_full=${run_web_full} config_gen=${run_config_gen} linux_check=${run_linux_check} web_rust=${run_web_rust} workspace_ext=${run_workspace_ext} macos=${run_macos} targeted_test=${run_targeted_test} sharded_tests=${run_sharded_tests}"
+          }
+
+          if [[ "$ELIGIBLE" != "true" ]]; then
+            intentional_skip="true"
+            emit_outputs
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_VAL" == "refs/heads/codex/current" && "$DEFAULT_BRANCH" != "codex/current" ]]; then
+            trunk_sha="$(git ls-remote --heads origin "refs/heads/${DEFAULT_BRANCH}" 2>/dev/null | awk '{print $1}' || true)"
+            if [[ -n "$trunk_sha" && "$trunk_sha" == "$GITHUB_SHA_VAL" ]]; then
+              echo "Skipping duplicate codex/current push because ${DEFAULT_BRANCH} is already at ${GITHUB_SHA_VAL}"
+              intentional_skip="true"
+              emit_outputs
+              exit 0
+            fi
+          fi
+
+          scope="${INPUT_SCOPE:-auto}"
+          mode="${INPUT_MODE:-fast-test}"
+          test_filter="${INPUT_TEST_FILTER:-}"
+          frontend_filter="${INPUT_FRONTEND_FILTER:-}"
+          run_macos_tests="${INPUT_RUN_MACOS_TESTS:-false}"
+
+          rust_changed="false"
+          frontend_changed="false"
+          config_gen_changed="false"
+          web_rust_changed="false"
+          ext_rust_changed="false"
+          diff_computed="false"
+
+          changed_files=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_REF_VAL" ]] && git rev-parse --verify "origin/${BASE_REF_VAL}" >/dev/null 2>&1; then
+            changed_files="$(git diff --name-only "origin/${BASE_REF_VAL}...HEAD")"
+            diff_computed="true"
+          elif [[ "$GITHUB_REF_VAL" != "refs/heads/${DEFAULT_BRANCH}" ]] && git rev-parse --verify "origin/${DEFAULT_BRANCH}" >/dev/null 2>&1; then
+            mb="$(git merge-base HEAD "origin/${DEFAULT_BRANCH}" 2>/dev/null || true)"
+            head_sha="$(git rev-parse HEAD)"
+            if [[ -n "$mb" && "$mb" != "$head_sha" ]]; then
+              changed_files="$(git diff --name-only "${mb}...HEAD")"
+              diff_computed="true"
+            fi
+          fi
+
+          if [[ "$diff_computed" != "true" && -n "$BEFORE_SHA" && ! "$BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            changed_files="$(git diff --name-only "${BEFORE_SHA}..HEAD")"
+            diff_computed="true"
+          fi
+
+          if [[ "$diff_computed" == "true" && -n "$changed_files" ]]; then
+            while IFS= read -r file; do
+              [[ -z "$file" ]] && continue
+              case "$file" in
+                *.md|docs/*|assets/*|LICENSE)
+                  ;;
+                package.json|pnpm-lock.yaml|pnpm-workspace.yaml|easytier-web/frontend-lib/*|easytier-web/frontend/*|easytier-gui/src/*|easytier-gui/locales/*|easytier-gui/public/*|easytier-gui/index.html|easytier-gui/package.json|easytier-gui/tsconfig*|easytier-gui/vite*|easytier-gui/eslint*|tauri-plugin-vpnservice/guest-js/*|tauri-plugin-vpnservice/package.json|tauri-plugin-vpnservice/rollup*|tauri-plugin-vpnservice/tsconfig*|.github/actions/prepare-pnpm/*)
+                  frontend_changed="true"
+                  ;;
+                easytier-web/config-generator/*)
+                  frontend_changed="true"
+                  config_gen_changed="true"
+                  rust_changed="true"
+                  ;;
+                easytier-proto/proto/*)
+                  frontend_changed="true"
+                  rust_changed="true"
+                  web_rust_changed="true"
+                  ;;
+                easytier-proto/*)
+                  rust_changed="true"
+                  web_rust_changed="true"
+                  ;;
+                easytier-web/src/*|easytier-web/Cargo.toml|easytier-web/build.rs|easytier-web/locales/*)
+                  rust_changed="true"
+                  web_rust_changed="true"
+                  ;;
+                easytier-gui/src-tauri/*|tauri-plugin-vpnservice/src/*|tauri-plugin-vpnservice/Cargo.toml|tauri-plugin-vpnservice/build.rs|easytier-contrib/*)
+                  rust_changed="true"
+                  ext_rust_changed="true"
+                  ;;
+                .github/workflows/fast.yml)
+                  rust_changed="true"
+                  frontend_changed="true"
+                  ;;
+                *)
+                  rust_changed="true"
+                  ;;
+              esac
+            done <<< "$changed_files"
+          fi
+
+          if [[ "$GITHUB_REF_VAL" == "refs/heads/${DEFAULT_BRANCH}" && "$EVENT_NAME" == "push" ]]; then
+            rust_changed="true"
+            frontend_changed="true"
+          fi
+
+          if [[ "$rust_changed" != "true" && "$frontend_changed" != "true" ]]; then
+            rust_changed="true"
+            if [[ "$GITHUB_REF_VAL" == "refs/heads/${DEFAULT_BRANCH}" ]]; then
+              frontend_changed="true"
+            fi
+          fi
+
+          case "$scope" in
+            auto)
+              if [[ "$EVENT_NAME" == "workflow_dispatch" && ( -n "$test_filter" || -n "$frontend_filter" ) ]]; then
+                if [[ -n "$test_filter" ]]; then
+                  if [[ "$mode" == "check-only" ]]; then
+                    run_linux_check="true"
+                  else
+                    run_targeted_test="true"
+                  fi
+                  if [[ "$run_macos_tests" == "true" ]]; then
+                    run_macos="true"
+                  fi
+                fi
+                if [[ -n "$frontend_filter" ]]; then
+                  run_frontend="true"
+                fi
+              else
+                if [[ "$frontend_changed" == "true" ]]; then
+                  run_frontend="true"
+                  run_config_gen="${config_gen_changed}"
+                fi
+                if [[ "$rust_changed" == "true" ]]; then
+                  run_linux_check="true"
+                  run_macos="true"
+                  run_web_rust="${web_rust_changed}"
+                  run_workspace_ext="${ext_rust_changed}"
+                  if [[ "$mode" != "check-only" ]]; then
+                    if [[ -n "$test_filter" ]]; then
+                      run_targeted_test="true"
+                    else
+                      run_sharded_tests="true"
+                    fi
+                  fi
+                elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$run_macos_tests" == "true" ]]; then
+                  run_macos="true"
+                fi
+              fi
+              ;;
+            rust-targeted)
+              if [[ "$mode" == "check-only" ]]; then
+                run_linux_check="true"
+              elif [[ -n "$test_filter" ]]; then
+                run_targeted_test="true"
+              else
+                run_sharded_tests="true"
+              fi
+              if [[ "$run_macos_tests" == "true" ]]; then
+                run_macos="true"
+              fi
+              ;;
+            rust-linux)
+              run_linux_check="true"
+              run_web_rust="${web_rust_changed}"
+              if [[ "$mode" != "check-only" ]]; then
+                if [[ -n "$test_filter" ]]; then
+                  run_targeted_test="true"
+                else
+                  run_sharded_tests="true"
+                fi
+              fi
+              ;;
+            frontend)
+              run_frontend="true"
+              run_config_gen="${config_gen_changed}"
+              ;;
+            web-full)
+              run_frontend="true"
+              run_web_full="true"
+              run_config_gen="true"
+              run_linux_check="true"
+              run_web_rust="true"
+              if [[ "$mode" != "check-only" && -n "$test_filter" ]]; then
+                run_targeted_test="true"
+              fi
+              ;;
+            macos-only)
+              run_macos="true"
+              ;;
+            workspace-ext)
+              run_linux_check="true"
+              run_web_rust="true"
+              run_workspace_ext="true"
+              if [[ "$mode" != "check-only" && -n "$test_filter" ]]; then
+                run_targeted_test="true"
+              fi
+              ;;
+            all)
+              run_frontend="true"
+              run_config_gen="${config_gen_changed}"
+              run_linux_check="true"
+              run_web_rust="true"
+              run_workspace_ext="true"
+              run_macos="true"
+              if [[ "$mode" != "check-only" ]]; then
+                if [[ -n "$test_filter" ]]; then
+                  run_targeted_test="true"
+                else
+                  run_sharded_tests="true"
+                fi
+              fi
+              ;;
+          esac
+
+          emit_outputs
+
+  frontend:
+    name: Fast Frontend & GUI
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: ${{ needs.changes.outputs.run_frontend == 'true' }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install mold linker
+      - name: Setup Rust wasm32 toolchain for config-generator
+        if: ${{ needs.changes.outputs.run_config_gen == 'true' || needs.changes.outputs.run_web_full == 'true' }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.95 --profile minimal --no-self-update --target wasm32-unknown-unknown
+          rustup default 1.95
+
+      - uses: taiki-e/install-action@v2
+        if: ${{ needs.changes.outputs.run_config_gen == 'true' || needs.changes.outputs.run_web_full == 'true' }}
+        with:
+          tool: wasm-pack
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: '35.1'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10
+          run_install: false
+
+      - name: Get pnpm store directory
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Restore pnpm cache
+        id: pnpm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: Linux-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            Linux-pnpm-store-
+
+      - name: Install workspace dependencies
+        run: pnpm -r install --frozen-lockfile
+
+      - name: Save pnpm cache on default branch
+        if: >-
+          steps.pnpm-cache.outputs.cache-hit != 'true' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'codex/v4-trunk')
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+
+      - name: Build tauri-plugin-vpnservice JS bindings
+        run: pnpm --dir tauri-plugin-vpnservice build
+
+      - name: Build config-generator WASM bundle
+        if: ${{ needs.changes.outputs.run_config_gen == 'true' || needs.changes.outputs.run_web_full == 'true' }}
+        run: pnpm --dir easytier-web/config-generator build
+
+      - name: Verify frontend-lib, easytier-gui, and web dashboard
+        env:
+          FRONTEND_FILTER: ${{ inputs.frontend_filter }}
+        run: |
+          set -euo pipefail
+          cat > easytier-gui/.vitest.ci.mjs <<'EOF'
+          import path from 'node:path'
+          import { fileURLToPath } from 'node:url'
+          const dir = path.dirname(fileURLToPath(import.meta.url))
+          export default {
+            resolve: {
+              alias: {
+                '~/': `${path.resolve(dir, 'src')}/`,
+              },
+            },
+            test: {
+              include: ['src/**/*.test.ts'],
+            },
+          }
+          EOF
+          trap 'rm -f easytier-gui/.vitest.ci.mjs' EXIT
+
+          if [[ -n "$FRONTEND_FILTER" ]]; then
+            pnpm --dir easytier-web/frontend-lib build
+            matched=0
+            if [[ "$FRONTEND_FILTER" == *"network-config"* ]]; then
+              node easytier-web/frontend-lib/scripts/test-network-config.mjs
+              matched=1
+            fi
+            fl_log="${RUNNER_TEMP}/vitest-frontend-lib.log"
+            gui_log="${RUNNER_TEMP}/vitest-gui.log"
+            pnpm --dir easytier-web/frontend-lib exec vitest run --config vitest.config.ts --passWithNoTests "$FRONTEND_FILTER" 2>&1 | tee "$fl_log"
+            if ! grep -q "No test files found" "$fl_log"; then
+              matched=1
+            fi
+            pnpm --dir easytier-gui exec vitest run --config .vitest.ci.mjs --passWithNoTests "$FRONTEND_FILTER" 2>&1 | tee "$gui_log"
+            if ! grep -q "No test files found" "$gui_log"; then
+              matched=1
+            fi
+            if [[ "$matched" -eq 0 ]]; then
+              echo "::error::frontend_filter '${FRONTEND_FILTER}' matched zero test suites"
+              exit 1
+            fi
+          else
+            pnpm --dir easytier-web/frontend-lib test
+            pnpm --dir easytier-gui exec vitest run --config .vitest.ci.mjs
+            rm -f easytier-gui/.vitest.ci.mjs
+            pnpm --dir easytier-gui exec vue-tsc --noEmit
+            pnpm --dir easytier-gui exec vite build
+            pnpm --dir easytier-web/frontend build
+          fi
+
+      - name: Run dashboard Playwright browser tests
+        if: ${{ needs.changes.outputs.run_web_full == 'true' }}
+        run: |
+          pnpm --dir easytier-web/frontend exec playwright install --with-deps chromium
+          pnpm --dir easytier-web/frontend test:browser
+
+  linux-check:
+    name: Fast Check (Linux & WASI)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: ${{ needs.changes.outputs.run_linux_check == 'true' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux build dependencies
+        env:
+          NEED_GUI_DEPS: ${{ needs.changes.outputs.run_workspace_ext }}
         run: |
           sudo apt-get update
-          sudo apt-get install -qqy mold
+          pkgs=(mold)
+          if [[ "$NEED_GUI_DEPS" == "true" ]]; then
+            pkgs+=(xdg-utils libappindicator3-dev libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev)
+          fi
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qqy "${pkgs[@]}"
 
       - name: Setup protoc
         uses: arduino/setup-protoc@v3
@@ -97,7 +535,9 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.95 --profile minimal --no-self-update \
-            --component rustfmt,clippy --target wasm32-wasip1
+            --component rustfmt,clippy \
+            --target wasm32-wasip1 \
+            --target wasm32-unknown-unknown
           rustup default 1.95
 
       - name: Configure build profile
@@ -125,7 +565,14 @@ jobs:
           cache-workspace-crates: "true"
           cache-on-failure: "true"
           cache-directories: ${{ runner.temp }}/easytier-ci-meta
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          save-if: >-
+            ${{
+              (inputs.build_profile == '' || inputs.build_profile == 'fast') &&
+              (
+                github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'codex/v4-trunk') ||
+                github.ref == 'refs/heads/codex/current'
+              )
+            }}
 
       - name: Restore verified workspace crate timestamps
         env:
@@ -177,10 +624,43 @@ jobs:
             -p easytier-proto -p easytier-core -p easytier \
             --features full "${profile_args[@]}" -- -D warnings
 
-      - name: Check WASI
-        run: >-
-          cargo check --locked --package easytier-core --lib --target wasm32-wasip1
-          --features management-rpc,proxy-smoltcp-stack,ring-crypto,wasi-crypto-offload
+      - name: Check WASI & browser WASM targets
+        run: |
+          cargo check --locked --package easytier-core --lib --target wasm32-wasip1 \
+            --features management-rpc,proxy-smoltcp-stack,ring-crypto,wasi-crypto-offload
+          cargo check --locked --package easytier-core --lib --target wasm32-wasip1 \
+            --no-default-features --features wasm-host-tunnel-outbound,aes-gcm,proxy-smoltcp-stack
+          cargo check --locked --package easytier-core --lib --target wasm32-unknown-unknown \
+            --no-default-features --features browser-config
+
+      - name: Check & test easytier-web (with embed)
+        if: ${{ needs.changes.outputs.run_web_rust == 'true' }}
+        run: |
+          mkdir -p easytier-web/frontend/dist
+          [[ -f easytier-web/frontend/dist/index.html ]] || printf '<!doctype html><div id="app"></div>\n' > easytier-web/frontend/dist/index.html
+          profile_args=()
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_args=(--profile release-test)
+          fi
+          cargo clippy --locked --all-targets -p easytier-web --features embed "${profile_args[@]}" -- -D warnings
+          cargo test --locked -p easytier-web --features embed "${profile_args[@]}"
+
+      - name: Check & test extended workspace crates
+        if: ${{ needs.changes.outputs.run_workspace_ext == 'true' }}
+        run: |
+          mkdir -p easytier-gui/dist
+          profile_args=()
+          if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
+            profile_args=(--profile release-test)
+          fi
+          cargo clippy --locked --all-targets \
+            -p easytier-ffi -p easytier-mini -p easytier-uptime -p easytier-ios -p easytier-android-jni -p easytier-ohrs -p easytier-gui \
+            --features easytier-gui/custom-protocol "${profile_args[@]}" -- -D warnings
+          cargo test --locked \
+            -p easytier-proto -p easytier-ffi -p easytier-mini -p easytier-uptime -p easytier-ios -p easytier-ohrs \
+            --lib --bins --tests "${profile_args[@]}" -- --test-threads=1
+          cargo test --locked -p easytier-core --test feature_profiles \
+            --no-default-features --features test-utils,proxy-cidr-monitor "${profile_args[@]}"
 
       - name: Record verified workspace crate hashes
         env:
@@ -223,20 +703,8 @@ jobs:
   macos:
     name: Fast Check (macOS)
     runs-on: macos-15-intel
-    if: >-
-      github.event_name != 'pull_request' ||
-      (
-        github.event.pull_request.draft &&
-        (
-          github.event.pull_request.head.repo.full_name != github.repository ||
-          (
-            !startsWith(github.head_ref, 'codex/') &&
-            !startsWith(github.head_ref, 'feat/') &&
-            !startsWith(github.head_ref, 'fix/') &&
-            !startsWith(github.head_ref, 'perf/')
-          )
-        )
-      )
+    needs: changes
+    if: ${{ needs.changes.outputs.run_macos == 'true' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -284,13 +752,22 @@ jobs:
           cache-workspace-crates: "true"
           cache-on-failure: "true"
           cache-directories: ${{ runner.temp }}/easytier-ci-meta
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          save-if: >-
+            ${{
+              (inputs.build_profile == '' || inputs.build_profile == 'fast') &&
+              !(github.event_name == 'workflow_dispatch' && inputs.run_macos_tests) &&
+              (
+                github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'codex/v4-trunk') ||
+                github.ref == 'refs/heads/codex/current'
+              )
+            }}
 
       - name: Restore verified workspace crate timestamps
         env:
           PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+          FFI_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**', 'easytier-contrib/easytier-ffi/**') }}
         run: |
           meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
           profile_dir="debug"
@@ -319,8 +796,12 @@ jobs:
             find easytier -exec touch -t 202001010000 {} +
             echo "Restored cached timestamp for easytier"
           fi
+          if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" && -f "$meta_dir/ffi.sha256" && "$(cat "$meta_dir/ffi.sha256")" == "$FFI_HASH" ]]; then
+            find easytier-contrib/easytier-ffi -exec touch -t 202001010000 {} +
+            echo "Restored cached timestamp for easytier-ffi"
+          fi
 
-      - name: Check (macOS native)
+      - name: Check (macOS native & macos-ne)
         run: |
           profile_args=()
           if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
@@ -329,6 +810,9 @@ jobs:
           cargo check --locked --lib --bins --tests \
             -p easytier-proto -p easytier-core -p easytier \
             "${profile_args[@]}"
+          cargo check --locked --lib \
+            -p easytier -p easytier-ffi \
+            --features macos-ne "${profile_args[@]}"
 
       - name: Run portable unit tests (macOS native)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_tests }}
@@ -363,6 +847,7 @@ jobs:
           PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
           HOST_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**') }}
+          FFI_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**', 'easytier/**', 'easytier-contrib/easytier-ffi/**') }}
         run: |
           meta_dir="${RUNNER_TEMP}/easytier-ci-meta"
           profile_dir="debug"
@@ -394,15 +879,14 @@ jobs:
           printf '%s' "$CORE_HASH" > "$meta_dir/core.sha256"
           if [[ "${RESOLVED_PROFILE:-fast}" != "release-perf" ]]; then
             printf '%s' "$HOST_HASH" > "$meta_dir/host.sha256"
+            printf '%s' "$FFI_HASH" > "$meta_dir/ffi.sha256"
           fi
 
   linux-targeted-test:
     name: Targeted Test (Linux)
     runs-on: ubuntu-24.04
-    if: >-
-      github.event_name == 'workflow_dispatch' &&
-      inputs.mode != 'check-only' &&
-      inputs.test_filter != ''
+    needs: changes
+    if: ${{ needs.changes.outputs.run_targeted_test == 'true' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -464,7 +948,15 @@ jobs:
           cache-workspace-crates: "true"
           cache-on-failure: "true"
           cache-directories: ${{ runner.temp }}/easytier-ci-meta
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          save-if: >-
+            ${{
+              (inputs.build_profile == '' || inputs.build_profile == 'fast') &&
+              (inputs.rust_test_scope == '' || inputs.rust_test_scope == 'core-lib') &&
+              (
+                github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'codex/v4-trunk') ||
+                github.ref == 'refs/heads/codex/current'
+              )
+            }}
 
       - name: Restore verified workspace crate timestamps
         env:
@@ -499,15 +991,27 @@ jobs:
           fi
 
       - name: Build test binaries (unprivileged)
+        env:
+          RUST_TEST_SCOPE: ${{ inputs.rust_test_scope }}
         run: |
           profile_args=()
           if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
             profile_args=(--profile release-test)
           fi
-          cargo test --no-run --locked \
-            -p easytier -p easytier-core --lib --features full "${profile_args[@]}"
+          if [[ "${RUST_TEST_SCOPE:-core-lib}" == "all-targets" ]]; then
+            mkdir -p easytier-web/frontend/dist
+            [[ -f easytier-web/frontend/dist/index.html ]] || printf '<!doctype html><div id="app"></div>\n' > easytier-web/frontend/dist/index.html
+            cargo test --no-run --locked \
+              -p easytier-proto -p easytier-core -p easytier -p easytier-web \
+              --lib --bins --tests \
+              --features easytier/full,easytier-proto/full,easytier-web/embed "${profile_args[@]}"
+          else
+            cargo test --no-run --locked \
+              -p easytier -p easytier-core --lib --features full "${profile_args[@]}"
+          fi
 
       - name: Record verified workspace crate hashes
+        if: ${{ inputs.rust_test_scope == '' || inputs.rust_test_scope == 'core-lib' }}
         env:
           PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
@@ -524,6 +1028,7 @@ jobs:
       - name: Run targeted tests
         env:
           TEST_FILTER: ${{ inputs.test_filter }}
+          RUST_TEST_SCOPE: ${{ inputs.rust_test_scope }}
         run: |
           nextest_profile_args=()
           if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
@@ -535,10 +1040,19 @@ jobs:
             filter_args=("$TEST_FILTER")
           fi
           sudo prlimit --pid $$ --nofile=1048576:1048576
-          sudo -E env "PATH=$PATH" EASYTIER_LINUX_BPF_INTEGRATION=required \
-            cargo nextest run --locked \
-            -p easytier -p easytier-core --lib --features full \
-            --profile ci --no-fail-fast "${nextest_profile_args[@]}" "${filter_args[@]}"
+          if [[ "${RUST_TEST_SCOPE:-core-lib}" == "all-targets" ]]; then
+            sudo -E env "PATH=$PATH" EASYTIER_LINUX_BPF_INTEGRATION=required \
+              cargo nextest run --locked \
+              -p easytier-proto -p easytier-core -p easytier -p easytier-web \
+              --lib --bins --tests \
+              --features easytier/full,easytier-proto/full,easytier-web/embed \
+              --profile ci --no-fail-fast "${nextest_profile_args[@]}" "${filter_args[@]}"
+          else
+            sudo -E env "PATH=$PATH" EASYTIER_LINUX_BPF_INTEGRATION=required \
+              cargo nextest run --locked \
+              -p easytier -p easytier-core --lib --features full \
+              --profile ci --no-fail-fast "${nextest_profile_args[@]}" "${filter_args[@]}"
+          fi
 
       - name: Restore target ownership for cache save
         if: ${{ always() }}
@@ -550,26 +1064,8 @@ jobs:
   linux-build-tests:
     name: Build Fast Tests (Linux)
     runs-on: ubuntu-24.04
-    if: >-
-      (
-        github.event_name != 'pull_request' ||
-        (
-          github.event.pull_request.draft &&
-          (
-            github.event.pull_request.head.repo.full_name != github.repository ||
-            (
-              !startsWith(github.head_ref, 'codex/') &&
-              !startsWith(github.head_ref, 'feat/') &&
-              !startsWith(github.head_ref, 'fix/') &&
-              !startsWith(github.head_ref, 'perf/')
-            )
-          )
-        )
-      ) &&
-      (
-        github.event_name != 'workflow_dispatch' ||
-        (inputs.mode != 'check-only' && inputs.test_filter == '')
-      )
+    needs: changes
+    if: ${{ needs.changes.outputs.run_sharded_tests == 'true' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -618,7 +1114,15 @@ jobs:
           cache-workspace-crates: "true"
           cache-on-failure: "true"
           cache-directories: ${{ runner.temp }}/easytier-ci-meta
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          save-if: >-
+            ${{
+              (inputs.build_profile == '' || inputs.build_profile == 'fast') &&
+              (inputs.rust_test_scope == '' || inputs.rust_test_scope == 'core-lib') &&
+              (
+                github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'codex/v4-trunk') ||
+                github.ref == 'refs/heads/codex/current'
+              )
+            }}
 
       - name: Restore verified workspace crate timestamps
         env:
@@ -653,16 +1157,28 @@ jobs:
           fi
 
       - name: Archive tests
+        env:
+          RUST_TEST_SCOPE: ${{ inputs.rust_test_scope }}
         run: |
           nextest_profile_args=()
           if [[ "${RESOLVED_PROFILE:-fast}" == "release-perf" ]]; then
             nextest_profile_args=(--cargo-profile release-test)
           fi
-          cargo nextest archive --archive-file tests.tar.zst --locked \
-            --package easytier --package easytier-core --lib \
-            --features full "${nextest_profile_args[@]}"
+          if [[ "${RUST_TEST_SCOPE:-core-lib}" == "all-targets" ]]; then
+            mkdir -p easytier-web/frontend/dist
+            [[ -f easytier-web/frontend/dist/index.html ]] || printf '<!doctype html><div id="app"></div>\n' > easytier-web/frontend/dist/index.html
+            cargo nextest archive --archive-file tests.tar.zst --locked \
+              --package easytier-proto --package easytier-core --package easytier --package easytier-web \
+              --lib --bins --tests \
+              --features easytier/full,easytier-proto/full,easytier-web/embed "${nextest_profile_args[@]}"
+          else
+            cargo nextest archive --archive-file tests.tar.zst --locked \
+              --package easytier --package easytier-core --lib \
+              --features full "${nextest_profile_args[@]}"
+          fi
 
       - name: Record verified workspace crate hashes
+        if: ${{ inputs.rust_test_scope == '' || inputs.rust_test_scope == 'core-lib' }}
         env:
           PROTO_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**') }}
           CORE_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain.toml', 'easytier-proto/**', 'easytier-core/**') }}
@@ -728,9 +1244,21 @@ jobs:
   fast-result:
     name: Fast CI Result
     runs-on: ubuntu-latest
-    needs: [ linux-check, macos, linux-targeted-test, linux-build-tests, linux-run-tests ]
+    needs: [ changes, frontend, linux-check, macos, linux-targeted-test, linux-build-tests, linux-run-tests ]
     if: ${{ always() }}
     steps:
       - name: Mark result as failed
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
+
+      - name: Guard against vacuous all-skipped run
+        if: >-
+          needs.changes.outputs.intentional_skip != 'true' &&
+          needs.frontend.result != 'success' &&
+          needs.linux-check.result != 'success' &&
+          needs.macos.result != 'success' &&
+          needs.linux-targeted-test.result != 'success' &&
+          needs.linux-run-tests.result != 'success'
+        run: |
+          echo "::error::No verification jobs executed successfully in non-skipped Fast CI run"
+          exit 1
