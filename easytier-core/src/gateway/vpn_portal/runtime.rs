@@ -1672,7 +1672,7 @@ mod tests {
             "alice".to_owned(),
             Arc::new(Mutex::new(())),
         )])));
-        let (to_runtime, from_client) = mpsc::channel(1024);
+        let (to_runtime, from_client) = mpsc::channel(4096);
         let (to_client, mut from_runtime) = mpsc::channel(1);
         let (_endpoint_sender, endpoint) = tokio::sync::watch::channel("portal://alice".to_owned());
         let session = PortalSession {

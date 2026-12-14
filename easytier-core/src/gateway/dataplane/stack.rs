@@ -12,11 +12,15 @@ use tokio::{
 };
 
 use crate::{
-    config::PeerId,
-    foundation::task::reap_joinset_background,
-    gateway::smoltcp::{
-        BufferSize, DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE, Net, NetConfig, channel_device,
+    config::{
+        MemoryTier, PeerId,
+        memory_tier::{
+            dataplane_channel_cap, smoltcp_max_tcp_sockets, smoltcp_tcp_buffer_size,
+            smoltcp_udp_buffer_size, smoltcp_udp_meta_size,
+        },
     },
+    foundation::task::reap_joinset_background,
+    gateway::smoltcp::{BufferSize, Net, NetConfig, channel_device},
     packet::{PAYLOAD_OFFSET_FOR_NIC_PACKET, PacketType, ZCPacket, ZCPacketType},
     peers::peer_manager::PeerManagerCore,
 };
@@ -48,19 +52,52 @@ pub(super) struct SmoltcpPlane {
 }
 
 impl SmoltcpPlane {
+    #[allow(dead_code)]
     pub(super) fn new(
         ipv4_addr: cidr::Ipv4Inet,
         peer_manager: Weak<PeerManagerCore>,
         packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
     ) -> Self {
-        Self::new_with_mtu(ipv4_addr, peer_manager, packet_recv, DEFAULT_DATAPLANE_MTU)
+        Self::new_with_tier(ipv4_addr, peer_manager, packet_recv, MemoryTier::default())
     }
 
+    pub(super) fn new_with_tier(
+        ipv4_addr: cidr::Ipv4Inet,
+        peer_manager: Weak<PeerManagerCore>,
+        packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
+        tier: MemoryTier,
+    ) -> Self {
+        Self::new_with_mtu_and_tier(
+            ipv4_addr,
+            peer_manager,
+            packet_recv,
+            DEFAULT_DATAPLANE_MTU,
+            tier,
+        )
+    }
+
+    #[allow(dead_code)]
     pub(super) fn new_with_mtu(
         ipv4_addr: cidr::Ipv4Inet,
         peer_manager: Weak<PeerManagerCore>,
         packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
         mtu: usize,
+    ) -> Self {
+        Self::new_with_mtu_and_tier(
+            ipv4_addr,
+            peer_manager,
+            packet_recv,
+            mtu,
+            MemoryTier::default(),
+        )
+    }
+
+    pub(super) fn new_with_mtu_and_tier(
+        ipv4_addr: cidr::Ipv4Inet,
+        peer_manager: Weak<PeerManagerCore>,
+        packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
+        mtu: usize,
+        tier: MemoryTier,
     ) -> Self {
         let mtu = clamp_dataplane_mtu(mtu);
         let mut forward_tasks = JoinSet::new();
@@ -68,7 +105,10 @@ impl SmoltcpPlane {
         capabilities.max_transmission_unit = mtu;
         capabilities.medium = smoltcp::phy::Medium::Ip;
         let (device, stack_sink, mut stack_stream) =
-            channel_device::ChannelDevice::new(capabilities);
+            channel_device::ChannelDevice::new_with_capacity(
+                capabilities,
+                dataplane_channel_cap(tier),
+            );
 
         forward_tasks.spawn(async move {
             let mut packet_recv = packet_recv.lock().await;
@@ -80,8 +120,18 @@ impl SmoltcpPlane {
             {
                 for packet in batch.drain(..) {
                     tracing::trace!(?packet, "deliver peer packet to smoltcp");
-                    if let Err(error) = stack_sink.send(Ok(packet.payload_bytes())).await {
-                        tracing::error!(?error, "deliver peer packet to smoltcp failed");
+                    match stack_sink.try_send(Ok(packet.payload_bytes())) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(item)) => {
+                            if let Err(error) = stack_sink.send(item).await {
+                                tracing::error!(?error, "deliver peer packet to smoltcp failed");
+                                return;
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            tracing::debug!("deliver peer packet to smoltcp channel closed");
+                            return;
+                        }
                     }
                 }
             }
@@ -99,9 +149,18 @@ impl SmoltcpPlane {
                     tracing::debug!("smoltcp-to-peer bridge lost PeerManager");
                     return;
                 };
+                async fn send_by_ip(
+                    pm: &PeerManagerCore,
+                    packet: ZCPacket,
+                    dst: Ipv4Addr,
+                ) -> Result<(), crate::peers::error::Error> {
+                    pm.send_msg_by_ip(packet, IpAddr::V4(dst), false).await
+                }
+
                 let my_peer_id = peer_manager.my_peer_id();
                 let latency_first = peer_manager.flags().latency_first;
                 let mut cached_route: Option<(Ipv4Addr, PeerId, bool)> = None;
+                let mut pipelined_sends = Vec::with_capacity(batch.len());
 
                 for data in batch.drain(..) {
                     let mut packet = ZCPacket::new_from_buf(data, ZCPacketType::NIC);
@@ -115,12 +174,11 @@ impl SmoltcpPlane {
                             .is_ok_and(|udp| udp.dst_port() == 53);
 
                     if is_dns_udp {
-                        if let Err(error) = peer_manager
-                            .send_msg_by_ip(packet, IpAddr::V4(destination), false)
-                            .await
-                        {
-                            tracing::error!(?error, "deliver smoltcp packet to peer failed");
-                        }
+                        pipelined_sends.push(futures::future::Either::Left(send_by_ip(
+                            &peer_manager,
+                            packet,
+                            destination,
+                        )));
                         continue;
                     }
 
@@ -136,15 +194,11 @@ impl SmoltcpPlane {
                                 cached_route = Some((destination, peer_id, is_exit_node));
                                 (peer_id, is_exit_node)
                             } else {
-                                if let Err(error) = peer_manager
-                                    .send_msg_by_ip(packet, IpAddr::V4(destination), false)
-                                    .await
-                                {
-                                    tracing::error!(
-                                        ?error,
-                                        "deliver smoltcp packet to peer failed"
-                                    );
-                                }
+                                pipelined_sends.push(futures::future::Either::Left(send_by_ip(
+                                    &peer_manager,
+                                    packet,
+                                    destination,
+                                )));
                                 continue;
                             }
                         }
@@ -168,10 +222,14 @@ impl SmoltcpPlane {
                     ) {
                         continue;
                     }
-                    if let Err(error) = peer_manager
-                        .send_msg_for_proxy(packet, target_peer_id)
-                        .await
-                    {
+                    let pm = &peer_manager;
+                    pipelined_sends.push(futures::future::Either::Right(async move {
+                        pm.send_msg_for_proxy(packet, target_peer_id).await
+                    }));
+                }
+
+                for result in futures::future::join_all(pipelined_sends).await {
+                    if let Err(error) = result {
                         tracing::error!(?error, "deliver smoltcp packet to peer failed");
                     }
                 }
@@ -182,6 +240,9 @@ impl SmoltcpPlane {
         // A fixed seed replays IP IDs after the last consumer closes and the
         // stack is recreated, potentially reusing a remote shallow-cache route.
         let interface_config = Self::interface_config(rand::random());
+        let tcp_buf_size = smoltcp_tcp_buffer_size(tier);
+        let udp_buf_size = smoltcp_udp_buffer_size(tier);
+        let udp_meta_size = smoltcp_udp_meta_size(tier);
         let net = Net::new(
             device,
             NetConfig::new(
@@ -197,12 +258,13 @@ impl SmoltcpPlane {
                         .expect("validated IPv4 address"),
                 ],
                 Some(BufferSize {
-                    tcp_rx_size: DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE,
-                    tcp_tx_size: DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE,
-                    udp_rx_size: 1024 * 256,
-                    udp_tx_size: 1024 * 256,
-                    udp_rx_meta_size: 256,
-                    udp_tx_meta_size: 256,
+                    tcp_rx_size: tcp_buf_size,
+                    tcp_tx_size: tcp_buf_size,
+                    max_tcp_sockets: smoltcp_max_tcp_sockets(tier),
+                    udp_rx_size: udp_buf_size,
+                    udp_tx_size: udp_buf_size,
+                    udp_rx_meta_size: udp_meta_size,
+                    udp_tx_meta_size: udp_meta_size,
                 }),
             )
             .with_tx_headroom(PAYLOAD_OFFSET_FOR_NIC_PACKET),

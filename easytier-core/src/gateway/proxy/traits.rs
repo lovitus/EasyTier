@@ -23,6 +23,9 @@ pub(crate) struct ProxyRuntimeSnapshot {
 pub(crate) trait ProxyRuntimeInfo: Send + Sync {
     fn proxy_runtime_snapshot(&self) -> ProxyRuntimeSnapshot;
     fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool;
+    fn memory_tier(&self) -> crate::config::MemoryTier {
+        crate::config::MemoryTier::default()
+    }
 }
 
 pub(crate) trait WrappedTcpDestinationRuntime: Send + Sync {

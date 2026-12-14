@@ -1,6 +1,6 @@
 use std::{
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,6 +22,9 @@ type Blake2b256 = Blake2b<U32>;
 /// Rotate cached ephemeral self-signed P-256 certificates every 30 days (well within their 90-day
 /// X.509 validity window) so long-running daemons never serve an expired leaf certificate.
 pub const EPHEMERAL_CERT_ROTATION_INTERVAL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Minimum wall-clock interval between consecutive `stat()` polls for configured PEM cert/key
+/// files so bursts of TLS handshakes do not issue `std::fs::metadata` on every connection.
+pub const PEM_STAT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const EPHEMERAL_NOT_BEFORE_MIN_BACKDATE_SECS: u64 = 2 * 60 * 60;
 const EPHEMERAL_NOT_BEFORE_MAX_BACKDATE_SECS: u64 = 48 * 60 * 60;
 const EPHEMERAL_VALIDITY_SECS: u64 = 90 * 24 * 60 * 60;
@@ -312,20 +315,25 @@ pub struct CachedServerTlsConfig {
     key_path: String,
     alpn_protocols: Vec<Vec<u8>>,
     loaded_at: Instant,
+    last_checked: Instant,
     pem_stamp: Option<PemMtimeStamp>,
     config: Arc<rustls::ServerConfig>,
 }
 
 #[derive(Default)]
 pub struct ServerTlsConfigCache {
-    inner: Mutex<Option<CachedServerTlsConfig>>,
+    inner: OnceLock<Arc<Mutex<Option<CachedServerTlsConfig>>>>,
 }
 
 impl ServerTlsConfigCache {
     pub const fn new() -> Self {
         Self {
-            inner: Mutex::new(None),
+            inner: OnceLock::new(),
         }
+    }
+
+    fn state(&self) -> &Arc<Mutex<Option<CachedServerTlsConfig>>> {
+        self.inner.get_or_init(|| Arc::new(Mutex::new(None)))
     }
 
     pub fn get_or_reload(
@@ -354,6 +362,88 @@ impl ServerTlsConfigCache {
         now: Instant,
         rotation_interval: Duration,
     ) -> anyhow::Result<(Arc<rustls::ServerConfig>, bool)> {
+        Self::get_or_reload_in_state(
+            self.state(),
+            effective_sni,
+            cert_path,
+            key_path,
+            alpn_protocols,
+            now,
+            rotation_interval,
+        )
+    }
+
+    pub(crate) async fn get_or_reload_async(
+        &self,
+        effective_sni: &str,
+        cert_path: &str,
+        key_path: &str,
+        alpn_protocols: &[Vec<u8>],
+    ) -> anyhow::Result<(Arc<rustls::ServerConfig>, bool)> {
+        let trimmed_cert = cert_path.trim();
+        let trimmed_key = key_path.trim();
+        let now = Instant::now();
+
+        // Fast-path in-memory hit for both ephemeral certificates (30d rotation) and configured
+        // PEM files within the 5s stat TTL (zero blocking I/O, zero spawn_blocking overhead).
+        if (trimmed_cert.is_empty() && trimmed_key.is_empty())
+            || (!trimmed_cert.is_empty() && !trimmed_key.is_empty())
+        {
+            let guard = self.state().lock();
+            if let Some(cached) = guard.as_ref()
+                && cached.sni == effective_sni
+                && cached.cert_path == trimmed_cert
+                && cached.key_path == trimmed_key
+                && cached.alpn_protocols == alpn_protocols
+            {
+                let fresh = if trimmed_cert.is_empty() {
+                    cached.pem_stamp.is_none()
+                        && now
+                            .checked_duration_since(cached.loaded_at)
+                            .unwrap_or_default()
+                            < EPHEMERAL_CERT_ROTATION_INTERVAL
+                } else {
+                    cached.pem_stamp.is_some()
+                        && now
+                            .checked_duration_since(cached.last_checked)
+                            .unwrap_or_default()
+                            < PEM_STAT_POLL_INTERVAL
+                };
+                if fresh {
+                    return Ok((cached.config.clone(), false));
+                }
+            }
+        }
+
+        let state = self.state().clone();
+        let sni = effective_sni.to_owned();
+        let cert = cert_path.to_owned();
+        let key = key_path.to_owned();
+        let alpn = alpn_protocols.to_vec();
+        tokio::task::spawn_blocking(move || {
+            Self::get_or_reload_in_state(
+                &state,
+                &sni,
+                &cert,
+                &key,
+                &alpn,
+                Instant::now(),
+                EPHEMERAL_CERT_ROTATION_INTERVAL,
+            )
+        })
+        .await
+        .context("stealth TLS config reload task panicked")?
+    }
+
+    fn get_or_reload_in_state(
+        state: &Mutex<Option<CachedServerTlsConfig>>,
+        effective_sni: &str,
+        cert_path: &str,
+        key_path: &str,
+        alpn_protocols: &[Vec<u8>],
+        now: Instant,
+        rotation_interval: Duration,
+    ) -> anyhow::Result<(Arc<rustls::ServerConfig>, bool)> {
         let trimmed_cert = cert_path.trim();
         let trimmed_key = key_path.trim();
         let (cert_opt, key_opt) = match (trimmed_cert.is_empty(), trimmed_key.is_empty()) {
@@ -366,13 +456,43 @@ impl ServerTlsConfigCache {
             }
         };
 
+        // Fast-path cache check before touching the filesystem (`std::fs::metadata`):
+        // - Ephemeral certs stay valid until `rotation_interval` (30d).
+        // - Configured PEM certs throttle `stat()` checks to `PEM_STAT_POLL_INTERVAL` (>= 5s).
+        {
+            let guard = state.lock();
+            if let Some(cached) = guard.as_ref()
+                && cached.sni == effective_sni
+                && cached.cert_path == trimmed_cert
+                && cached.key_path == trimmed_key
+                && cached.alpn_protocols == alpn_protocols
+            {
+                let fresh = match (cert_opt, key_opt, cached.pem_stamp) {
+                    (None, None, None) => {
+                        now.checked_duration_since(cached.loaded_at)
+                            .unwrap_or_default()
+                            < rotation_interval
+                    }
+                    (Some(_), Some(_), Some(_)) => {
+                        now.checked_duration_since(cached.last_checked)
+                            .unwrap_or_default()
+                            < PEM_STAT_POLL_INTERVAL
+                    }
+                    _ => false,
+                };
+                if fresh {
+                    return Ok((cached.config.clone(), false));
+                }
+            }
+        }
+
         let current_pem_stamp = match (cert_opt, key_opt) {
             (Some(c), Some(k)) => Some(read_pem_mtime_stamp(c, k)?),
             _ => None,
         };
 
-        let mut guard = self.inner.lock();
-        if let Some(cached) = guard.as_ref()
+        let mut guard = state.lock();
+        if let Some(cached) = guard.as_mut()
             && cached.sni == effective_sni
             && cached.cert_path == trimmed_cert
             && cached.key_path == trimmed_key
@@ -384,7 +504,10 @@ impl ServerTlsConfigCache {
                         .unwrap_or_default()
                         < rotation_interval
                 }
-                (Some(prev), Some(curr)) => prev == curr,
+                (Some(prev), Some(curr)) if prev == curr => {
+                    cached.last_checked = now;
+                    true
+                }
                 _ => false,
             };
             if fresh {
@@ -427,6 +550,7 @@ impl ServerTlsConfigCache {
             key_path: trimmed_key.to_owned(),
             alpn_protocols: alpn_protocols.to_vec(),
             loaded_at: now,
+            last_checked: now,
             pem_stamp: current_pem_stamp,
             config: built.clone(),
         });
@@ -598,13 +722,28 @@ mod tests {
         let cert_path_str = cert_file.path().display().to_string();
         let key_path_str = key_file.path().display().to_string();
 
+        let t_pem = Instant::now();
         let (pem_cfg_1, pem_rebuilt_1) = cache
-            .get_or_reload("acme.example.net", &cert_path_str, &key_path_str, &alpn)
+            .get_or_reload_at(
+                "acme.example.net",
+                &cert_path_str,
+                &key_path_str,
+                &alpn,
+                t_pem,
+                EPHEMERAL_CERT_ROTATION_INTERVAL,
+            )
             .unwrap();
         assert!(pem_rebuilt_1);
 
         let (pem_cfg_same, pem_rebuilt_same) = cache
-            .get_or_reload("acme.example.net", &cert_path_str, &key_path_str, &alpn)
+            .get_or_reload_at(
+                "acme.example.net",
+                &cert_path_str,
+                &key_path_str,
+                &alpn,
+                t_pem + Duration::from_secs(1),
+                EPHEMERAL_CERT_ROTATION_INTERVAL,
+            )
             .unwrap();
         assert!(!pem_rebuilt_same);
         assert!(Arc::ptr_eq(&pem_cfg_1, &pem_cfg_same));
@@ -628,12 +767,34 @@ mod tests {
             .open(key_file.path())
             .and_then(|f| f.set_modified(bumped));
 
+        // Within the 5s stat TTL, disk is NOT polled yet (avoids per-connection fs::metadata).
+        let (pem_cfg_throttled, pem_rebuilt_throttled) = cache
+            .get_or_reload_at(
+                "acme.example.net",
+                &cert_path_str,
+                &key_path_str,
+                &alpn,
+                t_pem + Duration::from_secs(2),
+                EPHEMERAL_CERT_ROTATION_INTERVAL,
+            )
+            .unwrap();
+        assert!(!pem_rebuilt_throttled);
+        assert!(Arc::ptr_eq(&pem_cfg_1, &pem_cfg_throttled));
+
+        // Once the >= 5s stat TTL expires, PEM cert renewal on disk triggers hot-reload.
         let (pem_cfg_2, pem_rebuilt_2) = cache
-            .get_or_reload("acme.example.net", &cert_path_str, &key_path_str, &alpn)
+            .get_or_reload_at(
+                "acme.example.net",
+                &cert_path_str,
+                &key_path_str,
+                &alpn,
+                t_pem + PEM_STAT_POLL_INTERVAL + Duration::from_millis(1),
+                EPHEMERAL_CERT_ROTATION_INTERVAL,
+            )
             .unwrap();
         assert!(
             pem_rebuilt_2,
-            "PEM cert renewal on disk must trigger hot-reload"
+            "PEM cert renewal on disk must trigger hot-reload once stat TTL expires"
         );
         assert!(!Arc::ptr_eq(&pem_cfg_1, &pem_cfg_2));
     }

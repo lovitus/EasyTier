@@ -264,6 +264,7 @@ windows = { workspace = true, features = [
     "Win32_System_Variant",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -310,6 +311,9 @@ serial_test = "4.0.1"
 rstest = "0.27.0"
 maplit = "1.0.2"
 tempfile.workspace = true
+tokio = { workspace = true, features = [
+    "test-util",
+] }
 stun_codec.workspace = true
 bytecodec.workspace = true
 x25519-dalek = { workspace = true, features = ["static_secrets"] }

@@ -1137,9 +1137,10 @@ async fn stealth_fallback_never_dials_tcp_before_both_quic_hy2_and_tls_stealth_e
     assert_eq!(tls_at - started, STEALTH_HAPPY_EYEBALLS_DELAY);
     assert!(tcp_rx.try_recv().is_err());
 
-    // Advance past quic-hy2's 3s DIRECT_CONNECT_TIMEOUT (t = 3_100ms) while tls-stealth is still
-    // in flight until t = 3_400ms -> tcp:// MUST NOT dial until BOTH stealth schemes finish!
-    tokio::time::advance(Duration::from_millis(2_700)).await;
+    // Advance past quic-hy2's 10s DIRECT_STEALTH_CONNECT_TIMEOUT (t = 10_100ms) while
+    // tls-stealth is still in flight until t = 10_400ms -> tcp:// MUST NOT dial until BOTH
+    // stealth schemes finish!
+    tokio::time::advance(Duration::from_millis(9_700)).await;
     tokio::task::yield_now().await;
     assert!(
         tcp_rx.try_recv().is_err(),
@@ -1147,12 +1148,12 @@ async fn stealth_fallback_never_dials_tcp_before_both_quic_hy2_and_tls_stealth_e
     );
     assert!(!task.is_finished());
 
-    // Once tls-stealth also times out at t = 3_400ms, Phase B dials tcp://11010 and connects.
+    // Once tls-stealth also times out at t = 10_400ms, Phase B dials tcp://11010 and connects.
     let (tcp_addr, tcp_at) = tcp_rx.recv().await.unwrap();
     assert_eq!(tcp_addr, SocketAddr::new(PUBLIC_IP.into(), 11010));
     assert_eq!(
         tcp_at - started,
-        STEALTH_HAPPY_EYEBALLS_DELAY + DIRECT_CONNECT_TIMEOUT
+        STEALTH_HAPPY_EYEBALLS_DELAY + DIRECT_STEALTH_CONNECT_TIMEOUT
     );
     task.await.unwrap().unwrap();
     assert!(data.peer_manager.has_directly_connected_conn(peer_id));
@@ -1180,14 +1181,14 @@ async fn stealth_phase_a_failure_blacklists_dead_stealth_candidates_for_60s_with
         ..Default::default()
     };
 
-    // 1. First dial stalls 3.4s across dead Phase-A :11014 UDP+TCP before falling back to :11010.
+    // 1. First dial stalls 10.4s across dead Phase-A :11014 UDP+TCP before falling back to :11010.
     let first_started = tokio::time::Instant::now();
     data.try_direct_connect_with_ip_list(peer_id, list.clone())
         .await
         .unwrap();
     assert_eq!(
         tokio::time::Instant::now() - first_started,
-        STEALTH_HAPPY_EYEBALLS_DELAY + DIRECT_CONNECT_TIMEOUT
+        STEALTH_HAPPY_EYEBALLS_DELAY + DIRECT_STEALTH_CONNECT_TIMEOUT
     );
     assert_eq!(ext_rx.try_recv().unwrap().0.scheme(), "quic-hy2");
     assert_eq!(

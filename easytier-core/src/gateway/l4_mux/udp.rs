@@ -400,6 +400,22 @@ impl<H: VirtualUdpSocketFactory + 'static> L4MuxUdpNatTable<H> {
                             wait_timeout = idle_timeout;
                             res
                         }
+                        Ok(Err(err))
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::Interrupted
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionRefused
+                            ) =>
+                        {
+                            tracing::debug!(
+                                ?err,
+                                ?key,
+                                "L4Mux UDP NAT transient receive error; keeping NAT entry"
+                            );
+                            continue;
+                        }
                         Ok(Err(err)) => {
                             tracing::debug!(?err, ?key, "L4Mux UDP NAT receive failed");
                             break;
@@ -438,7 +454,11 @@ impl<H: VirtualUdpSocketFactory + 'static> L4MuxUdpNatTable<H> {
                                 .send_l4_mux_packet(key.from_peer_id, is_exit_node, false, pkt)
                                 .await
                             {
-                                tracing::debug!(?err, ?key, "L4Mux UDP NAT reply send failed");
+                                tracing::debug!(
+                                    ?err,
+                                    ?key,
+                                    "L4Mux UDP NAT reply send failed; dropping datagram"
+                                );
                                 break;
                             }
                             udp_tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -1013,5 +1033,155 @@ mod tests {
         reasm.gc_expired();
         assert_eq!(reasm.inner.lock().entries.len(), 0);
         assert_eq!(reasm.inner.lock().total_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn udp_nat_entry_survives_transient_send_and_recv_errors() {
+        use crate::packet::ZCPacket;
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TransientErrorUdpSocket {
+            recv_step: AtomicUsize,
+            sent: Mutex<Vec<Vec<u8>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl VirtualUdpSocket for TransientErrorUdpSocket {
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok("127.0.0.1:41001".parse().unwrap())
+            }
+
+            async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+                self.sent.lock().push(data.to_vec());
+                Ok(data.len())
+            }
+
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                let step = self.recv_step.fetch_add(1, Ordering::Relaxed);
+                match step {
+                    0 => {
+                        buf[..6].copy_from_slice(b"first!");
+                        Ok((6, "198.51.100.10:53".parse().unwrap()))
+                    }
+                    1 => Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "icmp port unreachable",
+                    )),
+                    2 => {
+                        buf[..7].copy_from_slice(b"second!");
+                        Ok((7, "198.51.100.10:53".parse().unwrap()))
+                    }
+                    _ => std::future::pending().await,
+                }
+            }
+        }
+
+        struct FlakyHost {
+            binds: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl VirtualUdpSocketFactory for FlakyHost {
+            type Socket = TransientErrorUdpSocket;
+
+            async fn bind_udp(
+                &self,
+                _options: UdpBindOptions,
+            ) -> anyhow::Result<Arc<Self::Socket>> {
+                self.binds.fetch_add(1, Ordering::Relaxed);
+                Ok(Arc::new(TransientErrorUdpSocket {
+                    recv_step: AtomicUsize::new(0),
+                    sent: Mutex::new(Vec::new()),
+                }))
+            }
+        }
+
+        struct FlakyTransport {
+            attempts: AtomicUsize,
+            delivered: Mutex<Vec<Bytes>>,
+        }
+
+        #[async_trait::async_trait]
+        impl L4MuxTransport for FlakyTransport {
+            async fn send_l4_mux_packet(
+                &self,
+                _dst_peer_id: PeerId,
+                _is_exit_node: bool,
+                _reliable: bool,
+                packet: ZCPacket,
+            ) -> anyhow::Result<()> {
+                let idx = self.attempts.fetch_add(1, Ordering::Relaxed);
+                if idx == 0 {
+                    anyhow::bail!("simulated transient backpressure drop");
+                }
+                let frame = L4MuxUdpFrame::decode_slice(packet.payload()).unwrap();
+                self.delivered.lock().push(frame.payload);
+                Ok(())
+            }
+
+            fn try_send_l4_mux_packet(
+                &self,
+                _dst_peer_id: PeerId,
+                _is_exit_node: bool,
+                _packet: ZCPacket,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let host = Arc::new(FlakyHost {
+            binds: AtomicUsize::new(0),
+        });
+        let table = L4MuxUdpNatTable::new_with_limits(
+            host.clone(),
+            SocketContext::default(),
+            Arc::new(AtomicU64::new(0)),
+            4,
+            Duration::from_secs(5),
+        );
+        let transport = Arc::new(FlakyTransport {
+            attempts: AtomicUsize::new(0),
+            delivered: Mutex::new(Vec::new()),
+        });
+        let key = L4MuxUdpNatKey {
+            from_peer_id: 2,
+            initiator_epoch: 1,
+            assoc_id: 9,
+            src_port: 12345,
+            is_ipv6: false,
+        };
+        let dst: SocketAddr = "198.51.100.10:53".parse().unwrap();
+
+        table
+            .send_datagram(
+                key,
+                IpAddr::V4(Ipv4Addr::new(10, 144, 144, 1)),
+                dst,
+                dst,
+                false,
+                Bytes::from_static(b"req"),
+                transport.clone(),
+            )
+            .await
+            .unwrap();
+
+        time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !transport.delivered.lock().is_empty() {
+                    break;
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second reply must succeed after transient send/recv errors");
+
+        assert_eq!(
+            transport.delivered.lock().as_slice(),
+            &[Bytes::from_static(b"second!")]
+        );
+        assert_eq!(table.active_count(), 1);
+        assert_eq!(host.binds.load(Ordering::Relaxed), 1);
     }
 }

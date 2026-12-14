@@ -26,10 +26,12 @@ use crate::{common::netns::NetNS, tunnel::FromUrl};
 use self::netfilter::create_tun;
 use self::packet::MacAddr;
 
-use futures::Future;
+use futures::Stream as _;
 use tokio_util::task::AbortOnDropHandle;
 
 use dashmap::DashMap;
+
+const FAKE_TCP_MSS: usize = 1380;
 
 struct IpToIfNameCache {
     ip_to_ifname: DashMap<IpAddr, (String, Option<MacAddr>)>,
@@ -295,17 +297,11 @@ fn build_os_socket_reader_task(mut socket: TcpStream) -> AbortOnDropHandle<()> {
     }))
 }
 
-type FakeTcpReadFuture = Pin<Box<dyn Future<Output = Option<BytesMut>> + Send + Sync + 'static>>;
-
-enum FakeTcpReadState {
-    Buffered(BytesMut),
-    Receiving(FakeTcpReadFuture),
-    Closed,
-}
-
 pub(crate) struct FakeTcpSocket {
     socket: Arc<stack::Socket>,
-    read_state: FakeTcpReadState,
+    incoming: flume::r#async::RecvStream<'static, bytes::Bytes>,
+    read_buf: BytesMut,
+    read_closed: bool,
     transport_label: String,
     _lifetime_guard: Box<dyn Send + Sync>,
 }
@@ -315,9 +311,12 @@ impl FakeTcpSocket {
     where
         T: Send + Sync + 'static,
     {
+        let incoming = socket.incoming_stream();
         Self {
             socket: Arc::new(socket),
-            read_state: FakeTcpReadState::Buffered(BytesMut::new()),
+            incoming,
+            read_buf: BytesMut::new(),
+            read_closed: false,
             transport_label,
             _lifetime_guard: Box::new(lifetime_guard),
         }
@@ -331,36 +330,36 @@ impl AsyncRead for FakeTcpSocket {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
         loop {
-            let state = std::mem::replace(&mut this.read_state, FakeTcpReadState::Closed);
-            match state {
-                FakeTcpReadState::Buffered(mut buffer) if !buffer.is_empty() => {
-                    let length = buffer.len().min(output.remaining());
-                    output.put_slice(&buffer.split_to(length));
-                    this.read_state = FakeTcpReadState::Buffered(buffer);
+            if !this.read_buf.is_empty() {
+                let length = this.read_buf.len().min(output.remaining());
+                output.put_slice(&this.read_buf.split_to(length));
+                return Poll::Ready(Ok(()));
+            }
+            if this.read_closed || this.socket.state_is_idle() {
+                this.read_closed = true;
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut this.incoming).poll_next(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.read_closed = true;
                     return Poll::Ready(Ok(()));
                 }
-                FakeTcpReadState::Buffered(_) => {
-                    let socket = this.socket.clone();
-                    this.read_state = FakeTcpReadState::Receiving(Box::pin(async move {
-                        let mut buffer = BytesMut::new();
-                        socket.recv(&mut buffer).await.map(|_| buffer)
-                    }));
-                }
-                FakeTcpReadState::Receiving(mut receive) => match receive.as_mut().poll(context) {
-                    Poll::Ready(Some(buffer)) => {
-                        this.read_state = FakeTcpReadState::Buffered(buffer);
-                    }
-                    Poll::Ready(None) => {
-                        this.read_state = FakeTcpReadState::Closed;
+                Poll::Ready(Some(raw_buf)) => {
+                    if this
+                        .socket
+                        .process_established_packet(&raw_buf, &mut this.read_buf)
+                        .is_none()
+                    {
+                        this.read_closed = true;
                         return Poll::Ready(Ok(()));
                     }
-                    Poll::Pending => {
-                        this.read_state = FakeTcpReadState::Receiving(receive);
-                        return Poll::Pending;
-                    }
-                },
-                FakeTcpReadState::Closed => return Poll::Ready(Ok(())),
+                }
             }
         }
     }
@@ -372,16 +371,24 @@ impl AsyncWrite for FakeTcpSocket {
         _context: &mut TaskContext<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.socket.try_send(buffer).is_none() {
-            // Preserve FakeTCP's existing lossy send behavior. A temporary
-            // driver lock conflict is indistinguishable from a closed stack
-            // here, and the former must not tear down the peer connection.
-            tracing::trace!(
-                len = buffer.len(),
-                "FakeTCP socket dropped an outgoing frame"
-            );
+        if buffer.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        Poll::Ready(Ok(buffer.len()))
+        let chunk_len = buffer.len().min(FAKE_TCP_MSS);
+        match self.socket.try_send(&buffer[..chunk_len]) {
+            Ok(()) => Poll::Ready(Ok(chunk_len)),
+            Err(stack::FakeTcpTrySendError::WouldBlock) => {
+                tracing::debug!(
+                    len = chunk_len,
+                    "FakeTCP socket dropped outgoing segment on transient WouldBlock"
+                );
+                Poll::Ready(Ok(chunk_len))
+            }
+            Err(stack::FakeTcpTrySendError::Closed) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "FakeTCP socket closed",
+            ))),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -697,5 +704,94 @@ mod tests {
         })
         .await
         .expect("FakeTCP IPv6 socket ping-pong timed out");
+    }
+
+    #[tokio::test]
+    async fn faketcp_poll_write_segments_mss_handles_idle_and_wouldblock_without_seq_drift() {
+        use bytes::Bytes;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use tokio::io::AsyncWriteExt;
+
+        struct ScriptedSendTun {
+            sent: std::sync::Mutex<Vec<Bytes>>,
+            fail_would_block: AtomicBool,
+            rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Bytes>>,
+        }
+
+        #[async_trait::async_trait]
+        impl stack::Tun for ScriptedSendTun {
+            async fn recv(&self, packet: &mut BytesMut) -> Result<usize, io::Error> {
+                let Some(next) = self.rx.lock().await.recv().await else {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+                };
+                packet.extend_from_slice(&next);
+                Ok(next.len())
+            }
+
+            fn try_send(&self, packet: &Bytes) -> Result<(), io::Error> {
+                if self.fail_would_block.load(AtomicOrdering::Relaxed) {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "busy"));
+                }
+                self.sent.lock().unwrap().push(packet.clone());
+                Ok(())
+            }
+
+            fn driver_type(&self) -> &'static str {
+                "scripted"
+            }
+        }
+
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let tun = Arc::new(ScriptedSendTun {
+            sent: std::sync::Mutex::new(Vec::new()),
+            fail_would_block: AtomicBool::new(false),
+            rx: tokio::sync::Mutex::new(rx),
+        });
+        let stack = stack::Stack::new(tun.clone(), None);
+        let local: SocketAddr = "192.0.2.1:11013".parse().unwrap();
+        let remote: SocketAddr = "198.51.100.2:40000".parse().unwrap();
+        let raw_sock = stack
+            .try_alloc_established_socket(local, remote, stack::State::Established)
+            .unwrap();
+        let mut socket = FakeTcpSocket::new(raw_sock, "faketcp_test".to_owned(), stack);
+
+        // 1. Oversized write (> MSS) must be segmented into <= FAKE_TCP_MSS frames.
+        let payload = vec![0x42u8; FAKE_TCP_MSS * 2 + 123];
+        socket.write_all(&payload).await.unwrap();
+        {
+            let sent = tun.sent.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            let mut seqs = Vec::new();
+            let mut lens = Vec::new();
+            for pkt in sent.iter() {
+                let (_, _, _, tcp) = packet::parse_ip_packet(pkt).unwrap();
+                seqs.push(tcp.seq_number().0 as u32);
+                lens.push(tcp.payload().len());
+                assert!(tcp.payload().len() <= FAKE_TCP_MSS);
+            }
+            assert_eq!(lens, vec![FAKE_TCP_MSS, FAKE_TCP_MSS, 123]);
+            assert_eq!(
+                seqs,
+                vec![0, FAKE_TCP_MSS as u32, (FAKE_TCP_MSS * 2) as u32]
+            );
+        }
+
+        // 2. Transient WouldBlock does NOT return Err(WouldBlock) and does NOT advance seq.
+        tun.fail_would_block.store(true, AtomicOrdering::Relaxed);
+        socket.write_all(b"dropped").await.unwrap();
+        tun.fail_would_block.store(false, AtomicOrdering::Relaxed);
+        socket.write_all(b"after").await.unwrap();
+        {
+            let sent = tun.sent.lock().unwrap();
+            assert_eq!(sent.len(), 4);
+            let (_, _, _, tcp) = packet::parse_ip_packet(&sent[3]).unwrap();
+            assert_eq!(tcp.seq_number().0 as u32, payload.len() as u32);
+            assert_eq!(tcp.payload(), b"after");
+        }
+
+        // 3. Shutdown transitions to State::Idle; subsequent write returns BrokenPipe (no panic).
+        socket.shutdown().await.unwrap();
+        let err = socket.write_all(b"after-close").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

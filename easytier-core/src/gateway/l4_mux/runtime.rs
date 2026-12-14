@@ -20,7 +20,11 @@ use tokio::{
 };
 
 use crate::{
-    config::{PeerId, runtime::CoreRuntimeConfigStore},
+    config::{
+        MemoryTier, PeerId,
+        memory_tier::{l4_mux_initial_rx_window, l4_mux_udp_ingress_cap},
+        runtime::CoreRuntimeConfigStore,
+    },
     connectivity::protocol::protocol_uses_udp,
     foundation::{
         task::reap_joinset_background,
@@ -48,7 +52,7 @@ use super::{
         L4MuxSyn, L4MuxSynAck, L4MuxTargetAddr, L4MuxTcpFrame, L4MuxUdpFrame,
     },
     stream::{
-        L4_MUX_INITIAL_RX_WINDOW, L4MuxStream, L4MuxStreamHandle, L4MuxStreamIdentity,
+        L4MuxStream, L4MuxStreamConfig, L4MuxStreamHandle, L4MuxStreamIdentity,
         L4MuxStreamLifecycleSink, L4MuxTransport,
     },
     udp::{
@@ -62,7 +66,8 @@ pub const L4_MUX_MAX_PER_PEER_STREAMS: usize = 2_048;
 pub const L4_MUX_RESPONDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const L4_MUX_FAST_FALLBACK_BUDGET: Duration = Duration::from_millis(1_500);
 pub const L4_MUX_FALLBACK_BACKOFF_TTL: Duration = Duration::from_secs(30);
-pub const L4_MUX_UDP_INGRESS_QUEUE_CAP: usize = 1_024;
+#[allow(dead_code)]
+pub const L4_MUX_UDP_INGRESS_QUEUE_CAP: usize = l4_mux_udp_ingress_cap(MemoryTier::default_const());
 const L4_MUX_UNKNOWN_RST_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -830,7 +835,9 @@ where
             "L4Mux runtime",
         ));
 
-        let (udp_tx, mut udp_rx) = mpsc::channel::<QueuedUdpPacket>(L4_MUX_UDP_INGRESS_QUEUE_CAP);
+        let (udp_tx, mut udp_rx) = mpsc::channel::<QueuedUdpPacket>(l4_mux_udp_ingress_cap(
+            self.runtime_config.memory_tier(),
+        ));
         *self.udp_ingress_tx.lock() = Some(udp_tx);
         let udp_rt = Arc::downgrade(self);
         self.tasks.lock().unwrap().spawn(async move {
@@ -1121,9 +1128,10 @@ where
         let stream_id = self.allocate_stream_id();
         let shard_key =
             compute_l4_mux_shard_key(my_peer_id, dst_peer_id, stream_id, self.instance_epoch);
+        let tier = self.runtime_config.memory_tier();
         let syn = L4MuxTcpFrame::Syn(L4MuxSyn {
             stream_id,
-            initial_rx_window: L4_MUX_INITIAL_RX_WINDOW,
+            initial_rx_window: l4_mux_initial_rx_window(tier),
             initiator_epoch: self.instance_epoch,
             src_ip: src_addr.ip(),
             src_port: src_addr.port(),
@@ -1634,11 +1642,12 @@ where
             is_exit_node: pending.is_exit_node,
             shard_key: pending.shard_key,
         };
-        let (stream, handle) = L4MuxStream::new(
+        let (stream, handle) = L4MuxStream::new_with_config(
             id,
             syn_ack.initial_rx_window,
             self.transport(),
             self.lifecycle_sink(),
+            L4MuxStreamConfig::for_tier(self.runtime_config.memory_tier()),
         );
         self.initiator_streams.insert(
             syn_ack.stream_id,
@@ -1850,11 +1859,13 @@ where
             is_exit_node,
             shard_key,
         };
-        let (mut mux_stream, handle) = L4MuxStream::new(
+        let tier = self.runtime_config.memory_tier();
+        let (mut mux_stream, handle) = L4MuxStream::new_with_config(
             id,
             syn.initial_rx_window,
             self.transport(),
             self.lifecycle_sink(),
+            L4MuxStreamConfig::for_tier(tier),
         );
 
         let rt = self.clone();
@@ -1941,7 +1952,7 @@ where
 
             let syn_ack = L4MuxTcpFrame::SynAck(L4MuxSynAck {
                 stream_id,
-                initial_rx_window: L4_MUX_INITIAL_RX_WINDOW,
+                initial_rx_window: l4_mux_initial_rx_window(tier),
                 initiator_epoch,
             });
             let Ok(mut pkt) = syn_ack.encode_to_zc_packet() else {
@@ -2036,8 +2047,10 @@ where
             if frame.initiator_epoch != self.instance_epoch {
                 return;
             }
-            if let Some(tx) = self.udp_sockets.get(&frame.assoc_id) {
-                let _ = tx.try_send((frame.payload, frame.src_addr));
+            if let Some(tx) = self.udp_sockets.get(&frame.assoc_id)
+                && tx.try_send((frame.payload, frame.src_addr)).is_err()
+            {
+                self.metrics.udp_rx_drops.fetch_add(1, Ordering::Relaxed);
             }
             return;
         }
@@ -2064,7 +2077,9 @@ where
             ) {
                 return;
             }
-            let _ = tx.try_send((frame.payload, frame.src_addr));
+            if tx.try_send((frame.payload, frame.src_addr)).is_err() {
+                self.metrics.udp_rx_drops.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
 

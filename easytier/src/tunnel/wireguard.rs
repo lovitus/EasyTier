@@ -39,7 +39,7 @@ use easytier_core::{
 use futures::{SinkExt, StreamExt};
 use rand::RngCore;
 use tokio::{
-    sync::{Mutex, mpsc::unbounded_channel},
+    sync::{Mutex, Notify, mpsc::unbounded_channel},
     task::JoinSet,
 };
 
@@ -160,6 +160,15 @@ struct WgPeerData {
     internal_use: bool,
     access_time: Arc<AtomicCell<Instant>>,
     stopped: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+}
+
+impl WgPeerData {
+    fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop_notify.notify_waiters();
+    }
 }
 
 impl Debug for WgPeerData {
@@ -234,72 +243,69 @@ impl WgPeerData {
         self.access_time.store(Instant::now());
         let mut send_buf = WG_BUF_POOL.acquire();
         let data = recv_buf;
+        let mut outbound_packets: Vec<Vec<u8>> = Vec::new();
         let decapsulate_result = {
             let mut peer = self.tunn.lock().await;
-            peer.decapsulate(None, data, &mut send_buf)
+            let first = peer.decapsulate(None, data, &mut send_buf);
+            match first {
+                TunnResult::WriteToNetwork(packet) => {
+                    outbound_packets.push(packet.to_vec());
+                    for _ in 0..16 {
+                        let mut next_buf = WG_BUF_POOL.acquire();
+                        match peer.decapsulate(None, &[], &mut next_buf) {
+                            TunnResult::WriteToNetwork(pkt) => {
+                                outbound_packets.push(pkt.to_vec());
+                            }
+                            _ => break,
+                        }
+                    }
+                    None
+                }
+                TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
+                    Some((false, packet.to_vec()))
+                }
+                other => {
+                    tracing::debug!(
+                        "Unexpected WireGuard state during decapsulation: {:?}",
+                        other
+                    );
+                    None
+                }
+            }
         };
 
-        tracing::debug!("Decapsulation result: {:?}", decapsulate_result);
+        for packet in outbound_packets {
+            if let Err(e) = self.session.send(&packet).await {
+                tracing::error!(
+                    "Failed to send decapsulation-instructed packet to WireGuard endpoint: {:?}",
+                    e
+                );
+                return;
+            }
+        }
 
-        match decapsulate_result {
-            TunnResult::WriteToNetwork(packet) => {
-                match self.session.send(packet).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to send decapsulation-instructed packet to WireGuard endpoint: {:?}",
-                            e
-                        );
-                        return;
-                    }
+        if let Some((_, packet)) = decapsulate_result {
+            tracing::debug!(
+                ?packet,
+                "receive IP packet from peer: {} bytes",
+                packet.len()
+            );
+            let mut b = BytesMut::new();
+            if self.internal_use {
+                let Some(payload) = Self::remove_ip_header(&packet) else {
+                    tracing::debug!(len = packet.len(), "dropping malformed wg inner IP packet");
+                    return;
                 };
-                let mut peer = self.tunn.lock().await;
-                loop {
-                    let mut send_buf = WG_BUF_POOL.acquire();
-                    match peer.decapsulate(None, &[], &mut send_buf) {
-                        TunnResult::WriteToNetwork(packet) => {
-                            match self.session.send(packet).await {
-                                Ok(_) => {}
-                                Err(e) => {
-                                    tracing::error!(
-                                        "Failed to send decapsulation-instructed packet to WireGuard endpoint: {:?}",
-                                        e
-                                    );
-                                    break;
-                                }
-                            };
-                        }
-                        _ => {
-                            break;
-                        }
-                    }
-                }
+                b.resize(WG_TUNNEL_HEADER_SIZE, 0);
+                b.extend_from_slice(payload);
+            } else {
+                b.extend_from_slice(&packet);
             }
-            TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
-                tracing::debug!(
-                    ?packet,
-                    "receive IP packet from peer: {} bytes",
-                    packet.len()
-                );
-                let mut b = BytesMut::new();
-                if self.internal_use {
-                    b.resize(WG_TUNNEL_HEADER_SIZE, 0);
-                    b.extend_from_slice(self.remove_ip_header(packet, packet[0] >> 4 == 4));
-                } else {
-                    b.extend_from_slice(packet);
-                };
-                let zc_packet = ZCPacket::new_from_buf(b, ZCPacketType::WG);
-                tracing::trace!(?zc_packet, "forward zc_packet to sink");
-                let ret = sink.send(zc_packet).await;
-                if ret.is_err() {
-                    tracing::error!("Failed to send packet to tunnel: {:?}", ret);
-                }
-            }
-            _ => {
-                tracing::debug!(
-                    "Unexpected WireGuard state during decapsulation: {:?}",
-                    decapsulate_result
-                );
+            let zc_packet = ZCPacket::new_from_buf(b, ZCPacketType::WG);
+            tracing::trace!(?zc_packet, "forward zc_packet to sink");
+            let ret = sink.send(zc_packet).await;
+            if ret.is_err() {
+                tracing::error!("Failed to send packet to tunnel: {:?}", ret);
             }
         }
     }
@@ -376,8 +382,24 @@ impl WgPeerData {
         ip_header[16..20].copy_from_slice(&0u32.to_be_bytes());
     }
 
-    fn remove_ip_header<'a>(&self, packet: &'a [u8], is_v4: bool) -> &'a [u8] {
-        if is_v4 { &packet[20..] } else { &packet[40..] }
+    fn remove_ip_header(packet: &[u8]) -> Option<&[u8]> {
+        let version = packet.first()? >> 4;
+        match version {
+            4 => {
+                let ihl = usize::from(packet[0] & 0x0f) * 4;
+                if ihl < 20 || packet.len() < ihl {
+                    return None;
+                }
+                Some(&packet[ihl..])
+            }
+            6 => {
+                if packet.len() < 40 {
+                    return None;
+                }
+                Some(&packet[40..])
+            }
+            _ => None,
+        }
     }
 }
 
@@ -426,18 +448,31 @@ impl WgPeer {
         }
     }
 
-    async fn handle_packet_from_me<S: ZCPacketStream + Unpin>(mut stream: S, data: WgPeerData) {
+    async fn handle_packet_from_me<S: ZCPacketStream + Unpin>(
+        mut stream: S,
+        data: WgPeerData,
+        peer_map: Option<Arc<DashMap<SocketAddr, Arc<WgPeer>>>>,
+    ) {
         while let Some(Ok(packet)) = stream.next().await {
             let ret = data.handle_one_packet_from_me(packet).await;
             if let Err(e) = ret {
                 tracing::error!("Failed to handle packet from me: {}", e);
             }
         }
-        data.stopped
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        data.stop();
+        if let Some(peer_map) = peer_map {
+            peer_map.remove_if(&data.endpoint, |_, peer| {
+                peer.data
+                    .as_ref()
+                    .is_some_and(|d| Arc::ptr_eq(&d.stopped, &data.stopped))
+            });
+        }
     }
 
-    fn start_and_get_tunnel(&mut self) -> Box<dyn Tunnel> {
+    fn start_and_get_tunnel(
+        &mut self,
+        peer_map: Option<Arc<DashMap<SocketAddr, Arc<WgPeer>>>>,
+    ) -> Box<dyn Tunnel> {
         let (stunnel, ctunnel) = create_ring_tunnel_pair();
 
         let (stream, sink) = stunnel.split();
@@ -449,13 +484,14 @@ impl WgPeer {
             internal_use: self.config.is_internal(),
             access_time: self.access_time.clone(),
             stopped: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(Notify::new()),
         };
 
         self.data = Some(data.clone());
         self.sink.lock().unwrap().replace(sink);
 
         self.tasks
-            .spawn(Self::handle_packet_from_me(stream, data.clone()));
+            .spawn(Self::handle_packet_from_me(stream, data.clone(), peer_map));
         self.tasks.spawn(data.routine_task());
 
         ctunnel
@@ -499,13 +535,23 @@ impl WgPeer {
 
             let mut buf = vec![0u8; WG_MAX_PACKET_SIZE];
             loop {
-                let n = match session.recv(&mut buf).await {
-                    Ok(n) => n,
-                    Err(e) => {
-                        tracing::error!("Failed to receive wg packet: {}", e);
-                        data.stopped
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                        break;
+                if data.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let n = tokio::select! {
+                    recv_res = session.recv(&mut buf) => match recv_res {
+                        Ok(n) => n,
+                        Err(e) => {
+                            tracing::error!("Failed to receive wg packet: {}", e);
+                            data.stop();
+                            break;
+                        }
+                    },
+                    _ = data.stop_notify.notified() => {
+                        if data.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        continue;
                     }
                 };
                 data.handle_one_packet_from_peer(&mut sink, &buf[..n]).await;
@@ -597,8 +643,11 @@ impl WgTunnelListener {
                     continue;
                 }
             };
-            if peer_map.contains_key(&addr) {
-                continue;
+            if let Some((_, old_peer)) = peer_map.remove(&addr) {
+                tracing::info!(?addr, "Replacing stale WireGuard peer session on reconnect");
+                if let Some(data) = &old_peer.data {
+                    data.stop();
+                }
             }
             let local_addr = match session.local_addr() {
                 Ok(addr) => addr,
@@ -611,7 +660,7 @@ impl WgTunnelListener {
             tracing::info!("New peer: {}", addr);
             // Accepted sessions already keep their UDP layer alive until close.
             let mut wg = WgPeer::new(Box::new(()), session, config.clone(), addr);
-            let (stream, sink) = wg.start_and_get_tunnel().split();
+            let (stream, sink) = wg.start_and_get_tunnel(Some(peer_map.clone())).split();
             wg.spawn_session_recv_task(None);
             let tunnel = Box::new(TunnelWrapper::new(
                 stream,
@@ -709,19 +758,43 @@ pub(crate) async fn upgrade_connected(
 
     let mut wg_peer = WgPeer::new(session_guard, session.clone(), config.clone(), addr);
 
-    // do handshake here so we will return after receive first packet
+    // Retransmit handshake initiation periodically so a single dropped UDP packet
+    // does not stall the handshake until the outer connect timeout.
+    const WG_HANDSHAKE_RETRY_INTERVAL: Duration = Duration::from_millis(300);
+    const WG_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
     let handshake = wg_peer.create_handshake_init().await;
     session.send(&handshake).await?;
     let mut buf = [0u8; WG_MAX_PACKET_SIZE];
-    let n = match session.recv(&mut buf).await {
-        Ok(ret) => ret,
-        Err(e) => {
-            tracing::error!("Failed to receive handshake response: {}", e);
-            return Err(TunnelError::IOError(e));
+    let mut retry_interval = tokio::time::interval(WG_HANDSHAKE_RETRY_INTERVAL);
+    retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    retry_interval.tick().await;
+    let n = tokio::time::timeout(WG_HANDSHAKE_TIMEOUT, async {
+        loop {
+            tokio::select! {
+                biased;
+                recv_res = session.recv(&mut buf) => {
+                    match recv_res {
+                        Ok(ret) => return Ok(ret),
+                        Err(e) => {
+                            tracing::error!("Failed to receive handshake response: {}", e);
+                            return Err(TunnelError::IOError(e));
+                        }
+                    }
+                }
+                _ = retry_interval.tick() => {
+                    if let Err(e) = session.send(&handshake).await {
+                        tracing::error!("Failed to retransmit handshake init: {}", e);
+                        return Err(TunnelError::IOError(e));
+                    }
+                }
+            }
         }
-    };
+    })
+    .await
+    .map_err(TunnelError::Timeout)??;
 
-    let tunnel = wg_peer.start_and_get_tunnel();
+    let tunnel = wg_peer.start_and_get_tunnel(None);
     wg_peer.spawn_session_recv_task(Some(buf[..n].to_vec()));
 
     let (stream, sink) = tunnel.split();
@@ -750,7 +823,7 @@ pub(crate) fn upgrade_accepted(
     let remote_addr = session.peer_addr()?;
     let local_addr = session.local_addr()?;
     let mut wg_peer = WgPeer::new(Box::new(()), session, config, remote_addr);
-    let tunnel = wg_peer.start_and_get_tunnel();
+    let tunnel = wg_peer.start_and_get_tunnel(None);
     wg_peer.spawn_session_recv_task(None);
 
     let (stream, sink) = tunnel.split();
@@ -882,5 +955,96 @@ pub mod tests {
         listener.listen().await.unwrap();
         let port = listener.local_url().port().unwrap();
         assert!(port > 0);
+    }
+
+    #[test]
+    fn remove_ip_header_handles_empty_short_ihl_options_and_ipv6() {
+        assert_eq!(WgPeerData::remove_ip_header(&[]), None);
+        assert_eq!(WgPeerData::remove_ip_header(&[0x45; 19]), None);
+        assert_eq!(WgPeerData::remove_ip_header(&[0x44; 20]), None); // IHL=4 (<5)
+        assert_eq!(WgPeerData::remove_ip_header(&[0x60; 39]), None);
+        assert_eq!(WgPeerData::remove_ip_header(&[0x50; 40]), None); // version=5
+
+        let mut v4_std = vec![0u8; 24];
+        v4_std[0] = 0x45;
+        v4_std[20..].copy_from_slice(b"abcd");
+        assert_eq!(WgPeerData::remove_ip_header(&v4_std), Some(&b"abcd"[..]));
+
+        let mut v4_opts = vec![0u8; 28];
+        v4_opts[0] = 0x46; // IHL=6 (24 bytes)
+        v4_opts[24..].copy_from_slice(b"wxyz");
+        assert_eq!(WgPeerData::remove_ip_header(&v4_opts), Some(&b"wxyz"[..]));
+
+        let mut v6 = vec![0u8; 43];
+        v6[0] = 0x60;
+        v6[40..].copy_from_slice(b"123");
+        assert_eq!(WgPeerData::remove_ip_header(&v6), Some(&b"123"[..]));
+    }
+
+    #[tokio::test]
+    async fn wg_listener_accepts_reconnect_from_same_addr_within_ttl() {
+        let mut listener =
+            WgTunnelListener::new("wg://127.0.0.1:0".parse().unwrap(), test_wg_config());
+        listener.listen().await.unwrap();
+        let remote_addr = listener.local_url().socket_addrs(|| None).unwrap()[0];
+
+        let local_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = local_sock.local_addr().unwrap();
+        let mut client_tunn_1 = Tunn::new(
+            StaticSecret::from(<[u8; 32]>::try_from(test_wg_config().my_secret_key()).unwrap()),
+            PublicKey::from(<[u8; 32]>::try_from(test_wg_config().peer_public_key()).unwrap()),
+            None,
+            None,
+            1,
+            None,
+        );
+        let mut hs_buf = [0u8; WG_MAX_PACKET_SIZE];
+        let TunnResult::WriteToNetwork(hs1) =
+            client_tunn_1.format_handshake_initiation(&mut hs_buf, false)
+        else {
+            panic!("expected handshake init");
+        };
+        local_sock.send_to(hs1, remote_addr).await.unwrap();
+        let _tunnel1 = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("first wg session accept timed out")
+            .unwrap();
+        let mut resp_buf = [0u8; WG_MAX_PACKET_SIZE];
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(2), local_sock.recv_from(&mut resp_buf))
+                .await
+                .unwrap()
+                .unwrap();
+        let _ = client_tunn_1.decapsulate(None, &resp_buf[..n], &mut hs_buf);
+        assert!(listener.wg_peer_map.contains_key(&client_addr));
+
+        // Simulate client restart from the exact same UDP port without waiting 61s:
+        // dropping the accepted tunnel tears down the old WgPeer and UdpSession promptly.
+        drop(_tunnel1);
+        for _ in 0..40 {
+            if listener.wg_peer_map.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(listener.wg_peer_map.is_empty());
+        let mut client_tunn_2 = Tunn::new(
+            StaticSecret::from(<[u8; 32]>::try_from(test_wg_config().my_secret_key()).unwrap()),
+            PublicKey::from(<[u8; 32]>::try_from(test_wg_config().peer_public_key()).unwrap()),
+            None,
+            None,
+            2,
+            None,
+        );
+        let TunnResult::WriteToNetwork(hs2) =
+            client_tunn_2.format_handshake_initiation(&mut hs_buf, false)
+        else {
+            panic!("expected handshake init 2");
+        };
+        local_sock.send_to(hs2, remote_addr).await.unwrap();
+        let _tunnel2 = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("reconnect from same addr within 61s must succeed")
+            .unwrap();
     }
 }

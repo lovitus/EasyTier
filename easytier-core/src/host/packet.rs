@@ -27,6 +27,11 @@ pub struct HostPacketReceiver {
     receiver: mpsc::Receiver<HostPacket>,
 }
 
+const HOST_PACKET_CHANNEL_CAPACITY: usize =
+    crate::config::memory_tier::host_packet_channel_capacity(
+        crate::config::MemoryTier::default_const(),
+    );
+
 impl HostPacketReceiver {
     /// Wraps a Host-owned bounded packet channel.
     ///
@@ -39,10 +44,24 @@ impl HostPacketReceiver {
     pub async fn recv(&mut self) -> Option<HostPacket> {
         self.receiver.recv().await
     }
+
+    pub fn try_recv(&mut self) -> Result<HostPacket, mpsc::error::TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    pub async fn recv_many(&mut self, buffer: &mut Vec<HostPacket>, limit: usize) -> usize {
+        self.receiver.recv_many(buffer, limit).await
+    }
 }
 
 pub(crate) fn host_packet_channel() -> (HostPacketSender, HostPacketReceiver) {
-    let (sender, receiver) = mpsc::channel(256);
+    host_packet_channel_with_capacity(HOST_PACKET_CHANNEL_CAPACITY)
+}
+
+pub(crate) fn host_packet_channel_with_capacity(
+    capacity: usize,
+) -> (HostPacketSender, HostPacketReceiver) {
+    let (sender, receiver) = mpsc::channel(capacity.max(1));
     (sender, HostPacketReceiver::new(receiver))
 }
 
@@ -437,5 +456,33 @@ mod tests {
 
         assert_eq!(core_packet.payload().as_ptr(), payload_pointer);
         assert_eq!(core_packet.payload(), b"from tun");
+    }
+
+    #[tokio::test]
+    async fn host_packet_channel_scales_capacity_and_supports_batch_drain() {
+        let (tx, mut rx) = host_packet_channel();
+        for idx in 0..HOST_PACKET_CHANNEL_CAPACITY {
+            tx.try_send(HostPacket::copy_from_payload(&idx.to_le_bytes()))
+                .expect("channel must accept up to HOST_PACKET_CHANNEL_CAPACITY packets");
+        }
+        assert!(
+            matches!(
+                tx.try_send(HostPacket::copy_from_payload(b"overflow")),
+                Err(mpsc::error::TrySendError::Full(_))
+            ),
+            "channel must enforce bounded capacity"
+        );
+
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first.payload(), &0usize.to_le_bytes());
+
+        let second = rx.try_recv().unwrap();
+        assert_eq!(second.payload(), &1usize.to_le_bytes());
+
+        let mut batch = Vec::with_capacity(64);
+        let drained = rx.recv_many(&mut batch, 64).await;
+        assert_eq!(drained, 64);
+        assert_eq!(batch[0].payload(), &2usize.to_le_bytes());
+        assert_eq!(batch[63].payload(), &65usize.to_le_bytes());
     }
 }

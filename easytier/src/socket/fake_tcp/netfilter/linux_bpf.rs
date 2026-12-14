@@ -326,6 +326,17 @@ fn ether_type_for_ip(packet: &[u8]) -> io::Result<u16> {
 
 fn normalize_rx_packet(packet: &[u8], link_addr: &libc::sockaddr_ll) -> io::Result<Vec<u8>> {
     let ether_type = ether_type_for_ip(packet)?;
+    let min_ip_len = match ether_type {
+        ETHERTYPE_IPV4 => 20,
+        ETHERTYPE_IPV6 => 40,
+        _ => unreachable!(),
+    };
+    if packet.len() < min_ip_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "packet shorter than minimum IP header",
+        ));
+    }
     let mut frame = vec![0; ETH_HDR_LEN + packet.len()];
     if link_addr.sll_halen == 6 {
         frame[6..12].copy_from_slice(&link_addr.sll_addr[..6]);

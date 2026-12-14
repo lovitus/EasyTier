@@ -371,7 +371,14 @@ fn prepare_connected_tcp_socket(stream: &TcpStream, purpose: TcpSocketPurpose) -
     }
 }
 
-fn prepare_tunnel_tcp_socket(stream: &TcpStream) {
+pub(crate) fn prepare_tunnel_tcp_socket(stream: &TcpStream) {
+    prepare_tunnel_tcp_socket_with_tier(stream, crate::common::memory_tier::host_memory_tier());
+}
+
+pub(crate) fn prepare_tunnel_tcp_socket_with_tier(
+    stream: &TcpStream,
+    tier: easytier_core::config::MemoryTier,
+) {
     const TUNNEL_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
     const TUNNEL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -379,6 +386,47 @@ fn prepare_tunnel_tcp_socket(stream: &TcpStream) {
         .with_time(TUNNEL_KEEPALIVE_IDLE)
         .with_interval(TUNNEL_KEEPALIVE_INTERVAL);
     let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+
+    let lowat = easytier_core::config::memory_tier::not_sent_lowat_bytes(tier) as u32;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Err(err) = SockRef::from(stream).set_tcp_notsent_lowat(lowat)
+            && !matches!(
+                err.raw_os_error(),
+                Some(nix::libc::ENOPROTOOPT) | Some(nix::libc::EOPNOTSUPP)
+            )
+        {
+            tracing::debug!(?err, lowat, "set_tcp_notsent_lowat failed");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        // Darwin <netinet/tcp.h>: #define TCP_NOTSENT_LOWAT 0x201
+        const MACOS_TCP_NOTSENT_LOWAT: nix::libc::c_int = 0x201;
+        let lowat_val: nix::libc::c_int = lowat as nix::libc::c_int;
+        let ret = unsafe {
+            nix::libc::setsockopt(
+                stream.as_raw_fd(),
+                nix::libc::IPPROTO_TCP,
+                MACOS_TCP_NOTSENT_LOWAT,
+                (&raw const lowat_val).cast(),
+                std::mem::size_of::<nix::libc::c_int>() as nix::libc::socklen_t,
+            )
+        };
+        if ret != 0 {
+            let err = io::Error::last_os_error();
+            if !matches!(
+                err.raw_os_error(),
+                Some(nix::libc::ENOPROTOOPT) | Some(nix::libc::EOPNOTSUPP)
+            ) {
+                tracing::debug!(?err, lowat, "setsockopt(TCP_NOTSENT_LOWAT) failed");
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    let _ = lowat;
 
     #[cfg(target_os = "linux")]
     {

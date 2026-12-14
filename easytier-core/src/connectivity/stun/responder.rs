@@ -120,6 +120,10 @@ where
             .await
             .map_err(|error| std::io::Error::other(error.to_string()))
     }
+
+    fn udp_session_drops_counter(&self) -> Option<crate::foundation::stats::CounterHandle> {
+        VirtualUdpSocketFactory::udp_session_drops_counter(self)
+    }
 }
 
 #[cfg(test)]

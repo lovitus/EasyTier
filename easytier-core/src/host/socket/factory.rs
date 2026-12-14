@@ -65,6 +65,7 @@ where
 {
     runtime: HostSocketRuntime,
     backend: Arc<B>,
+    memory_tier: Arc<std::sync::OnceLock<crate::config::MemoryTier>>,
 }
 
 impl<B> Clone for HostSocketFactory<B>
@@ -75,6 +76,7 @@ where
         Self {
             runtime: self.runtime.clone(),
             backend: self.backend.clone(),
+            memory_tier: self.memory_tier.clone(),
         }
     }
 }
@@ -84,7 +86,11 @@ where
     B: HostSocketBackend,
 {
     pub fn new(runtime: HostSocketRuntime, backend: Arc<B>) -> Self {
-        Self { runtime, backend }
+        Self {
+            runtime,
+            backend,
+            memory_tier: Arc::new(std::sync::OnceLock::new()),
+        }
     }
 
     async fn connect_tcp(&self, options: TcpConnectOptions) -> io::Result<HostTcpStream> {
@@ -147,6 +153,14 @@ where
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
         Ok(self.bind_udp(options).await?)
+    }
+
+    fn memory_tier(&self) -> crate::config::MemoryTier {
+        self.memory_tier.get().copied().unwrap_or_default()
+    }
+
+    fn attach_memory_tier(&self, tier: crate::config::MemoryTier) {
+        let _ = self.memory_tier.set(tier);
     }
 }
 

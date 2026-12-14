@@ -122,6 +122,18 @@ pub trait Route {
         ListPublicIpv6InfoResponse::default()
     }
 
+    fn supports_sync_ip_lookup(&self) -> bool {
+        false
+    }
+
+    fn get_peer_id_by_ipv4_sync(&self, _ipv4: &Ipv4Addr) -> Option<PeerId> {
+        None
+    }
+
+    fn get_peer_id_by_ipv6_sync(&self, _ipv6: &Ipv6Addr) -> Option<PeerId> {
+        None
+    }
+
     async fn get_peer_id_by_ipv4(&self, _ipv4: &Ipv4Addr) -> Option<PeerId> {
         None
     }

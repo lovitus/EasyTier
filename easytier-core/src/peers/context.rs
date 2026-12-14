@@ -22,6 +22,7 @@ use tokio::sync::Semaphore;
 
 pub use crate::config::{NetworkIdentity, NetworkSecretDigest};
 use crate::{
+    config::memory_tier::{MemoryTier, mpsc_network_queue_slots},
     config::peers::{HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig, PeerRuntimeSnapshot},
     config::runtime::CoreRuntimeConfigStore,
     config::{
@@ -30,7 +31,7 @@ use crate::{
     },
     events::{CoreEvent, CoreEventSink},
     foundation::small_map_shard_amount,
-    foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
+    foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
         conn::fec::PeerConnFecMetrics,
@@ -38,7 +39,6 @@ use crate::{
         util::shrink_dashmap,
         whitelist::check_network_in_relay_whitelist,
     },
-    tunnel::mpsc::NETWORK_QUEUE_SLOTS,
 };
 
 pub(crate) const SECRET_PROOF_PREFIX: &[u8] = b"easytier secret proof";
@@ -316,6 +316,9 @@ impl CorePeerContext {
                 .credential_storage
                 .map_or_else(CredentialManager::new, CredentialManager::from_storage),
         );
+        let send_queue_slots = Arc::new(Semaphore::new(mpsc_network_queue_slots(
+            config.memory_tier(),
+        )));
         Self {
             config,
             avoid_relay_data_preference,
@@ -325,7 +328,7 @@ impl CorePeerContext {
             stats_manager,
             credentials,
             trusted_keys: Arc::new(TrustedKeyMapManager::new()),
-            send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
+            send_queue_slots,
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
         }
@@ -556,6 +559,10 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    fn memory_tier(&self) -> MemoryTier {
+        MemoryTier::default()
+    }
+
     fn network_name(&self) -> String {
         self.network_identity().network_name
     }
@@ -721,6 +728,10 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    fn mpsc_expired_drops_counter(&self) -> Option<CounterHandle> {
+        None
+    }
+
     fn recv_limiter(
         &self,
         _network_name: &str,
@@ -760,6 +771,10 @@ impl PeerContext for CorePeerContext {
 
     fn send_queue_slots(&self) -> Option<Arc<Semaphore>> {
         Some(self.send_queue_slots.clone())
+    }
+
+    fn memory_tier(&self) -> MemoryTier {
+        self.config.memory_tier()
     }
 
     fn flags(&self) -> Flags {
@@ -1015,6 +1030,13 @@ impl PeerContext for CorePeerContext {
         Some(PeerConnFecMetrics::new(
             &self.stats_manager,
             self.network_name(),
+        ))
+    }
+
+    fn mpsc_expired_drops_counter(&self) -> Option<CounterHandle> {
+        Some(self.stats_manager.get_counter(
+            MetricName::MpscExpiredDrops,
+            LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name())),
         ))
     }
 

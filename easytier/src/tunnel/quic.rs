@@ -2,26 +2,40 @@
 //!
 //! Checkout the `README.md` for guidance.
 
-use crate::proto::common::TunnelInfo;
+use crate::{
+    common::memory_tier::{
+        host_memory_tier, quic_conn_receive_window, quic_send_window_bounds,
+        quic_stream_receive_window,
+    },
+    proto::common::TunnelInfo,
+};
 use anyhow::Context;
 use easytier_core::{
+    config::{MemoryTier, memory_tier::framed_max_buffer_bytes},
     connectivity::{
         protocol::{ServerProtocolAdmission, ServerTunnelAcceptor},
         transport::ConnectedUdpSession,
     },
     socket::udp::UdpSession,
     tunnel::{
-        Tunnel, TunnelError,
-        framed::{FramedReader, FramedWriter},
+        SinkError, SinkItem, Tunnel, TunnelError,
+        framed::{FramedReader, FramedWriter, TcpZCPacketToBytes},
         wrapper::TunnelWrapper,
     },
 };
+use futures::Sink;
 use quinn::{
     AsyncUdpSocket, ClientConfig, Connecting, Connection, ConnectionError, Endpoint,
-    EndpointConfig, Incoming, ServerConfig, TransportConfig, VarInt, congestion::BbrConfig,
-    default_runtime,
+    EndpointConfig, Incoming, SendStream, ServerConfig, TransportConfig, VarInt,
+    congestion::BbrConfig, default_runtime,
 };
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 use tokio::{
     sync::{
         OwnedSemaphorePermit, Semaphore,
@@ -228,10 +242,12 @@ mod crypto {
         #[instrument(level = "trace")]
         fn read_handshake(&mut self, mut buf: &[u8]) -> Result<bool, TransportError> {
             if self.remote.is_none() {
-                self.remote = Some(
-                    TransportParameters::read(self.side, &mut buf)
-                        .expect("failed to read transport parameters"),
-                );
+                self.remote = Some(TransportParameters::read(self.side, &mut buf).map_err(
+                    |err| {
+                        tracing::debug!(?err, "failed to read QUIC transport parameters");
+                        TransportError::from(err)
+                    },
+                )?);
             }
             Ok(true)
         }
@@ -342,6 +358,44 @@ mod crypto {
             // decode window, must fail authentication.
             assert!(roundtrip(true, 100, 356).is_err());
         }
+
+        #[test]
+        fn malformed_transport_parameters_return_transport_error_without_panicking() {
+            let local_params =
+                TransportParameters::read(quinn_proto::Side::Server, &mut &[0u8; 0][..]).unwrap();
+            let client_cfg = Arc::new(CryptoConfig);
+            let server_cfg = Arc::new(CryptoConfig);
+
+            for bad_bytes in [
+                &[0x01u8, 0x08][..],             // truncated varint length
+                &[0x04u8, 0x02, 0x00, 0x00][..], // initial_max_data wrong integer length
+                &[0xffu8, 0xff, 0xff, 0xff][..], // malformed varint ID
+            ] {
+                let mut client_sess = <CryptoConfig as quinn::crypto::ClientConfig>::start_session(
+                    client_cfg.clone(),
+                    QUIC_VERSION_ETQ1,
+                    "localhost",
+                    &local_params,
+                )
+                .unwrap();
+                let err = client_sess.read_handshake(bad_bytes).unwrap_err();
+                assert_eq!(
+                    err.code,
+                    quinn_proto::TransportErrorCode::TRANSPORT_PARAMETER_ERROR
+                );
+
+                let mut server_sess = <CryptoConfig as quinn::crypto::ServerConfig>::start_session(
+                    server_cfg.clone(),
+                    QUIC_VERSION_ETQ1,
+                    &local_params,
+                );
+                let err = server_sess.read_handshake(bad_bytes).unwrap_err();
+                assert_eq!(
+                    err.code,
+                    quinn_proto::TransportErrorCode::TRANSPORT_PARAMETER_ERROR
+                );
+            }
+        }
     }
 }
 
@@ -364,6 +418,10 @@ mod crypto {
 pub const QUIC_VERSION_ETQ1: u32 = 0x45545131;
 
 pub fn transport_config() -> Arc<TransportConfig> {
+    transport_config_with_tier(host_memory_tier())
+}
+
+pub fn transport_config_with_tier(tier: MemoryTier) -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
 
     config
@@ -372,8 +430,8 @@ pub fn transport_config() -> Arc<TransportConfig> {
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .initial_mtu(1200)
         .min_mtu(1200)
-        .receive_window(VarInt::from_u32(4 * 1024 * 1024))
-        .stream_receive_window(VarInt::from_u32(2 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(quic_conn_receive_window(tier)))
+        .stream_receive_window(VarInt::from_u32(quic_stream_receive_window(tier)))
         .enable_segmentation_offload(true)
         .congestion_controller_factory(Arc::new(BbrConfig::default()));
 
@@ -381,21 +439,33 @@ pub fn transport_config() -> Arc<TransportConfig> {
 }
 
 pub fn server_config() -> ServerConfig {
+    server_config_with_tier(host_memory_tier())
+}
+
+pub fn server_config_with_tier(tier: MemoryTier) -> ServerConfig {
     let mut config = ServerConfig::with_crypto(Arc::new(crypto::CryptoConfig));
-    config.transport_config(transport_config());
+    config.transport_config(transport_config_with_tier(tier));
     config
 }
 
 pub fn client_config() -> ClientConfig {
+    client_config_with_tier(host_memory_tier())
+}
+
+pub fn client_config_with_tier(tier: MemoryTier) -> ClientConfig {
     let mut config = ClientConfig::new(Arc::new(crypto::CryptoConfig));
-    config.transport_config(transport_config());
+    config.transport_config(transport_config_with_tier(tier));
     config
 }
 
 /// Client config negotiating [`QUIC_VERSION_ETQ1`], the first choice of
 /// dialers that support the fallback (see [`connect_with_etq1`]).
 pub fn etq1_client_config() -> ClientConfig {
-    let mut config = client_config();
+    etq1_client_config_with_tier(host_memory_tier())
+}
+
+pub fn etq1_client_config_with_tier(tier: MemoryTier) -> ClientConfig {
+    let mut config = client_config_with_tier(tier);
     config.version(QUIC_VERSION_ETQ1);
     config
 }
@@ -415,19 +485,29 @@ pub fn endpoint_config() -> EndpointConfig {
 
 /// Dial `endpoint` preferring [`QUIC_VERSION_ETQ1`], falling back to legacy
 /// version 1 when the remote rejects ETQ1 via version negotiation.
+#[allow(dead_code)]
 pub(crate) async fn connect_with_etq1(
     endpoint: &Endpoint,
     addr: SocketAddr,
     server_name: &str,
 ) -> anyhow::Result<Connection> {
+    connect_with_etq1_with_tier(endpoint, addr, server_name, host_memory_tier()).await
+}
+
+pub(crate) async fn connect_with_etq1_with_tier(
+    endpoint: &Endpoint,
+    addr: SocketAddr,
+    server_name: &str,
+    tier: MemoryTier,
+) -> anyhow::Result<Connection> {
     match endpoint
-        .connect_with(etq1_client_config(), addr, server_name)
+        .connect_with(etq1_client_config_with_tier(tier), addr, server_name)
         .with_context(|| format!("failed to start connection to {addr}"))?
         .await
     {
         Ok(connection) => Ok(connection),
         Err(ConnectionError::VersionMismatch) => endpoint
-            .connect_with(client_config(), addr, server_name)
+            .connect_with(client_config_with_tier(tier), addr, server_name)
             .with_context(|| format!("failed to start connection to {addr}"))?
             .await
             .with_context(|| format!("failed to connect to {addr}")),
@@ -450,11 +530,87 @@ impl Drop for ConnWrapper {
     }
 }
 
+struct QuicStreamSink {
+    writer: FramedWriter<SendStream, TcpZCPacketToBytes>,
+    conn: Connection,
+    min_win: u64,
+    lowat: u64,
+    max_win: u64,
+    last_send_window: u64,
+}
+
+impl QuicStreamSink {
+    fn new(write: SendStream, conn: Connection, guard: Arc<ConnWrapper>, tier: MemoryTier) -> Self {
+        let (min_win, lowat, max_win) = quic_send_window_bounds(tier);
+        Self {
+            writer: FramedWriter::new_with_associate_data(write, Some(Box::new(guard)))
+                .with_max_buffer_bytes(framed_max_buffer_bytes(tier)),
+            conn,
+            min_win,
+            lowat,
+            max_win,
+            last_send_window: 0,
+        }
+    }
+
+    fn sync_send_window(&mut self) {
+        let cwnd = self.conn.stats().path.cwnd;
+        let target = cwnd
+            .saturating_mul(2)
+            .saturating_add(self.lowat)
+            .clamp(self.min_win, self.max_win);
+        if target.abs_diff(self.last_send_window) >= self.lowat / 2 {
+            self.conn.set_send_window(target);
+            self.last_send_window = target;
+        }
+    }
+}
+
+impl Sink<SinkItem> for QuicStreamSink {
+    type Error = SinkError;
+
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.sync_send_window();
+        Pin::new(&mut self.writer).poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: SinkItem) -> Result<(), Self::Error> {
+        Pin::new(&mut self.writer).start_send(item)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.sync_send_window();
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.writer).poll_close(cx)
+    }
+}
+
 pub(crate) async fn upgrade_connected(
     connected: ConnectedUdpSession,
     remote_url: url::Url,
 ) -> Result<Box<dyn Tunnel>, TunnelError> {
-    let socket = Arc::new(QuicUdpSessionSocket::new(connected)?);
+    upgrade_connected_with_tier(connected, remote_url, host_memory_tier()).await
+}
+
+#[allow(dead_code)]
+pub(crate) async fn upgrade_connected_with_tier(
+    connected: ConnectedUdpSession,
+    remote_url: url::Url,
+    tier: MemoryTier,
+) -> Result<Box<dyn Tunnel>, TunnelError> {
+    let socket = Arc::new(QuicUdpSessionSocket::new_with_tier(connected, tier)?);
     let local_addr = socket.local_addr()?;
     let remote_addr = socket.peer_addr();
     let runtime = default_runtime().ok_or(TunnelError::InternalError(
@@ -462,13 +618,14 @@ pub(crate) async fn upgrade_connected(
     ))?;
     let mut endpoint =
         Endpoint::new_with_abstract_socket(endpoint_config(), None, socket, runtime)?;
-    endpoint.set_default_client_config(client_config());
-    let connection = connect_with_etq1(&endpoint, remote_addr, "localhost").await?;
+    endpoint.set_default_client_config(client_config_with_tier(tier));
+    let connection = connect_with_etq1_with_tier(&endpoint, remote_addr, "localhost", tier).await?;
     let (write, read) = connection
         .open_bi()
         .await
         .with_context(|| "open_bi failed")?;
     let resolved_remote_addr = connection.remote_address();
+    let raw_conn = connection.clone();
     let connection = Arc::new(ConnWrapper {
         conn: connection,
         _endpoint: endpoint,
@@ -487,7 +644,7 @@ pub(crate) async fn upgrade_connected(
             QUIC_MAX_FRAME_SIZE,
             Some(Box::new(connection.clone())),
         ),
-        FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
+        QuicStreamSink::new(write, raw_conn, connection, tier),
         Some(info),
     )))
 }
@@ -497,6 +654,7 @@ struct PendingQuicSessionTunnel {
     endpoint: Endpoint,
     local_url: url::Url,
     remote_addr: SocketAddr,
+    tier: MemoryTier,
     _handshake_permit: OwnedSemaphorePermit,
 }
 
@@ -508,6 +666,7 @@ async fn finish_quic_session_tunnel(
         endpoint,
         local_url,
         remote_addr,
+        tier,
         _handshake_permit,
     } = pending;
     let connection = tokio::time::timeout(QUIC_ACCEPT_COMPLETION_TIMEOUT, connecting)
@@ -519,6 +678,7 @@ async fn finish_quic_session_tunnel(
             .await
             .map_err(TunnelError::Timeout)?
             .with_context(|| "accept_bi failed")?;
+    let raw_conn = connection.clone();
     let connection = Arc::new(ConnWrapper {
         conn: connection,
         _endpoint: endpoint,
@@ -536,7 +696,7 @@ async fn finish_quic_session_tunnel(
             QUIC_MAX_FRAME_SIZE,
             Some(Box::new(connection.clone())),
         ),
-        FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
+        QuicStreamSink::new(write, raw_conn, connection, tier),
         Some(info),
     )))
 }
@@ -546,6 +706,7 @@ async fn run_quic_accepted_session(
     local_url: url::Url,
     handshakes: Arc<Semaphore>,
     completed: Sender<Result<Box<dyn Tunnel>, TunnelError>>,
+    tier: MemoryTier,
 ) {
     let mut complete_tasks = JoinSet::new();
     let mut pending_incoming: Option<Incoming> = None;
@@ -582,6 +743,7 @@ async fn run_quic_accepted_session(
                                 endpoint: endpoint.clone(),
                                 local_url: local_url.clone(),
                                 remote_addr,
+                                tier,
                                 _handshake_permit: handshake_permit,
                             },
                         ));
@@ -615,8 +777,18 @@ impl QuicAcceptedSession {
         local_url: url::Url,
         admission: ServerProtocolAdmission,
     ) -> Result<Self, TunnelError> {
+        Self::new_with_tier(session, local_url, admission, host_memory_tier())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new_with_tier(
+        session: UdpSession,
+        local_url: url::Url,
+        admission: ServerProtocolAdmission,
+        tier: MemoryTier,
+    ) -> Result<Self, TunnelError> {
         let (active_session, handshake_slots) = admission.into_parts();
-        Self::new_with_admission_parts(session, local_url, active_session, handshake_slots)
+        Self::new_with_admission_parts(session, local_url, active_session, handshake_slots, tier)
     }
 
     fn new_with_admission_parts(
@@ -624,17 +796,19 @@ impl QuicAcceptedSession {
         local_url: url::Url,
         active_session: OwnedSemaphorePermit,
         handshakes: Arc<Semaphore>,
+        tier: MemoryTier,
     ) -> Result<Self, TunnelError> {
-        let socket = Arc::new(QuicUdpSessionSocket::from_accepted(
+        let socket = Arc::new(QuicUdpSessionSocket::from_accepted_with_tier(
             session,
             active_session,
+            tier,
         )?);
         let runtime = default_runtime().ok_or(TunnelError::InternalError(
             "no async runtime found".to_owned(),
         ))?;
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config(),
-            Some(server_config()),
+            Some(server_config_with_tier(tier)),
             socket,
             runtime,
         )?;
@@ -644,6 +818,7 @@ impl QuicAcceptedSession {
             local_url,
             handshakes,
             completed_tx,
+            tier,
         )));
         Ok(Self {
             completed,

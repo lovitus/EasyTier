@@ -25,6 +25,41 @@ Items intentionally deferred from active batches to keep changes minimal, zero-r
 - **Why Deferred**: Preserving `lto = true` + `codegen-units = 1` guarantees 0% dataplane throughput or binary-size change while feature unification (`--features=embed,easytier/$FEATURES` in `core.yml`) and `rustup --profile minimal` already remove the largest redundant release compile bottlenecks.
 - **Next Action When Scheduled**: Benchmark `quic-hy2`, `tls-stealth`, and WireGuard throughput + UPX binary sizes comparing `lto = true` vs `lto = "thin"` before considering any `[profile.release]` adjustment.
 
+### 5. KDF Upgrade (`derive_key_128` / `derive_key_256` from `DefaultHasher` to BLAKE2b / HKDF) (`easytier-core/src/tunnel/encrypt/mod.rs`)
+
+- **Status**: 待跟进（Pending Capability Negotiation）
+- **Context**: `derive_key_128` and `derive_key_256` in `easytier-core/src/tunnel/encrypt/mod.rs` currently derive symmetric keys from `network_secret` using `std::collections::hash_map::DefaultHasher` (SipHash-1-3).
+- **Why Deferred**: Changing the key derivation function unconditionally without a negotiated peer capability flag would immediately break encrypted mesh compatibility with all deployed `v2.x` / `v3` / `v4.0.0-9` peers.
+- **Next Action When Scheduled**: Introduce a capability/version negotiation bit (or `PeerFeatureFlag`) so upgraded peers negotiate BLAKE2b/HKDF key derivation while preserving legacy `DefaultHasher` derivation when interoperating with `v2.x` / `v4.0.0-9` nodes.
+
+### 6. Multi-Stream `ETQ2` Negotiation for Vanilla `quic://` (`easytier/src/tunnel/quic.rs`)
+
+- **Status**: 待跟进（Pending Protocol Negotiation）
+- **Context**: Vanilla `quic://` (`ETQ1`/v1) uses a single bidirectional QUIC stream (`open_bi` / `accept_bi`), which exposes multi-flow traffic on `quic://` to single-stream HoL blocking under packet loss.
+- **Why Deferred**: Upstream `v2.x` `quic://` listeners only call `accept_bi()` once per connection; opening multiple QUIC streams without a negotiated protocol bump (`ETQ2`) would blackhole streams `2..N` against `v2.x` peers. Meanwhile, `quic-hy2://` (`--quic-hy2-profile hybrid-stream`) already provides multi-stream sharded QUIC for `v4` peers.
+- **Next Action When Scheduled**: Design and negotiate an `ETQ2` capability/ALPN/version bump for `quic://` so `ETQ2`-capable pairs shard flows across multiple streams while retaining `ETQ1`/v1 single-stream fallback for `v2.x`.
+
+### 7. Multi-Connection Flow-Sharded `tls-stealth://` Striping (`easytier/src/tunnel/tls_stealth.rs`)
+
+- **Status**: 待跟进（Pending Protocol Design）
+- **Context**: `tls-stealth://` currently rides a single outer TLS 1.3-over-TCP connection per `PeerConn`, making it subject to TCP head-of-line blocking under physical packet loss.
+- **Why Deferred**: Striping flows across multiple TCP connections requires a multi-connection session pairing/multiplexing handshake that is wire-incompatible with 1:1 `tls-stealth` `v4.0.0-9` peers without protocol negotiation. The current batch eliminates single-connection pipeline stalls (`MemoryTier`-tiered `64 KiB` `Compact` / `128 KiB` `Standard` `MAX_PENDING_TLS_WRITE_BYTES`, `32 KiB` / `64 KiB` `TCP_NOTSENT_LOWAT`, contiguous `TlsChunkDrain`, `32 KiB` / `16 KiB` `FramedReader` spare, idle-TX `flush_notifier`, and `MpscTunnel` `FqCodelScheduler` + pipelining), while `quic-hy2` `HybridStream` handles multi-stream loss resilience whenever UDP is available.
+- **Next Action When Scheduled**: Specify an opt-in multi-connection pairing token in `tls-stealth` Stream/Control auth if multi-TCP striping on UDP-blocked lossy paths becomes a priority.
+
+### 8. `udp://` Linux `recvmmsg` / `sendmmsg` & `quic_proxy` / `kcp_proxy` GSO-Split Refactor
+
+- **Status**: 待跟进（Pending Platform-Specific Optimization）
+- **Context**: Plain `udp://`, `quic_proxy`, and `kcp_proxy` still transmit one UDP datagram per syscall rather than using Linux `recvmmsg` / `sendmmsg` or GSO segmentation.
+- **Why Deferred**: Raw `mmsghdr` / GSO-split refactoring carries high platform-specific regression risk across Linux/macOS/Windows/BSD/Android/iOS, whereas `MemoryTier`-tiered `UDP_SESSION_QUEUE_CAPACITY` (`256` `Compact` / `512` `Standard`), fixing `WouldBlock` async handling, and batching `UdpSession` draining eliminate burst drops safely across all platforms.
+- **Next Action When Scheduled**: Implement Linux-gated `recvmmsg` / `sendmmsg` batching behind an isolated socket trait benchmarked with NetNS loss/throughput tests.
+
+### 9. `FakeTCP` Windows `windivert.rs` `.set_sniff()` -> Divert & `pnet.rs` Deep Refactor (`easytier/src/socket/fake_tcp/`)
+
+- **Status**: 待跟进（Pending Windows Integration Runner）
+- **Context**: `FakeTcp` Windows WinDivert `.set_sniff()` vs true packet diversion and `pnet.rs` backend cleanup remain outside the Linux/macOS validation scope.
+- **Why Deferred**: Untestable locally or in Linux-only NetNS CI without a dedicated Windows Driver/Admin integration runner.
+- **Next Action When Scheduled**: Schedule dedicated Windows Admin CI/hardware validation before refactoring `windivert.rs` and `pnet.rs`.
+
 ## 已关闭（作者不考虑 / Won't Do）
 
 ### 4. Fork-Specific Adaptation of Upstream `docker.yml` & Scheduled `nightly*.yml`

@@ -238,9 +238,17 @@ fn prepare_tcp_listener_socket(
     // The socket exists only for this packet. update_tcp_listeners removes it unless
     // smoltcp binds it to the SYN's four-tuple.
     match socket_allocator.add_tcp_listener_socket(sockets, local_endpoint) {
-        Ok(handle) => {
+        Ok(Some(handle)) => {
             listener.pending.push(handle);
             true
+        }
+        Ok(None) => {
+            tracing::debug!(
+                target: "easytier_core::gateway::smoltcp",
+                ?local_endpoint,
+                "smoltcp active tcp socket limit reached; rejecting SYN"
+            );
+            false
         }
         Err(error) => {
             tracing::error!(
@@ -560,6 +568,7 @@ impl Reactor {
         deadline: Instant,
     ) {
         self.get_socket::<tcp::Socket>(*handle).close();
+        self.socket_allocator.mark_closing_tcp(*handle);
         // The receiver and all closing sockets belong to run(), so stopping
         // the reactor also releases them without a detached cleanup task.
         let _ = self.closing_tcp.send(ClosingTcpSocket {

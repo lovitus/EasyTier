@@ -32,7 +32,9 @@ use tokio::{
 };
 
 use crate::{
-    config::{PeerId, runtime::CoreRuntimeConfigStore},
+    config::{
+        MemoryTier, PeerId, memory_tier::dataplane_channel_cap, runtime::CoreRuntimeConfigStore,
+    },
     foundation::task::reap_joinset_background,
     gateway::{
         l4_mux::{
@@ -180,10 +182,9 @@ pub(super) enum FlowData {
 const TCP_ENTRY: FlowKind = FlowKind::Tcp;
 const TCP_LISTEN_ENTRY: FlowKind = FlowKind::TcpListen;
 
-#[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
-pub(super) const DATAPLANE_PACKET_CHANNEL_CAP: usize = 4096;
-#[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
-pub(super) const DATAPLANE_PACKET_CHANNEL_CAP: usize = 2048;
+#[allow(dead_code)]
+pub(super) const DATAPLANE_PACKET_CHANNEL_CAP: usize =
+    dataplane_channel_cap(MemoryTier::default_const());
 
 type FlowSet = Arc<FlowTable<FlowData>>;
 pub(super) enum DataPlaneTcpIo {
@@ -392,7 +393,8 @@ where
         socket_context: SocketContext,
         l4_mux_options: L4MuxRuntimeOptions,
     ) -> Arc<Self> {
-        let (packet_sender, packet_recv) = mpsc::channel(DATAPLANE_PACKET_CHANNEL_CAP);
+        let memory_tier = runtime_config.memory_tier();
+        let (packet_sender, packet_recv) = mpsc::channel(dataplane_channel_cap(memory_tier));
         let l4_mux = L4MuxRuntime::new_with_options(
             runtime_config.clone(),
             peer_manager.clone(),
@@ -580,10 +582,11 @@ where
                     );
 
                     if let Some(cur_ipv4) = cur_ipv4 {
-                        net.lock().await.replace(SmoltcpPlane::new(
+                        net.lock().await.replace(SmoltcpPlane::new_with_tier(
                             cur_ipv4,
                             peer_manager.clone(),
                             packet_recv.clone(),
+                            runtime_config.memory_tier(),
                         ));
                         tracing::trace!(
                             ?cur_ipv4,

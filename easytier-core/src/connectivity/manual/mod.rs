@@ -42,6 +42,7 @@ use crate::{
 const MANUAL_PREFLIGHT_DEFAULT_PORT: u16 = 1000;
 const MAX_MANUAL_ENDPOINT_HOPS: usize = 16;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+const MANUAL_STEALTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn manual_default_port(url: &Url) -> u16 {
     crate::connectivity::protocol::protocol_default_port(url.scheme()).unwrap_or(11010)
@@ -306,6 +307,14 @@ impl Tunnel for ResolvedManualTunnel {
     fn info(&self) -> Option<TunnelInfo> {
         Some(self.info.clone())
     }
+
+    fn control_flush_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.inner.control_flush_notifier()
+    }
+
+    fn datagram_bypass_sink(&self) -> Option<crate::tunnel::DatagramBypassSink> {
+        self.inner.datagram_bypass_sink()
+    }
 }
 
 #[derive(Debug)]
@@ -363,6 +372,10 @@ impl ManualConnectorOptions {
         } else {
             protocol
                 .connect_timeout(url.scheme())
+                .or_else(|| {
+                    crate::connectivity::transport_priority::is_stealth_scheme(url.scheme())
+                        .then_some(MANUAL_STEALTH_CONNECT_TIMEOUT)
+                })
                 .unwrap_or(self.connect_timeout)
         }
     }
@@ -934,6 +947,28 @@ where
             endpoint.url.scheme()
         );
     }
+    let external_addrs = if uses_external_tunnel {
+        Some(
+            with_timeout_budget("resolve", started_at, connect_timeout, async {
+                let peer_manager = data.peer_manager.upgrade().ok_or_else(|| {
+                    anyhow::anyhow!("peer manager is gone, cannot resolve connector")
+                })?;
+                resolve_remote_addrs(
+                    peer_manager.as_ref(),
+                    data.host.as_ref(),
+                    data.dns.as_ref(),
+                    &endpoint.url,
+                    manual_default_port(&endpoint.url),
+                    data.options
+                        .socket_context(ManualTransport::External, ip_version),
+                )
+                .await
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
     let transport = (endpoint.url.scheme() != "ring" && !uses_external_tunnel)
         .then(|| ManualTransport::from_url(&endpoint.url))
         .transpose()?;
@@ -986,13 +1021,45 @@ where
             return connect_ring_tunnel(&data.ring_registry, &endpoint.url);
         }
         if uses_external_tunnel {
-            return data
-                .host
-                .connect_external_tunnel(&endpoint.url)
-                .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("host did not provide external tunnel for {}", endpoint.url)
-                });
+            let candidates = external_addrs.expect("external tunnel must resolve candidate addrs");
+            let total = candidates.len();
+            let mut last_error = None;
+            for (idx, remote_addr) in candidates.into_iter().enumerate() {
+                let remaining = connect_timeout
+                    .checked_sub(started_at.elapsed())
+                    .filter(|remaining| !remaining.is_zero())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("connect timeout after {:?}", started_at.elapsed())
+                    })?;
+                let remaining_count = (total - idx) as u32;
+                let attempt_timeout = if remaining_count <= 1 {
+                    remaining
+                } else {
+                    (remaining / remaining_count).max(Duration::from_millis(250).min(remaining))
+                };
+                let candidate_url = build_resolved_external_url(&endpoint.url, remote_addr)?;
+                match crate::foundation::time::timeout(
+                    attempt_timeout,
+                    data.host.connect_external_tunnel(&candidate_url),
+                )
+                .await
+                {
+                    Ok(Ok(Some(tunnel))) => return Ok(tunnel),
+                    Ok(Ok(None)) => {
+                        last_error = Some(anyhow::anyhow!(
+                            "host did not provide external tunnel for {candidate_url}"
+                        ));
+                    }
+                    Ok(Err(error)) => last_error = Some(error),
+                    Err(_) => {
+                        last_error =
+                            Some(anyhow::anyhow!("connect timeout after {attempt_timeout:?}"));
+                    }
+                }
+            }
+            return Err(last_error.unwrap_or_else(|| {
+                anyhow::anyhow!("no candidate addresses for {}", endpoint.url)
+            }));
         }
         let transport = transport.expect("non-Ring endpoint should have a transport");
         match resolved {
@@ -1076,6 +1143,36 @@ where
         .await?;
     tracing::info!(peer_id, %conn_id, %requested_url, "manual reconnect succeeded");
     Ok(())
+}
+
+fn is_usable_sni_domain(domain: &str) -> bool {
+    let trimmed = domain.trim().trim_end_matches('.');
+    let bytes = trimmed.as_bytes();
+    !(trimmed.is_empty()
+        || trimmed.parse::<IpAddr>().is_ok()
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || (bytes.len() >= 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".local")))
+}
+
+fn build_resolved_external_url(base_url: &Url, remote_addr: SocketAddr) -> anyhow::Result<Url> {
+    let mut resolved_url = base_url.clone();
+    if let Some(domain) = resolved_url
+        .domain()
+        .filter(|host| is_usable_sni_domain(host))
+        .map(str::to_owned)
+        && !resolved_url
+            .query_pairs()
+            .any(|(k, _)| k.eq_ignore_ascii_case("sni"))
+    {
+        resolved_url.query_pairs_mut().append_pair("sni", &domain);
+    }
+    resolved_url
+        .set_ip_host(remote_addr.ip())
+        .map_err(|_| anyhow::anyhow!("failed to set resolved IP host on {base_url}"))?;
+    resolved_url
+        .set_port(Some(remote_addr.port()))
+        .map_err(|_| anyhow::anyhow!("failed to set resolved port on {base_url}"))?;
+    Ok(resolved_url)
 }
 
 pub(crate) async fn resolve_remote_addrs<H>(
@@ -2199,5 +2296,200 @@ mod tests {
 
         local_pm.clear_resources().await;
         remote_pm.clear_resources().await;
+    }
+
+    #[test]
+    fn stealth_schemes_use_10s_connect_timeout_even_when_external() {
+        struct NoStealthTimeoutProtocol;
+
+        #[async_trait]
+        impl ClientProtocolUpgrader<()> for NoStealthTimeoutProtocol {
+            fn supports_scheme(&self, _scheme: &str) -> bool {
+                false
+            }
+
+            async fn upgrade_client(
+                &self,
+                _connected: ConnectedTransport<()>,
+                _requested_url: Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                unreachable!()
+            }
+        }
+
+        let options = ManualConnectorOptions::default();
+        assert_eq!(
+            options.connect_timeout(
+                &"quic-hy2://198.51.100.10:11014".parse().unwrap(),
+                &NoStealthTimeoutProtocol
+            ),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            options.connect_timeout(
+                &"tls-stealth://198.51.100.10:11014".parse().unwrap(),
+                &NoStealthTimeoutProtocol
+            ),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            options.connect_timeout(
+                &"tcp://198.51.100.10:11010".parse().unwrap(),
+                &NoStealthTimeoutProtocol
+            ),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_external_tunnel_filters_managed_ipv6_preserves_sni_and_delegates_flush_notifier()
+     {
+        use crate::{
+            config::{IpPrefix, peers::PeerRuntimeSnapshot},
+            host::{
+                packet::host_packet_channel,
+                testkit::{TestTcpSocket, TestUdpSocket},
+            },
+            peers::peer_manager::PortablePeerManagerConfig,
+            socket::tcp::TcpConnectOptions,
+            tunnel::{ring::create_ring_tunnel_pair, wrapper::TunnelWrapper},
+        };
+
+        struct CaptureExternalHost {
+            urls: Mutex<Vec<Url>>,
+        }
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for CaptureExternalHost {
+            type Socket = TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for CaptureExternalHost {
+            type Socket = TestUdpSocket;
+
+            async fn bind_udp(
+                &self,
+                _options: UdpBindOptions,
+            ) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for CaptureExternalHost {
+            async fn local_addr_for_remote(
+                &self,
+                remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                Ok(remote_addr)
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                Ok(ManualInterfaceAddrs {
+                    interface_ipv4s: Vec::new(),
+                    interface_ipv6s: Vec::new(),
+                    public_ipv6: None,
+                })
+            }
+
+            fn supports_external_tunnel(&self, scheme: &str) -> bool {
+                scheme == "quic-hy2"
+            }
+
+            async fn connect_external_tunnel(
+                &self,
+                url: &Url,
+            ) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
+                self.urls.lock().unwrap().push(url.clone());
+                anyhow::bail!("captured external url")
+            }
+        }
+
+        struct PassThroughProtocol;
+
+        #[async_trait]
+        impl ClientProtocolUpgrader<TestTcpSocket> for PassThroughProtocol {
+            fn supports_scheme(&self, _scheme: &str) -> bool {
+                false
+            }
+
+            async fn upgrade_client(
+                &self,
+                _connected: ConnectedTransport<TestTcpSocket>,
+                _requested_url: Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                unreachable!()
+            }
+        }
+
+        let mut runtime = PeerRuntimeSnapshot::default().runtime;
+        runtime.core.routes.ipv6 =
+            Some(IpPrefix::new("2001:db8:aaaa::1".parse().unwrap(), 64).unwrap());
+        let (l_tx, _l_rx) = host_packet_channel();
+        let local_pm = Arc::new(
+            PeerManagerCore::new_portable_for_test(PortablePeerManagerConfig::new(runtime), l_tx)
+                .unwrap(),
+        );
+        let host = Arc::new(CaptureExternalHost {
+            urls: Mutex::new(Vec::new()),
+        });
+        let dns = Arc::new(StaticDnsResolver {
+            ips: vec![
+                "2001:db8:aaaa::1".parse().unwrap(),
+                "198.51.100.77".parse().unwrap(),
+            ],
+            queries: Mutex::new(Vec::new()),
+        });
+        let manager = ManualConnectorManager::new(
+            local_pm.clone(),
+            host.clone(),
+            dns,
+            Arc::new(CyclingEndpointResolver),
+            Arc::new(PassThroughProtocol),
+            Arc::new(RingTunnelRegistry::default()),
+            ManualConnectorOptions::default(),
+            Arc::new(()),
+        );
+
+        let _ = reconnect_with_ip_version(
+            manager.data.clone(),
+            "quic-hy2://edge.example.com:11014".parse().unwrap(),
+            IpVersion::Both,
+            Instant::now(),
+            Duration::from_secs(10),
+        )
+        .await;
+
+        let captured = host.urls.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0].as_str(),
+            "quic-hy2://198.51.100.77:11014?sni=edge.example.com"
+        );
+
+        // Verify ResolvedManualTunnel delegates control_flush_notifier().
+        let (c_ring, _s_ring) = create_ring_tunnel_pair();
+        let (c_r, c_w) = c_ring.split();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let wrapped = apply_resolved_endpoint_info(
+            Box::new(TunnelWrapper::new(c_r, c_w, None).with_flush_notifier(notify.clone())),
+            "txt://discovery.example".parse().unwrap(),
+            vec!["txt".to_owned()],
+        );
+        assert!(Arc::ptr_eq(
+            &wrapped.control_flush_notifier().unwrap(),
+            &notify
+        ));
+
+        local_pm.clear_resources().await;
     }
 }

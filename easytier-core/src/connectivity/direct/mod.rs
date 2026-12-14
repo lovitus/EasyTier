@@ -68,6 +68,7 @@ const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
 const STEALTH_PHASE_A_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(60);
 const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const DIRECT_STEALTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 pub const STEALTH_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(400);
 const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
@@ -1304,16 +1305,25 @@ where
         Ok(())
     }
 
+    fn connect_timeout_for_url(&self, url: &Url) -> Duration {
+        if is_stealth_scheme(url.scheme()) {
+            DIRECT_STEALTH_CONNECT_TIMEOUT
+        } else {
+            DIRECT_CONNECT_TIMEOUT
+        }
+    }
+
     async fn connect_ordinary(
         &self,
         dst_peer_id: PeerId,
         url: Url,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        let connect_timeout = self.connect_timeout_for_url(&url);
         if self.host.supports_external_tunnel(url.scheme()) {
             let normalized = convert_idn_to_ascii(url.clone())?;
             let default_port = mapped_listener_port(&normalized)
                 .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
-            return crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
+            return crate::foundation::time::timeout(connect_timeout, async {
                 let remote_addr = resolve_remote_addr(
                     self.peer_manager.as_ref(),
                     self.host.as_ref(),
@@ -1360,7 +1370,7 @@ where
         let mut normalized = convert_idn_to_ascii(url.clone())?;
         let default_port = mapped_listener_port(&normalized)
             .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
-        crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
+        crate::foundation::time::timeout(connect_timeout, async {
             let remote_addr = resolve_remote_addr(
                 self.peer_manager.as_ref(),
                 self.host.as_ref(),
@@ -2845,5 +2855,173 @@ mod tests {
 
         local_pm.clear_resources().await;
         remote_pm.clear_resources().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_connect_ordinary_honors_10s_stealth_timeout_and_3s_ordinary_timeout() {
+        use crate::{
+            connectivity::manual::{ManualConnectorHost, ManualInterfaceAddrs},
+            socket::tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
+        };
+
+        struct SlowDialHost;
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for SlowDialHost {
+            type Socket = TestUdpSocket;
+
+            async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                TestHost::default().bind_udp(options).await
+            }
+        }
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for SlowDialHost {
+            type Socket = TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Ok(TestTcpSocket(tokio::io::duplex(64).0))
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for SlowDialHost {
+            async fn local_addr_for_remote(
+                &self,
+                remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                Ok(remote_addr)
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                Ok(ManualInterfaceAddrs {
+                    interface_ipv4s: Vec::new(),
+                    interface_ipv6s: Vec::new(),
+                    public_ipv6: None,
+                })
+            }
+
+            fn supports_external_tunnel(&self, scheme: &str) -> bool {
+                scheme == "quic-hy2"
+            }
+
+            async fn connect_external_tunnel(
+                &self,
+                _url: &Url,
+            ) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                anyhow::bail!("reached_external_hy2")
+            }
+        }
+
+        #[async_trait]
+        impl DirectConnectorHost for SlowDialHost {
+            async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
+                GetIpListResponse::default()
+            }
+
+            fn mapped_listeners(&self) -> Vec<Url> {
+                Vec::new()
+            }
+
+            fn is_local_ip(&self, _ip: &IpAddr) -> bool {
+                false
+            }
+
+            async fn preferred_ipv6_source(
+                &self,
+                _ip: Ipv6Addr,
+                _context: SocketContext,
+            ) -> Option<PreferredIpv6Source> {
+                None
+            }
+        }
+
+        struct SlowTlsProtocol;
+
+        #[async_trait]
+        impl ClientProtocolUpgrader<TestTcpSocket> for SlowTlsProtocol {
+            fn supports_scheme(&self, scheme: &str) -> bool {
+                matches!(scheme, "tcp" | "tls-stealth")
+            }
+
+            async fn upgrade_client(
+                &self,
+                _connected: ConnectedTransport<TestTcpSocket>,
+                _requested_url: Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                anyhow::bail!("reached_upgrade")
+            }
+        }
+
+        let (packet_tx, _packet_rx) = host_packet_channel();
+        let peer_manager = Arc::new(
+            PeerManagerCore::new_portable_for_test(
+                PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime),
+                packet_tx,
+            )
+            .unwrap(),
+        );
+        let data = DirectConnectorData {
+            peer_manager,
+            host: Arc::new(SlowDialHost),
+            protected_tcp_ports: Arc::default(),
+            stun: Arc::new(UnusedStunAndProtocol),
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(TestDns),
+            protocol: Arc::new(SlowTlsProtocol),
+            options: DirectConnectorOptions::default(),
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+            upgrade_cooldowns: parking_lot::Mutex::new(UpgradeCooldownTracker::new()),
+        };
+
+        assert_eq!(
+            data.connect_timeout_for_url(&"quic-hy2://198.51.100.1:11014".parse().unwrap()),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            data.connect_timeout_for_url(&"tls-stealth://198.51.100.1:11014".parse().unwrap()),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            data.connect_timeout_for_url(&"tcp://198.51.100.1:11010".parse().unwrap()),
+            Duration::from_secs(3)
+        );
+
+        // 4s tls-stealth dial must survive past 3s and reach upgrade_client ("reached_upgrade").
+        let tls_err = data
+            .connect_ordinary(2, "tls-stealth://198.51.100.1:11014".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            tls_err.to_string().contains("reached_upgrade"),
+            "4s tls-stealth dial must not time out at 3s: {tls_err:#}"
+        );
+
+        // 4s quic-hy2 external dial must survive past 3s too.
+        let hy2_err = data
+            .connect_ordinary(2, "quic-hy2://198.51.100.1:11014".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            hy2_err.to_string().contains("reached_external_hy2"),
+            "4s quic-hy2 dial must not time out at 3s: {hy2_err:#}"
+        );
+
+        // 4s tcp dial must still time out at 3s.
+        let tcp_err = data
+            .connect_ordinary(2, "tcp://198.51.100.1:11010".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            !tcp_err.to_string().contains("reached_upgrade"),
+            "4s tcp dial must still time out at 3s: {tcp_err:#}"
+        );
     }
 }

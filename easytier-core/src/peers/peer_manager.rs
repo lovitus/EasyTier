@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::Context;
 use arc_swap::ArcSwap;
+use atomic_shim::AtomicU64;
 use dashmap::DashMap;
 use quanta::Instant;
 use serde::{Deserialize, Serialize};
@@ -31,10 +32,7 @@ use crate::{
     events::CoreEventSink,
     foundation::{small_map_shard_amount, task::ExternalTaskSignal},
     host::packet::{HostPacket, HostPacketSender},
-    packet::{
-        CompressorAlgo, PacketType, ZCPacket,
-        compressor::{Compressor as _, DefaultCompressor},
-    },
+    packet::{CompressorAlgo, PacketType, ZCPacket, compressor::DefaultCompressor},
     proto::common::{Flags, PeerFeatureFlag, StunInfo, Url as ProtoUrl},
     proto::core_peer::peer::{ListPublicIpv6InfoResponse, PeerConnInfo, Route as CoreRoute},
     tunnel::{
@@ -66,7 +64,6 @@ use super::{
     peer_center::instance::PeerCenterPeerManagerTrait,
     peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
     public_ipv6::{CorePublicIpv6Runtime, PublicIpv6Runtime},
-    recv_packet_envelope_from_chan,
     relay_peer_map::RelayPeerMap,
     route::{
         ArcRoute, DisabledRoute, ForeignNetworkRouteInfoMap, NextHopPolicy, Route, RouteInterface,
@@ -452,13 +449,56 @@ pub(crate) async fn close_untrusted_credential_peers<F>(
     }
 }
 
+const NIC_DROP_WARN_INTERVAL_MS: u64 = 5_000;
+
 struct NicPacketProcessor {
     nic_channel: HostPacketSender,
+    drop_counter: CounterHandle,
+    started_at: Instant,
+    last_drop_warn_ms: AtomicU64,
+}
+
+impl NicPacketProcessor {
+    fn new(nic_channel: HostPacketSender, drop_counter: CounterHandle) -> Self {
+        Self {
+            nic_channel,
+            drop_counter,
+            started_at: Instant::now(),
+            last_drop_warn_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn record_nic_drop(&self, error: &impl std::fmt::Debug) {
+        self.drop_counter.inc();
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let last_warn_ms = self.last_drop_warn_ms.load(Ordering::Relaxed);
+        if (last_warn_ms == u64::MAX
+            || elapsed_ms.saturating_sub(last_warn_ms) >= NIC_DROP_WARN_INTERVAL_MS)
+            && self
+                .last_drop_warn_ms
+                .compare_exchange(
+                    last_warn_ms,
+                    elapsed_ms,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            tracing::warn!(
+                ?error,
+                drops = self.drop_counter.get(),
+                "dropping packet because nic channel is full"
+            );
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl PeerPacketFilter for NicPacketProcessor {
-    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+    fn try_process_packet_from_peer_sync(
+        &self,
+        packet: ZCPacket,
+    ) -> Result<PeerPacketFilterResult, ZCPacket> {
         let hdr = packet.peer_manager_header().unwrap();
         if hdr.packet_type == PacketType::Data as u8 && !hdr.is_not_send_to_tun() {
             if hdr.is_encrypted() || hdr.is_compressed() {
@@ -469,21 +509,25 @@ impl PeerPacketFilter for NicPacketProcessor {
                     compressed = hdr.is_compressed(),
                     "dropping packet before nic because it is not fully decoded"
                 );
-                return PeerPacketFilterResult::Consumed;
+                return Ok(PeerPacketFilterResult::Consumed);
             }
             tracing::trace!(?packet, "send packet to nic channel");
             if let Err(error) = self
                 .nic_channel
                 .try_send(HostPacket::from_core_packet(packet))
             {
-                tracing::trace!(
-                    ?error,
-                    "dropping packet because nic channel cannot accept it"
-                );
+                self.record_nic_drop(&error);
             }
-            PeerPacketFilterResult::Consumed
+            Ok(PeerPacketFilterResult::Consumed)
         } else {
-            PeerPacketFilterResult::Pass(packet)
+            Ok(PeerPacketFilterResult::Pass(packet))
+        }
+    }
+
+    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+        match self.try_process_packet_from_peer_sync(packet) {
+            Ok(result) => result,
+            Err(packet) => PeerPacketFilterResult::Pass(packet),
         }
     }
 }
@@ -494,7 +538,10 @@ struct PeerRpcPacketProcessor {
 
 #[async_trait::async_trait]
 impl PeerPacketFilter for PeerRpcPacketProcessor {
-    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+    fn try_process_packet_from_peer_sync(
+        &self,
+        packet: ZCPacket,
+    ) -> Result<PeerPacketFilterResult, ZCPacket> {
         let hdr = packet.peer_manager_header().unwrap();
         if hdr.packet_type == PacketType::TaRpc as u8
             || hdr.packet_type == PacketType::RpcReq as u8
@@ -506,9 +553,16 @@ impl PeerPacketFilter for PeerRpcPacketProcessor {
                     "dropping peer rpc packet because bounded ingress queue is full"
                 );
             }
-            PeerPacketFilterResult::Consumed
+            Ok(PeerPacketFilterResult::Consumed)
         } else {
-            PeerPacketFilterResult::Pass(packet)
+            Ok(PeerPacketFilterResult::Pass(packet))
+        }
+    }
+
+    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+        match self.try_process_packet_from_peer_sync(packet) {
+            Ok(result) => result,
+            Err(packet) => PeerPacketFilterResult::Pass(packet),
         }
     }
 }
@@ -704,12 +758,16 @@ fn append_nic_pipeline(pipeline: &NicPacketPipeline, entry: NicPipelineEntry) {
 async fn init_packet_process_pipeline(
     peer_packet_process_pipeline: &PeerPacketPipeline,
     nic_channel: HostPacketSender,
+    nic_channel_drops: CounterHandle,
     peer_rpc_tspt_sender: mpsc::Sender<ZCPacket>,
 ) {
     // for tun/tap ip/eth packet.
     append_peer_pipeline(
         peer_packet_process_pipeline,
-        permanent_peer_pipeline_entry(Box::new(NicPacketProcessor { nic_channel })),
+        permanent_peer_pipeline_entry(Box::new(NicPacketProcessor::new(
+            nic_channel,
+            nic_channel_drops,
+        ))),
     );
 
     // for peer rpc packet
@@ -2227,9 +2285,14 @@ impl PeerManagerCore {
             self.add_route(route).await;
         }
 
+        let nic_channel_drops = self.context.stats_manager().get_counter(
+            MetricName::NicChannelDrops,
+            LabelSet::new().with_label_type(LabelType::NetworkName(self.context.network_name())),
+        );
         init_packet_process_pipeline(
             &self.peer_packet_process_pipeline,
             self.nic_channel.clone(),
+            nic_channel_drops,
             self.peer_rpc_tspt.packet_sender(),
         )
         .await;
@@ -2887,16 +2950,26 @@ impl PeerMaintenanceTasks {
     }
 }
 
+pub(crate) fn capture_pre_encrypt_aqm_metadata(packet: &mut ZCPacket) {
+    if packet.flow_hash().is_none() {
+        let h = crate::packet::flow::derive_aqm_flow_hash(packet);
+        packet.set_flow_hash(h);
+    }
+    if !packet.is_aqm_droppable() && crate::tunnel::mpsc::is_unencrypted_aqm_droppable(packet) {
+        packet.set_aqm_droppable(true);
+    }
+}
+
 pub(crate) async fn try_compress_and_encrypt(
     compress_algo: CompressorAlgo,
     encryptor: &Arc<dyn Encryptor + 'static>,
     msg: &mut ZCPacket,
     secure_mode_enabled: bool,
 ) -> Result<(), Error> {
+    msg.for_each_packet_mut(capture_pre_encrypt_aqm_metadata);
     let compressor = DefaultCompressor {};
     compressor
-        .compress(msg, compress_algo)
-        .await
+        .compress_sync(msg, compress_algo)
         .with_context(|| "compress failed")?;
     if !secure_mode_enabled {
         encryptor.encrypt(msg).with_context(|| "encrypt failed")?;
@@ -3115,8 +3188,9 @@ impl PeerOutboundPacketRouter {
         self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
 
         if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
-            msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
+            msg.set_flow_key(crate::packet::flow::parse_flow_key(&msg));
         }
+        msg.for_each_packet_mut(capture_pre_encrypt_aqm_metadata);
 
         self.counters
             .compress_tx_bytes_before
@@ -3124,8 +3198,7 @@ impl PeerOutboundPacketRouter {
 
         let compressor = DefaultCompressor {};
         compressor
-            .compress(&mut msg, self.data_compress_algo)
-            .await
+            .compress_sync(&mut msg, self.data_compress_algo)
             .with_context(|| "compress failed")?;
 
         let deferred_encryptor = (!self.is_secure_mode_enabled).then_some(self.encryptor.as_ref());
@@ -3180,8 +3253,7 @@ impl PeerOutboundPacketRouter {
 
         let compressor = DefaultCompressor {};
         compressor
-            .compress(&mut msg, self.data_compress_algo)
-            .await
+            .compress_sync(&mut msg, self.data_compress_algo)
             .with_context(|| "compress failed")?;
 
         let deferred_encryptor = (!self.is_secure_mode_enabled).then_some(self.encryptor.as_ref());
@@ -3319,6 +3391,22 @@ impl PeerOutboundPacketRouter {
             .collect()
     }
 
+    async fn lookup_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
+        if self.route.supports_sync_ip_lookup() {
+            self.route.get_peer_id_by_ipv4_sync(ipv4_addr)
+        } else {
+            self.peers.get_peer_id_by_ipv4(ipv4_addr).await
+        }
+    }
+
+    async fn lookup_peer_id_by_ipv6(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
+        if self.route.supports_sync_ip_lookup() {
+            self.route.get_peer_id_by_ipv6_sync(ipv6_addr)
+        } else {
+            self.peers.get_peer_id_by_ipv6(ipv6_addr).await
+        }
+    }
+
     pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
@@ -3327,7 +3415,7 @@ impl PeerOutboundPacketRouter {
                 &self.peers.list_route_infos().await,
                 self.my_peer_id,
             ));
-        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr).await {
+        } else if let Some(peer_id) = self.lookup_peer_id_by_ipv4(ipv4_addr).await {
             dst_peers.push(peer_id);
         } else if !self
             .context
@@ -3337,7 +3425,7 @@ impl PeerOutboundPacketRouter {
                 let IpAddr::V4(exit_node) = exit_node else {
                     continue;
                 };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await {
+                if let Some(peer_id) = self.lookup_peer_id_by_ipv4(exit_node).await {
                     dst_peers.push(peer_id);
                     is_exit_node = true;
                     break;
@@ -3365,7 +3453,7 @@ impl PeerOutboundPacketRouter {
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
             dst_peers.extend(self.peers.list_routes().await.iter().map(|x| *x.key()));
-        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(ipv6_addr).await {
+        } else if let Some(peer_id) = self.lookup_peer_id_by_ipv6(ipv6_addr).await {
             dst_peers.push(peer_id);
         } else if !ipv6_addr.is_unicast_link_local()
             && !self
@@ -3380,7 +3468,7 @@ impl PeerOutboundPacketRouter {
                     let IpAddr::V6(exit_node) = exit_node else {
                         continue;
                     };
-                    if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await {
+                    if let Some(peer_id) = self.lookup_peer_id_by_ipv6(exit_node).await {
                         dst_peers.push(peer_id);
                         is_exit_node = true;
                         break;
@@ -3436,7 +3524,8 @@ impl PeerOutboundPacketRouter {
             ip_addr = meta.destination;
         }
 
-        msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
+        msg.set_flow_key(crate::packet::flow::parse_flow_key(&msg));
+        msg.for_each_packet_mut(capture_pre_encrypt_aqm_metadata);
 
         let packet_policy = self.context.packet_policy();
         let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
@@ -3470,8 +3559,7 @@ impl PeerOutboundPacketRouter {
 
         let compressor = DefaultCompressor {};
         compressor
-            .compress(&mut msg, self.data_compress_algo)
-            .await
+            .compress_sync(&mut msg, self.data_compress_algo)
             .with_context(|| "compress failed")?;
 
         let deferred_encryptor = (!self.is_secure_mode_enabled).then_some(self.encryptor.as_ref());
@@ -3541,18 +3629,17 @@ impl PeerOutboundPacketRouter {
 
         if errs.is_empty() {
             Ok(())
+        } else if errs
+            .iter()
+            .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
+        {
+            tracing::debug!(?errs, "send_msg hit buffer full");
+            // Keep congestion distinguishable from fatal send failures,
+            // including when a fanout packet encounters multiple full queues.
+            Err(TunnelError::BufferFull.into())
         } else {
             tracing::error!(?errs, "send_msg has error");
-            if errs
-                .iter()
-                .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
-            {
-                // Keep congestion distinguishable from fatal send failures,
-                // including when a fanout packet encounters multiple full queues.
-                Err(TunnelError::BufferFull.into())
-            } else {
-                Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
-            }
+            Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
         }
     }
 }
@@ -3664,30 +3751,39 @@ impl PeerPacketRouter {
 
     pub async fn run(mut self) {
         tracing::trace!("start_peer_recv");
-        while let Ok(envelope) = recv_packet_envelope_from_chan(&mut self.packet_recv).await {
-            let (ret, ingress) = envelope.into_parts();
-            let disable_relay_data = self.context.disable_relay_data();
-            let destination_is_attached = ret
-                .peer_manager_header()
-                .is_some_and(|header| self.peers.has_direct_attached_peer(header.to_peer_id.get()));
-            let drop_foreign_relay_data = disable_relay_data
-                && is_relay_data_zc_packet(&ret)
-                && !ingress.is_attached()
-                && !destination_is_attached;
-            let Err(ret) = try_handle_foreign_network_packet(
-                ret,
-                self.my_peer_id,
-                &self.peers,
-                &self.foreign_network_manager,
-                self.stats_mgr.as_ref(),
-                drop_foreign_relay_data,
-            )
+        const ROUTER_BATCH_LIMIT: usize = 32;
+        let mut batch = Vec::with_capacity(ROUTER_BATCH_LIMIT);
+        while self
+            .packet_recv
+            .recv_batch(&mut batch, ROUTER_BATCH_LIMIT)
             .await
-            else {
-                continue;
-            };
+            > 0
+        {
+            for envelope in batch.drain(..) {
+                let (ret, ingress) = envelope.into_parts();
+                let disable_relay_data = self.context.disable_relay_data();
+                let destination_is_attached = ret.peer_manager_header().is_some_and(|header| {
+                    self.peers.has_direct_attached_peer(header.to_peer_id.get())
+                });
+                let drop_foreign_relay_data = disable_relay_data
+                    && is_relay_data_zc_packet(&ret)
+                    && !ingress.is_attached()
+                    && !destination_is_attached;
+                let Err(ret) = try_handle_foreign_network_packet(
+                    ret,
+                    self.my_peer_id,
+                    &self.peers,
+                    &self.foreign_network_manager,
+                    self.stats_mgr.as_ref(),
+                    drop_foreign_relay_data,
+                )
+                .await
+                else {
+                    continue;
+                };
 
-            self.handle_packet(ret, disable_relay_data, ingress).await;
+                self.handle_packet(ret, disable_relay_data, ingress).await;
+            }
         }
         panic!("done_peer_recv");
     }
@@ -3760,6 +3856,7 @@ impl PeerPacketRouter {
                 let header = packet.mut_peer_manager_header().unwrap();
                 header.forward_counter = forward_counter;
                 header.set_latency_first(latency_first);
+                capture_pre_encrypt_aqm_metadata(packet);
             });
 
             if from_peer_id == self.my_peer_id {
@@ -3928,7 +4025,7 @@ impl PeerPacketRouter {
         self.counters.compress_rx_bytes_before.add(buf_len as u64);
 
         let compressor = DefaultCompressor {};
-        if let Err(e) = compressor.decompress(&mut ret).await {
+        if let Err(e) = compressor.decompress_sync(&mut ret) {
             tracing::error!(?e, "decompress failed");
             return;
         }
@@ -3962,7 +4059,11 @@ async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) 
             let Some(filter) = pipeline.filter_if_active() else {
                 continue;
             };
-            match filter.try_process_packet_from_peer(packet).await {
+            let res = match filter.try_process_packet_from_peer_sync(packet) {
+                Ok(res) => res,
+                Err(packet) => filter.try_process_packet_from_peer(packet).await,
+            };
+            match res {
                 PeerPacketFilterResult::Consumed => continue 'packets,
                 PeerPacketFilterResult::Pass(next) => packet = next,
                 PeerPacketFilterResult::PassBatch(packets) => {
@@ -4111,6 +4212,7 @@ pub(crate) async fn try_handle_foreign_network_packet(
                 .unwrap()
                 .to_peer_id
                 .set(to_peer_id);
+            capture_pre_encrypt_aqm_metadata(packet);
         });
 
         // packet is generated from foreign network mgr and should be forward to other peer
@@ -4299,7 +4401,7 @@ pub(crate) fn can_accept_unencrypted_local_data(
             || matches!(
                 ingress,
                 PeerPacketIngress::Peer { peer_id, .. }
-                    if peer_id == from_peer_id && to_peer_id == my_peer_id
+                    if peer_id == from_peer_id && to_peer_id == my_peer_id && forward_counter <= 1
             )
     } else if enable_encryption {
         local_loopback
@@ -4312,6 +4414,7 @@ pub(crate) fn can_accept_unencrypted_local_data(
 }
 
 fn populate_l4_mux_metadata(msg: &mut ZCPacket, from_peer_id: PeerId, dst_peer_id: PeerId) {
+    msg.for_each_packet_mut(capture_pre_encrypt_aqm_metadata);
     let need_shard_key = msg.l4_mux_shard_key().is_none();
     let (is_data, shard_key) = {
         let Some(hdr) = msg.peer_manager_header() else {
@@ -4663,7 +4766,9 @@ mod tests {
             .send(HostPacket::copy_from_payload(b"queued"))
             .await
             .unwrap();
-        let processor = NicPacketProcessor { nic_channel };
+        let drop_counter =
+            StatsManager::new().get_counter(MetricName::NicChannelDrops, LabelSet::new());
+        let processor = NicPacketProcessor::new(nic_channel, drop_counter.clone());
         let mut packet = ZCPacket::new_with_payload(b"next");
         packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
 
@@ -4675,6 +4780,7 @@ mod tests {
 
         assert!(result.is_ok(), "a full host queue blocked the peer router");
         assert!(matches!(result.unwrap(), PeerPacketFilterResult::Consumed));
+        assert_eq!(drop_counter.get(), 1);
         assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"queued");
     }
 
@@ -4934,7 +5040,7 @@ mod tests {
             let mut packet = ZCPacket::new_with_payload(&bytes);
             packet.fill_peer_manager_hdr(core.my_peer_id(), core.my_peer_id(), packet_type as u8);
             packet.mut_peer_manager_header().unwrap().set_no_proxy(true);
-            assert!(packet.flow_key.is_none());
+            assert!(packet.flow_key().is_none());
             core.send_msg_for_proxy(packet, core.my_peer_id())
                 .await
                 .unwrap();
@@ -4942,7 +5048,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(received.flow_key, key, "{packet_type:?}/{fragment_flags}");
+            assert_eq!(received.flow_key(), key, "{packet_type:?}/{fragment_flags}");
             assert_eq!(received.payload(), bytes);
         }
         core.clear_resources().await;
@@ -6056,5 +6162,51 @@ mod tests {
 
         acceptor.clear_resources().await;
         initiator.clear_resources().await;
+    }
+
+    #[test]
+    fn can_accept_unencrypted_local_data_secure_mode_enforces_single_hop_without_transport_auth() {
+        let unauth_direct = PeerPacketIngress::Peer {
+            peer_id: 10,
+            conn_id: uuid::Uuid::from_u128(10),
+            origin: PeerConnectionOrigin::Direct,
+            transport_authenticated_aead: false,
+        };
+        assert!(can_accept_unencrypted_local_data(
+            20,
+            10,
+            20,
+            1,
+            unauth_direct,
+            true,
+            true,
+        ));
+        assert!(can_accept_unencrypted_local_data(
+            20,
+            10,
+            20,
+            0,
+            unauth_direct,
+            true,
+            true,
+        ));
+        assert!(!can_accept_unencrypted_local_data(
+            20,
+            10,
+            20,
+            2,
+            unauth_direct,
+            true,
+            true,
+        ));
+        assert!(!can_accept_unencrypted_local_data(
+            20,
+            10,
+            20,
+            1,
+            unauth_direct,
+            true,
+            false,
+        ));
     }
 }

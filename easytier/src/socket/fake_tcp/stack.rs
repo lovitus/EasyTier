@@ -48,7 +48,7 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 use tokio::sync::broadcast;
@@ -61,20 +61,27 @@ const MPMC_BUFFER_LEN: usize = 512;
 const EARLY_PACKET_TTL: StdDuration = StdDuration::from_secs(5);
 const MAX_EARLY_PACKET_TUPLES: usize = 64;
 const MAX_EARLY_PACKETS_PER_TUPLE: usize = 8;
+const MAX_SEQ_ACK_ADVANCE: u32 = 16 * 1024 * 1024;
+#[cfg(test)]
 const TCP_OPTION_END: u8 = 0;
+#[cfg(test)]
 const TCP_OPTION_NOP: u8 = 1;
+#[cfg(test)]
 const TCP_OPTION_SACK: u8 = 5;
 
+#[cfg(test)]
 struct TcpOptionIter<'a> {
     remaining: &'a [u8],
 }
 
+#[cfg(test)]
 impl<'a> TcpOptionIter<'a> {
     fn new(options: &'a [u8]) -> Self {
         Self { remaining: options }
     }
 }
 
+#[cfg(test)]
 impl<'a> Iterator for TcpOptionIter<'a> {
     type Item = (u8, &'a [u8]);
 
@@ -218,6 +225,12 @@ pub enum State {
     Established,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeTcpTrySendError {
+    WouldBlock,
+    Closed,
+}
+
 pub struct Socket {
     shared: Arc<Shared>,
     tun: Arc<dyn Tun>,
@@ -229,6 +242,8 @@ pub struct Socket {
     seq: AtomicU32,
     ack: AtomicU32,
     last_ack: AtomicU32,
+    seq_initialized: AtomicBool,
+    ack_initialized: AtomicBool,
     state: AtomicCell<State>,
 }
 
@@ -265,10 +280,20 @@ impl Socket {
                 seq: AtomicU32::new(0),
                 ack: AtomicU32::new(ack.unwrap_or(0)),
                 last_ack: AtomicU32::new(ack.unwrap_or(0)),
+                seq_initialized: AtomicBool::new(false),
+                ack_initialized: AtomicBool::new(false),
                 state: AtomicCell::new(state),
             },
             incoming_tx,
         )
+    }
+
+    pub(super) fn incoming_stream(&self) -> flume::r#async::RecvStream<'static, Bytes> {
+        self.incoming.clone().into_stream()
+    }
+
+    pub(super) fn state_is_idle(&self) -> bool {
+        self.state.load() == State::Idle
     }
 
     fn build_tcp_packet(&self, flags: u8, payload: Option<&[u8]>) -> Bytes {
@@ -292,16 +317,33 @@ impl Socket {
     /// This method takes `&self`, and it can be called safely by multiple threads
     /// at the same time.
     ///
-    /// A return of `None` means the Tun socket returned an error
-    /// and this socket must be closed.
-    pub fn try_send(&self, payload: &[u8]) -> Option<()> {
+    /// Returns `WouldBlock` on transient driver backpressure without advancing `seq`,
+    /// or `Closed` when the socket or underlying TUN device is closed.
+    pub fn try_send(&self, payload: &[u8]) -> Result<(), FakeTcpTrySendError> {
         match self.state.load() {
             State::Established => {
                 let buf = self.build_tcp_packet(TCP_FLAG_ACK, Some(payload));
-                self.seq.fetch_add(payload.len() as u32, Ordering::Relaxed);
-                self.tun.try_send(&buf).ok().and(Some(()))
+                match self.tun.try_send(&buf) {
+                    Ok(()) => {
+                        self.seq.fetch_add(payload.len() as u32, Ordering::Relaxed);
+                        self.seq_initialized.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) || is_transient_send_os_error(&err) =>
+                    {
+                        Err(FakeTcpTrySendError::WouldBlock)
+                    }
+                    Err(err) => {
+                        tracing::debug!(?err, "FakeTCP tun try_send failed");
+                        Err(FakeTcpTrySendError::Closed)
+                    }
+                }
             }
-            _ => unreachable!(),
+            State::Idle | State::SynSent => Err(FakeTcpTrySendError::Closed),
         }
     }
 
@@ -311,6 +353,67 @@ impl Socket {
             let _ = self.tun.try_send(&buf);
             self.state.store(State::Idle);
         }
+    }
+
+    pub(super) fn process_established_packet(
+        &self,
+        raw_buf: &Bytes,
+        buf: &mut BytesMut,
+    ) -> Option<usize> {
+        let Some((src_mac, dst_mac, _v4_packet, tcp_packet)) = parse_ip_packet(raw_buf) else {
+            trace!("Dropping malformed fake tcp packet for established socket");
+            return Some(0);
+        };
+
+        tracing::trace!(
+            "Socket received TCP packet from {}({:?}) to {}({:?}): {:?}",
+            self.remote_addr,
+            src_mac,
+            self.local_addr,
+            dst_mac,
+            tcp_packet
+        );
+
+        self.remote_mac.store(Some(src_mac));
+
+        if tcp_packet.rst() {
+            info!("Connection {} reset by peer", self);
+            self.state.store(State::Idle);
+            return None;
+        }
+
+        if tcp_packet.ack() && tcp_packet.payload().is_empty() {
+            let incoming_ack = tcp_packet.ack_number().0 as u32;
+            if !self.seq_initialized.swap(true, Ordering::AcqRel) {
+                self.seq.store(incoming_ack, Ordering::Relaxed);
+            } else {
+                let cur_seq = self.seq.load(Ordering::Relaxed);
+                let delta = incoming_ack.wrapping_sub(cur_seq);
+                if delta > 0 && delta <= MAX_SEQ_ACK_ADVANCE {
+                    self.seq.store(incoming_ack, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let payload = tcp_packet.payload();
+
+        let new_ack = (tcp_packet.seq_number().0 as u32).wrapping_add(payload.len() as u32);
+        if !self.ack_initialized.swap(true, Ordering::AcqRel) {
+            self.ack.store(new_ack, Ordering::Relaxed);
+        } else {
+            let cur_ack = self.ack.load(Ordering::Relaxed);
+            let delta = new_ack.wrapping_sub(cur_ack);
+            if delta > 0 && delta <= MAX_SEQ_ACK_ADVANCE {
+                self.ack.store(new_ack, Ordering::Relaxed);
+            }
+        }
+
+        if payload.is_empty() {
+            return Some(0);
+        }
+
+        buf.extend_from_slice(payload);
+        Some(payload.len())
     }
 
     /// Attempt to receive a datagram from the other end.
@@ -334,85 +437,10 @@ impl Socket {
                         return None;
                     };
 
-                    let Some((src_mac, dst_mac, _v4_packet, tcp_packet)) =
-                        parse_ip_packet(&raw_buf)
-                    else {
-                        trace!("Dropping malformed fake tcp packet for established socket");
-                        continue;
-                    };
-
-                    tracing::trace!(
-                        "Socket received TCP packet from {}({:?}) to {}({:?}): {:?}",
-                        self.remote_addr,
-                        src_mac,
-                        self.local_addr,
-                        dst_mac,
-                        tcp_packet
-                    );
-
-                    self.remote_mac.store(Some(src_mac));
-
-                    if tcp_packet.rst() {
-                        info!("Connection {} reset by peer", self);
-                        return None;
+                    match self.process_established_packet(&raw_buf, buf) {
+                        Some(0) => continue,
+                        other => return other,
                     }
-
-                    if tcp_packet.ack() && tcp_packet.payload().is_empty() {
-                        self.seq
-                            .store(tcp_packet.ack_number().0 as u32, Ordering::Relaxed);
-                    }
-
-                    let payload = tcp_packet.payload();
-
-                    let new_ack =
-                        (tcp_packet.seq_number().0 as u32).wrapping_add(payload.len() as u32);
-                    self.ack.store(new_ack, Ordering::Relaxed);
-
-                    for (kind, option_payload) in TcpOptionIter::new(tcp_packet.options()) {
-                        if kind == TCP_OPTION_SACK {
-                            // SACK 选项类型为 5
-                            for chunk in option_payload.chunks(8) {
-                                if chunk.len() != 8 {
-                                    continue;
-                                }
-                                let left = tcp_packet.ack_number().0 as u32;
-                                let right = u32::from_be_bytes(chunk[0..4].try_into().unwrap());
-                                let len = right.wrapping_sub(left);
-
-                                let sack_end = u32::from_be_bytes(chunk[4..8].try_into().unwrap());
-                                if len == 0 || sack_end <= left {
-                                    continue;
-                                }
-
-                                let send_len = std::cmp::min(len, 1400) as usize;
-                                let data = vec![0u8; send_len];
-
-                                let buf = build_tcp_packet(
-                                    self.local_mac,
-                                    self.remote_mac.load().unwrap_or_default(),
-                                    self.local_addr,
-                                    self.remote_addr,
-                                    left,
-                                    self.ack.load(Ordering::Relaxed),
-                                    TCP_FLAG_ACK,
-                                    Some(&data),
-                                );
-
-                                if let Err(e) = self.tun.try_send(&buf) {
-                                    tracing::error!("Failed to send SACK response: {}", e);
-                                }
-                                break;
-                            }
-                        }
-                    }
-
-                    if payload.is_empty() {
-                        continue;
-                    }
-
-                    buf.extend_from_slice(payload);
-
-                    return Some(payload.len());
                 }
                 State::SynSent => {
                     let Ok(Ok(buf)) = time::timeout(TIMEOUT, self.incoming.recv_async()).await
@@ -428,6 +456,7 @@ impl Socket {
 
                     if tcp_packet.rst() {
                         tracing::trace!("Connection {} reset by peer", self);
+                        self.state.store(State::Idle);
                         return None;
                     }
 
@@ -435,17 +464,19 @@ impl Socket {
                         // found our SYN + ACK
                         self.seq
                             .store(tcp_packet.ack_number().0 as u32, Ordering::Relaxed);
+                        self.seq_initialized.store(true, Ordering::Release);
                         self.ack.store(
                             (tcp_packet.seq_number().0 as u32).wrapping_add(1),
                             Ordering::Relaxed,
                         );
+                        self.ack_initialized.store(true, Ordering::Release);
                         self.remote_mac.store(Some(src_mac));
                         self.state.store(State::Established);
                         return Some(0);
                     }
                 }
 
-                _ => unreachable!(),
+                State::Idle => return None,
             }
         }
     }
@@ -456,6 +487,21 @@ impl Socket {
 
     pub fn remote_addr(&self) -> SocketAddr {
         self.remote_addr
+    }
+}
+
+fn is_transient_send_os_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            err.raw_os_error(),
+            Some(nix::libc::ENOBUFS | nix::libc::EAGAIN)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
     }
 }
 
@@ -917,5 +963,125 @@ mod tests {
             .expect("buffered early packet should be delivered immediately")
             .unwrap();
         assert_eq!(&buf[..len], b"first-handshake");
+    }
+
+    #[tokio::test]
+    async fn sack_option_does_not_inject_zero_bytes_and_seq_ack_stay_monotonic() {
+        use smoltcp::wire::{Ipv4Packet, TcpPacket};
+
+        #[derive(Default)]
+        struct CaptureTun {
+            sent: std::sync::Mutex<Vec<Bytes>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Tun for CaptureTun {
+            async fn recv(&self, _packet: &mut BytesMut) -> Result<usize, io::Error> {
+                std::future::pending().await
+            }
+
+            fn try_send(&self, packet: &Bytes) -> Result<(), io::Error> {
+                self.sent.lock().unwrap().push(packet.clone());
+                Ok(())
+            }
+
+            fn driver_type(&self) -> &'static str {
+                "capture"
+            }
+        }
+
+        let tun = Arc::new(CaptureTun::default());
+        let stack = Stack::new(tun.clone(), None);
+        let local: SocketAddr = "192.0.2.1:11013".parse().unwrap();
+        let remote: SocketAddr = "198.51.100.2:40000".parse().unwrap();
+        let socket = stack
+            .try_alloc_established_socket(local, remote, State::Established)
+            .unwrap();
+
+        // Build an ACK packet with a SACK option block; must NOT inject zero-byte payload.
+        let base = build_tcp_packet(
+            MacAddr::default(),
+            MacAddr::default(),
+            remote,
+            local,
+            5000,
+            1000,
+            TCP_FLAG_ACK,
+            None,
+        );
+        let eth_len = smoltcp::wire::ETHERNET_HEADER_LEN;
+        let ip_len = smoltcp::wire::IPV4_HEADER_LEN;
+        let sack_opt = [
+            TCP_OPTION_NOP,
+            TCP_OPTION_NOP,
+            TCP_OPTION_SACK,
+            10,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            4,
+            200,
+        ];
+        let mut with_sack = BytesMut::with_capacity(base.len() + sack_opt.len());
+        with_sack.extend_from_slice(&base);
+        with_sack.extend_from_slice(&sack_opt);
+        {
+            let mut tcp = TcpPacket::new_unchecked(&mut with_sack[eth_len + ip_len..]);
+            tcp.set_header_len((smoltcp::wire::TCP_HEADER_LEN + sack_opt.len()) as u8);
+            let total_ip_len = with_sack.len() - eth_len;
+            let mut v4 = Ipv4Packet::new_unchecked(&mut with_sack[eth_len..]);
+            v4.set_total_len(total_ip_len as u16);
+            v4.fill_checksum();
+        }
+        let with_sack = with_sack.freeze();
+        let mut out = BytesMut::new();
+        assert_eq!(
+            socket.process_established_packet(&with_sack, &mut out),
+            Some(0)
+        );
+        assert!(
+            tun.sent.lock().unwrap().is_empty(),
+            "SACK must not inject fake zero-byte segments"
+        );
+        assert_eq!(socket.seq.load(Ordering::Relaxed), 1000);
+        assert_eq!(socket.ack.load(Ordering::Relaxed), 5000);
+
+        // Stale/reordered lower ACK must not move seq backwards.
+        let stale_ack = build_tcp_packet(
+            MacAddr::default(),
+            MacAddr::default(),
+            remote,
+            local,
+            4900,
+            900,
+            TCP_FLAG_ACK,
+            None,
+        );
+        assert_eq!(
+            socket.process_established_packet(&stale_ack, &mut out),
+            Some(0)
+        );
+        assert_eq!(socket.seq.load(Ordering::Relaxed), 1000);
+        assert_eq!(socket.ack.load(Ordering::Relaxed), 5000);
+
+        // Higher ACK and payload advance seq/ack monotonically.
+        let data_pkt = build_tcp_packet(
+            MacAddr::default(),
+            MacAddr::default(),
+            remote,
+            local,
+            5000,
+            1000,
+            TCP_FLAG_ACK,
+            Some(b"hello"),
+        );
+        assert_eq!(
+            socket.process_established_packet(&data_pkt, &mut out),
+            Some(5)
+        );
+        assert_eq!(socket.ack.load(Ordering::Relaxed), 5005);
     }
 }

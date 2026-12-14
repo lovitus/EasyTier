@@ -111,9 +111,14 @@ where
                 return Poll::Ready(Some(packet));
             }
 
+            #[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
+            const BASE_SPARE_LIMIT: usize = 32 * 1024;
+            #[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
+            const BASE_SPARE_LIMIT: usize = 16 * 1024;
+
             let base_spare = (*this.max_packet_size)
                 .saturating_add(TCP_TUNNEL_HEADER_SIZE)
-                .clamp(1, 4096);
+                .clamp(1, BASE_SPARE_LIMIT);
             let needed_spare = if this.buf.len() >= TCP_TUNNEL_HEADER_SIZE {
                 let expected_total = TCP_TUNNEL_HEADER_SIZE.saturating_add(
                     TCPTunnelHeader::ref_from_prefix(&this.buf[..])
@@ -257,6 +262,7 @@ pin_project! {
         #[pin]
         writer: W,
         sending_bufs: SendBufs,
+        max_buffer_bytes: usize,
         _associate_data: Option<Box<dyn Any + Send + 'static>>,
         converter: C,
     }
@@ -265,6 +271,11 @@ pin_project! {
 impl<W, C> FramedWriter<W, C> {
     fn max_buffer_count(&self) -> usize {
         64
+    }
+
+    pub fn with_max_buffer_bytes(mut self, max_buffer_bytes: usize) -> Self {
+        self.max_buffer_bytes = max_buffer_bytes.max(1);
+        self
     }
 }
 
@@ -280,6 +291,7 @@ impl<W> FramedWriter<W, TcpZCPacketToBytes> {
         Self {
             writer,
             sending_bufs: SendBufs::new(),
+            max_buffer_bytes: usize::MAX,
             _associate_data: associate_data,
             converter: TcpZCPacketToBytes,
         }
@@ -299,6 +311,7 @@ impl<W, C: ZCPacketToBytes + Send + 'static> FramedWriter<W, C> {
         Self {
             writer,
             sending_bufs: SendBufs::new(),
+            max_buffer_bytes: usize::MAX,
             _associate_data: associate_data,
             converter,
         }
@@ -317,10 +330,25 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
         let max_buffer_count = self.max_buffer_count();
-        if self.sending_bufs.len() >= max_buffer_count {
-            self.as_mut().poll_flush(cx)
+        if self.sending_bufs.len() >= max_buffer_count
+            || self.sending_bufs.remaining() >= self.max_buffer_bytes
+        {
+            match self.as_mut().poll_flush(cx) {
+                Poll::Ready(res) => Poll::Ready(res),
+                Poll::Pending
+                    if self.sending_bufs.len() < max_buffer_count
+                        && self.sending_bufs.remaining() < self.max_buffer_bytes =>
+                {
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Pending => Poll::Pending,
+            }
         } else {
-            tracing::trace!(bufs_cnt = self.sending_bufs.len(), "ready to send");
+            tracing::trace!(
+                bufs_cnt = self.sending_bufs.len(),
+                bufs_bytes = self.sending_bufs.remaining(),
+                "ready to send"
+            );
             Poll::Ready(Ok(()))
         }
     }

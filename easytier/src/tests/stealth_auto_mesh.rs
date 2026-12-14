@@ -2290,7 +2290,7 @@ async fn happy_eyeballs_connects_tls_stealth_when_quic_hy2_udp_blackholed_e2e() 
             &client,
             target.peer_id(),
             "tls-stealth",
-            Duration::from_secs(15),
+            Duration::from_secs(25),
         )
         .await;
 

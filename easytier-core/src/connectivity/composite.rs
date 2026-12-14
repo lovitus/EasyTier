@@ -162,6 +162,8 @@ pub struct ConnectorHostAdapter<S, E> {
     sockets: Arc<S>,
     environment: Arc<E>,
     interface_addrs: InterfaceAddrCache,
+    udp_session_drops: std::sync::OnceLock<crate::foundation::stats::CounterHandle>,
+    memory_tier: std::sync::OnceLock<crate::config::MemoryTier>,
 }
 
 impl<S, E> ConnectorHostAdapter<S, E> {
@@ -170,6 +172,8 @@ impl<S, E> ConnectorHostAdapter<S, E> {
             sockets,
             environment,
             interface_addrs: InterfaceAddrCache::new(INTERFACE_ADDR_CACHE_TTL),
+            udp_session_drops: std::sync::OnceLock::new(),
+            memory_tier: std::sync::OnceLock::new(),
         }
     }
 }
@@ -221,6 +225,28 @@ where
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
         self.sockets.bind_udp(options).await
+    }
+
+    fn udp_session_drops_counter(&self) -> Option<crate::foundation::stats::CounterHandle> {
+        self.udp_session_drops
+            .get()
+            .cloned()
+            .or_else(|| self.sockets.udp_session_drops_counter())
+    }
+
+    fn attach_udp_session_drops_counter(&self, counter: crate::foundation::stats::CounterHandle) {
+        let _ = self.udp_session_drops.set(counter);
+    }
+
+    fn memory_tier(&self) -> crate::config::MemoryTier {
+        self.memory_tier
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.sockets.memory_tier())
+    }
+
+    fn attach_memory_tier(&self, tier: crate::config::MemoryTier) {
+        let _ = self.memory_tier.set(tier);
     }
 }
 
@@ -508,5 +534,68 @@ mod tests {
         }
 
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn udp_session_drops_counter_is_stored_per_adapter_instance() {
+        use crate::foundation::stats::{LabelSet, LabelType, MetricName, StatsManager};
+
+        struct DummyUdpSocket;
+
+        #[async_trait]
+        impl crate::socket::udp::VirtualUdpSocket for DummyUdpSocket {
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok("127.0.0.1:0".parse().unwrap())
+            }
+
+            async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> std::io::Result<usize> {
+                Ok(data.len())
+            }
+
+            async fn recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+        }
+
+        struct DefaultUdpSocketFactory;
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for DefaultUdpSocketFactory {
+            type Socket = DummyUdpSocket;
+
+            async fn bind_udp(
+                &self,
+                _options: UdpBindOptions,
+            ) -> anyhow::Result<Arc<Self::Socket>> {
+                Ok(Arc::new(DummyUdpSocket))
+            }
+        }
+
+        let stats = StatsManager::new();
+        let counter_a = stats.get_counter(
+            MetricName::UdpSessionDrops,
+            LabelSet::new().with_label_type(LabelType::NetworkName("net-a".to_owned())),
+        );
+        let counter_b = stats.get_counter(
+            MetricName::UdpSessionDrops,
+            LabelSet::new().with_label_type(LabelType::NetworkName("net-b".to_owned())),
+        );
+
+        let shared_sockets = Arc::new(DefaultUdpSocketFactory);
+        let adapter_a = ConnectorHostAdapter::new(shared_sockets.clone(), Arc::new(()));
+        let adapter_b = ConnectorHostAdapter::new(shared_sockets.clone(), Arc::new(()));
+
+        adapter_a.attach_udp_session_drops_counter(counter_a.clone());
+        adapter_b.attach_udp_session_drops_counter(counter_b.clone());
+
+        assert!(shared_sockets.udp_session_drops_counter().is_none());
+
+        adapter_a.udp_session_drops_counter().unwrap().inc();
+        assert_eq!(counter_a.get(), 1);
+        assert_eq!(counter_b.get(), 0);
+
+        adapter_b.udp_session_drops_counter().unwrap().add(2);
+        assert_eq!(counter_a.get(), 1);
+        assert_eq!(counter_b.get(), 2);
     }
 }

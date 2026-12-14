@@ -111,7 +111,7 @@ impl TcpStream {
         local_endpoint: IpEndpoint,
         remote_endpoint: IpEndpoint,
     ) -> io::Result<TcpStream> {
-        let handle = reactor.socket_allocator().new_tcp_socket();
+        let handle = reactor.socket_allocator().try_new_tcp_socket()?;
 
         // see https://github.com/spacemeowx2/tokio-smoltcp/pull/12
         let connect_result = {
@@ -145,11 +145,20 @@ impl TcpStream {
     }
     pub fn poll_connected(&self, cx: &Context<'_>) -> Poll<io::Result<()>> {
         let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
-        if socket.state() == tcp::State::Established {
-            return Poll::Ready(Ok(()));
+        match socket.state() {
+            tcp::State::Established | tcp::State::CloseWait => Poll::Ready(Ok(())),
+            tcp::State::Closed
+            | tcp::State::TimeWait
+            | tcp::State::Closing
+            | tcp::State::LastAck => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("smoltcp tcp connect failed in state {:?}", socket.state()),
+            ))),
+            _ => {
+                socket.register_send_waker(cx.waker());
+                Poll::Pending
+            }
         }
-        socket.register_send_waker(cx.waker());
-        Poll::Pending
     }
 }
 
@@ -917,5 +926,89 @@ mod tests {
         let socket = stream.reactor.get_socket::<tcp::Socket>(*stream.handle);
         assert_eq!(socket.state(), tcp::State::CloseWait);
         assert_eq!(socket.timeout(), Some(Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_returns_error_immediately_on_rst_or_closed_state() {
+        use std::{
+            io,
+            task::{Context, Poll},
+        };
+
+        use smoltcp::{
+            phy::ChecksumCapabilities,
+            wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr},
+        };
+
+        let (net, ingress, mut egress) = test_net();
+        let net = Arc::new(net);
+        let connect_net = net.clone();
+        let connect_task = tokio::spawn(async move {
+            connect_net
+                .tcp_connect("10.126.126.2:443".parse().unwrap(), 41234)
+                .await
+        });
+
+        let syn = recv_tcp(&mut egress).await;
+        assert_eq!(syn.control, TcpControl::Syn);
+
+        // Reply with RST+ACK to the client's SYN.
+        let rst_repr = TcpRepr {
+            src_port: 443,
+            dst_port: 41234,
+            control: TcpControl::Rst,
+            seq_number: TcpSeqNumber(0),
+            ack_number: Some(syn.sequence + 1),
+            window_len: 0,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let src_ip = Ipv4Address::new(10, 126, 126, 2);
+        let dst_ip = Ipv4Address::new(10, 126, 126, 1);
+        let ipv4_repr = Ipv4Repr {
+            src_addr: src_ip,
+            dst_addr: dst_ip,
+            next_header: IpProtocol::Tcp,
+            payload_len: rst_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut raw = bytes::BytesMut::zeroed(ipv4_repr.buffer_len() + rst_repr.buffer_len());
+        let mut ipv4_pkt = Ipv4Packet::new_unchecked(&mut raw);
+        ipv4_repr.emit(&mut ipv4_pkt, &ChecksumCapabilities::default());
+        rst_repr.emit(
+            &mut TcpPacket::new_unchecked(ipv4_pkt.payload_mut()),
+            &IpAddress::Ipv4(src_ip),
+            &IpAddress::Ipv4(dst_ip),
+            &ChecksumCapabilities::default(),
+        );
+        ingress.send(Ok(raw)).await.unwrap();
+
+        let err = tokio::time::timeout(StdDuration::from_secs(1), connect_task)
+            .await
+            .expect("connect must fail promptly on RST without hanging until outer timeout")
+            .unwrap()
+            .err()
+            .expect("RST must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        // Also verify poll_connected treats Closed as ConnectionRefused.
+        let handle = net.reactor.socket_allocator().new_tcp_socket();
+        let stream = TcpStream {
+            handle,
+            reactor: net.reactor.clone(),
+            local_addr: "10.126.126.1:41235".parse().unwrap(),
+        };
+        let cx = Context::from_waker(futures::task::noop_waker_ref());
+        let poll = stream.poll_connected(&cx);
+        match poll {
+            Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused),
+            other => {
+                panic!("expected Ready(Err(ConnectionRefused)) for Closed state, got {other:?}")
+            }
+        }
     }
 }

@@ -83,6 +83,14 @@ fn probe_ephemeral_udp_buffers(target: usize) -> (Option<usize>, Option<usize>) 
     (sock.recv_buffer_size().ok(), sock.send_buffer_size().ok())
 }
 
+#[inline]
+fn is_bbr_congestion_control(cc: &str) -> bool {
+    cc.eq_ignore_ascii_case("bbr")
+        || cc.eq_ignore_ascii_case("bbr2")
+        || cc.eq_ignore_ascii_case("bbr3")
+        || cc.eq_ignore_ascii_case("bbrplus")
+}
+
 /// Evaluates a [`SystemNetTuningSnapshot`] against `target_udp_buf` (typically `2 MiB`)
 /// and returns actionable human-readable recommendations for any suboptimal host setting.
 pub fn evaluate_system_net_tuning(
@@ -133,15 +141,11 @@ pub fn evaluate_system_net_tuning(
 
     if let Some(raw_cc) = &snap.tcp_congestion_control {
         let cc = raw_cc.trim();
-        if !cc.is_empty() && !cc.eq_ignore_ascii_case("bbr") {
+        if !cc.is_empty() && !is_bbr_congestion_control(cc) {
             let bbr_available = snap
                 .tcp_available_congestion_control
                 .as_deref()
-                .is_some_and(|avail| {
-                    avail
-                        .split_whitespace()
-                        .any(|tok| tok.eq_ignore_ascii_case("bbr"))
-                });
+                .is_some_and(|avail| avail.split_whitespace().any(is_bbr_congestion_control));
             if bbr_available {
                 advisories.push(format!(
                     "kernel TCP congestion control is '{cc}' while 'bbr' is available; L3 TUN TCP throughput degrades severely under WAN packet loss with '{cc}' — recommend `sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr`"
@@ -151,7 +155,7 @@ pub fn evaluate_system_net_tuning(
                     "kernel TCP congestion control is '{cc}' and 'bbr' is not loaded; recommend `modprobe tcp_bbr && sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr`, or upgrading to a kernel with TCP BBR support (Linux >= 4.9)"
                 ));
             }
-        } else if cc.eq_ignore_ascii_case("bbr")
+        } else if is_bbr_congestion_control(cc)
             && let Some(raw_qdisc) = &snap.default_qdisc
         {
             let qdisc = raw_qdisc.trim();
@@ -269,5 +273,21 @@ mod tests {
             ..Default::default()
         };
         assert!(evaluate_system_net_tuning(&healthy_bsd, target).is_empty());
+
+        // 6. Recognized BBR family variants (`bbr2`, `bbr3`, `bbrplus`) with fq -> zero warnings.
+        for variant in ["bbr2", "bbr3", "bbrplus", "BBRPLUS"] {
+            let snap = SystemNetTuningSnapshot {
+                rmem_max: Some(16 * 1024 * 1024),
+                wmem_max: Some(16 * 1024 * 1024),
+                tcp_congestion_control: Some(variant.to_owned()),
+                tcp_available_congestion_control: Some(format!("reno cubic {variant}")),
+                default_qdisc: Some("fq".to_owned()),
+                ..Default::default()
+            };
+            assert!(
+                evaluate_system_net_tuning(&snap, target).is_empty(),
+                "recognized BBR variant '{variant}' with fq must emit no warnings"
+            );
+        }
     }
 }

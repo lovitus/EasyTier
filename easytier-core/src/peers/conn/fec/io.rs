@@ -8,12 +8,13 @@ use futures::{SinkExt, Stream, StreamExt};
 use tokio::task::JoinHandle;
 
 use crate::{
+    config::MemoryTier,
     foundation::time::{Duration, Instant, sleep_until, timeout},
     packet::ZCPacket,
     tunnel::{
         StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
         filter::TunnelFilter,
-        mpsc::{MpscTunnelReceiver, MpscTunnelSender},
+        mpsc::{MpscTunnelConfig, MpscTunnelReceiver, MpscTunnelSender},
     },
 };
 
@@ -36,13 +37,28 @@ impl Drop for CloseOnDrop {
 }
 
 impl PeerConnFecIo {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         tunnel: Box<dyn Tunnel>,
         filter: impl TunnelFilter + 'static,
         fec: Arc<PeerConnFec>,
     ) -> Self {
+        Self::new_with_options(
+            tunnel,
+            filter,
+            fec,
+            MpscTunnelConfig::for_tier(MemoryTier::default()),
+        )
+    }
+
+    pub(crate) fn new_with_options(
+        tunnel: Box<dyn Tunnel>,
+        filter: impl TunnelFilter + 'static,
+        fec: Arc<PeerConnFec>,
+        mpsc_config: MpscTunnelConfig,
+    ) -> Self {
         let (stream, sink) = tunnel.split();
-        let (sender, receiver) = MpscTunnelReceiver::channel(true);
+        let (sender, receiver) = MpscTunnelReceiver::channel_with_config(true, mpsc_config);
         let filter = Arc::new(filter);
         let task = tokio::spawn(writer(receiver, sink, filter.clone(), fec.clone()));
         Self {
@@ -86,15 +102,23 @@ async fn deadline(at: Option<Instant>) {
     }
 }
 
-async fn write_one(
+const TX_BATCH_MAX_PACKETS: usize = 32;
+const TX_BATCH_MAX_BYTES: usize = 64 * 1024;
+
+async fn write_batch(
     sink: &mut Pin<Box<dyn ZCPacketSink>>,
-    packet: ZCPacket,
+    frames: Vec<ZCPacket>,
     fec: &PeerConnFec,
     tx: &mut Tx,
 ) -> Result<(), TunnelError> {
-    // Preserve one send future across cache-maintenance wakeups. Retrying a
-    // partially accepted Sink::send would duplicate the packet.
-    let send = timeout(Duration::from_secs(7), sink.send(packet));
+    // Preserve one feed+flush future across cache-maintenance wakeups.
+    // Retrying a partially accepted Sink::feed would duplicate packets.
+    let send = timeout(Duration::from_secs(7), async {
+        for frame in frames {
+            sink.feed(frame).await?;
+        }
+        sink.flush().await
+    });
     tokio::pin!(send);
     loop {
         tokio::select! {
@@ -127,47 +151,117 @@ async fn writer<F: TunnelFilter + 'static>(
             let now = Instant::now();
             fec.expire(now);
             tx.expire(now);
+
+            let mut frames: Vec<ZCPacket> = Vec::new();
+            let mut repair_bytes_list: Vec<u64> = Vec::new();
+            let mut batch_bytes = 0usize;
+
             if fec.active() && tx.repairs_due(now) {
                 for repair in tx.take_repairs(now) {
                     let bytes = repair.tunnel_payload().len() as u64;
-                    write_one(&mut sink, repair, &fec, &mut tx).await?;
+                    batch_bytes += bytes as usize;
+                    repair_bytes_list.push(bytes);
+                    frames.push(repair);
+                }
+            }
+
+            let mut receiver_closed = false;
+            let mut first_packet = None;
+            if frames.is_empty() {
+                let next_deadline = tx.deadline().into_iter().chain(fec.deadline()).min();
+                let packet = tokio::select! {
+                    _ = deadline(next_deadline) => None,
+                    _ = fec.writer_wake.notified() => None,
+                    packet = receiver.recv() => match packet {
+                        Some(packet) => Some(packet),
+                        None => return Ok(()),
+                    },
+                };
+                if packet.is_none() {
+                    continue;
+                }
+                first_packet = packet;
+            }
+
+            let max_fec_sources = tx.max_batch_sources();
+            let mut fec_pending: Vec<(u64, ZCPacket, u64)> = Vec::new();
+
+            let push_packet = |packet: ZCPacket,
+                               frames: &mut Vec<ZCPacket>,
+                               fec_pending: &mut Vec<(u64, ZCPacket, u64)>,
+                               batch_bytes: &mut usize| {
+                let Some(packet) = filter.before_send(packet) else {
+                    return;
+                };
+                if fec.should_encode(&packet) {
+                    let id = tx.next_source() + fec_pending.len() as u64;
+                    if let Some(frame) = tx.prepare_with_id(id, &packet) {
+                        let bytes = frame.tunnel_payload().len() as u64;
+                        *batch_bytes += bytes as usize;
+                        fec_pending.push((id, packet, bytes));
+                        frames.push(frame);
+                        return;
+                    }
+                }
+                *batch_bytes += packet.tunnel_payload().len();
+                frames.push(packet);
+            };
+
+            if let Some(packet) = first_packet {
+                push_packet(packet, &mut frames, &mut fec_pending, &mut batch_bytes);
+            }
+
+            while frames.len() < TX_BATCH_MAX_PACKETS
+                && batch_bytes < TX_BATCH_MAX_BYTES
+                && (max_fec_sources == 0 || fec_pending.len() < max_fec_sources)
+            {
+                let recv_fut = receiver.recv();
+                tokio::pin!(recv_fut);
+                match futures::poll!(recv_fut) {
+                    Poll::Ready(Some(packet)) => {
+                        push_packet(packet, &mut frames, &mut fec_pending, &mut batch_bytes);
+                    }
+                    Poll::Ready(None) => {
+                        receiver_closed = true;
+                        break;
+                    }
+                    Poll::Pending => break,
+                }
+            }
+
+            if !frames.is_empty() {
+                write_batch(&mut sink, frames, &fec, &mut tx).await?;
+                if !repair_bytes_list.is_empty() {
+                    let total_bytes: u64 = repair_bytes_list.iter().sum();
+                    let count = repair_bytes_list.len() as u64;
                     let mut state = fec.state.lock();
-                    state.stats.tx_repairs += 1;
-                    state.stats.tx_repair_bytes += bytes;
+                    state.stats.tx_repairs += count;
+                    state.stats.tx_repair_bytes += total_bytes;
                     if let Some(metrics) = &state.metrics {
-                        metrics.tx_repairs.inc();
-                        metrics.tx_repair_bytes.add(bytes);
+                        metrics.tx_repairs.add(count);
+                        metrics.tx_repair_bytes.add(total_bytes);
+                    }
+                }
+                if !fec_pending.is_empty() {
+                    let committed_at = Instant::now();
+                    let count = fec_pending.len() as u64;
+                    let mut total_bytes = 0u64;
+                    for (id, packet, bytes) in fec_pending {
+                        tx.accepted(id, packet.tunnel_payload(), committed_at);
+                        total_bytes += bytes;
+                    }
+                    let mut state = fec.state.lock();
+                    state.stats.tx_sources += count;
+                    state.stats.tx_source_bytes += total_bytes;
+                    if let Some(metrics) = &state.metrics {
+                        metrics.tx_sources.add(count);
+                        metrics.tx_source_bytes.add(total_bytes);
                     }
                 }
             }
-            let next_deadline = tx.deadline().into_iter().chain(fec.deadline()).min();
-            let packet = tokio::select! {
-                biased;
-                _ = deadline(next_deadline) => continue,
-                _ = fec.writer_wake.notified() => continue,
-                packet = receiver.recv() => match packet {
-                    Some(packet) => packet,
-                    None => return Ok(()),
-                },
-            };
-            let Some(packet) = filter.before_send(packet) else {
-                continue;
-            };
-            if fec.should_encode(&packet)
-                && let Some((id, frame)) = tx.prepare(&packet)
-            {
-                let bytes = frame.tunnel_payload().len() as u64;
-                write_one(&mut sink, frame, &fec, &mut tx).await?;
-                tx.accepted(id, packet.tunnel_payload(), Instant::now());
-                let mut state = fec.state.lock();
-                state.stats.tx_sources += 1;
-                state.stats.tx_source_bytes += bytes;
-                if let Some(metrics) = &state.metrics {
-                    metrics.tx_sources.inc();
-                    metrics.tx_source_bytes.add(bytes);
-                }
-            } else {
-                write_one(&mut sink, packet, &fec, &mut tx).await?;
+
+            if receiver_closed {
+                return Ok(());
             }
         }
     }

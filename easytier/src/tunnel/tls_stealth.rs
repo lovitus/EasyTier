@@ -9,10 +9,15 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf as _, Bytes};
+use bytes::{Buf as _, BytesMut};
 use easytier_core::{
+    config::MemoryTier,
     socket::tcp::{VirtualTcpReadHalf, VirtualTcpSocket, VirtualTcpSplit, VirtualTcpWriteHalf},
-    tunnel::{Tunnel, TunnelError, tcp::TcpTunnelUpgrader},
+    tunnel::{
+        Tunnel, TunnelError,
+        framed::{FramedReader, FramedWriter, TCP_MAX_PACKET_SIZE},
+        wrapper::TunnelWrapper,
+    },
 };
 use futures::task::AtomicWaker;
 use hmac::{Hmac, Mac as _};
@@ -22,7 +27,7 @@ use rustls::pki_types::ServerName;
 use sha2::{Digest as _, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
@@ -58,7 +63,9 @@ pub const TLS_STEALTH_PREAUTH_EVICT_WATERMARK: usize = 192;
 pub const TLS_STEALTH_MAX_PER_IP_PREAUTH: usize = 8;
 pub const TLS_STEALTH_MAX_FALLBACK_SPLICES: usize = 64;
 const TLS_STEALTH_MAX_EVICTED_DECOY_WRITERS: usize = 64;
-const MAX_PENDING_TLS_WRITE_BYTES: usize = 64 * 1024;
+#[allow(dead_code)]
+const MAX_PENDING_TLS_WRITE_BYTES: usize =
+    crate::common::memory_tier::tls_max_pending_write_bytes(MemoryTier::default_const());
 const READER_CIPHER_BUF_LEN: usize = 32 * 1024;
 
 pub const EKM_LABEL: &[u8] = b"easytier-tls-stealth-v1";
@@ -90,6 +97,7 @@ const HTTP11_MAX_DRAIN_BYTES: usize = 4096;
 struct SharedTlsSession {
     conn: Mutex<rustls::Connection>,
     writer_waker: AtomicWaker,
+    flush_notifier: Arc<Notify>,
 }
 
 pub struct TlsStealthReader {
@@ -179,6 +187,7 @@ impl AsyncRead for TlsStealthReader {
 
             if wake_writer {
                 this.shared.writer_waker.wake();
+                this.shared.flush_notifier.notify_one();
             }
             if let Some(res) = outcome {
                 return Poll::Ready(res);
@@ -226,6 +235,7 @@ impl AsyncRead for TlsStealthReader {
                         }
                         if wake_on_eof {
                             this.shared.writer_waker.wake();
+                            this.shared.flush_notifier.notify_one();
                         }
                         if let Some(err) = eof_err {
                             return Poll::Ready(Err(err));
@@ -240,15 +250,15 @@ impl AsyncRead for TlsStealthReader {
 }
 
 struct TlsChunkDrain<'a> {
-    queue: &'a mut VecDeque<Bytes>,
-    total_bytes: &'a mut usize,
+    buf: &'a mut BytesMut,
+    chunk_lens: &'a mut VecDeque<usize>,
 }
 
 impl io::Write for TlsChunkDrain<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if !buf.is_empty() {
-            self.queue.push_back(Bytes::copy_from_slice(buf));
-            *self.total_bytes += buf.len();
+            self.buf.extend_from_slice(buf);
+            self.chunk_lens.push_back(buf.len());
         }
         Ok(buf.len())
     }
@@ -257,11 +267,11 @@ impl io::Write for TlsChunkDrain<'_> {
         let mut written = 0usize;
         for slice in bufs {
             if !slice.is_empty() {
-                self.queue.push_back(Bytes::copy_from_slice(slice));
+                self.buf.extend_from_slice(slice);
+                self.chunk_lens.push_back(slice.len());
                 written += slice.len();
             }
         }
-        *self.total_bytes += written;
         Ok(written)
     }
 
@@ -273,28 +283,43 @@ impl io::Write for TlsChunkDrain<'_> {
 pub struct TlsStealthWriter {
     io: VirtualTcpWriteHalf,
     shared: Arc<SharedTlsSession>,
-    pending_tls: VecDeque<Bytes>,
-    pending_bytes: usize,
+    pending_buf: BytesMut,
+    chunk_lens: VecDeque<usize>,
+    max_pending_write_bytes: usize,
     close_queued: bool,
 }
 
 impl TlsStealthWriter {
+    #[allow(dead_code)]
     fn new(io: VirtualTcpWriteHalf, shared: Arc<SharedTlsSession>) -> Self {
+        Self::new_with_tier(io, shared, crate::common::memory_tier::host_memory_tier())
+    }
+
+    fn new_with_tier(
+        io: VirtualTcpWriteHalf,
+        shared: Arc<SharedTlsSession>,
+        tier: MemoryTier,
+    ) -> Self {
         Self {
             io,
             shared,
-            pending_tls: VecDeque::with_capacity(8),
-            pending_bytes: 0,
+            pending_buf: BytesMut::with_capacity(64 * 1024),
+            chunk_lens: VecDeque::with_capacity(64),
+            max_pending_write_bytes: crate::common::memory_tier::tls_max_pending_write_bytes(tier),
             close_queued: false,
         }
     }
 
     fn drain_session_tls(&mut self) -> io::Result<()> {
+        if self.pending_buf.is_empty() {
+            self.pending_buf.clear();
+            self.pending_buf.reserve(16 * 1024);
+        }
         let mut conn = self.shared.conn.lock();
         while conn.wants_write() {
             let n = conn.write_tls(&mut TlsChunkDrain {
-                queue: &mut self.pending_tls,
-                total_bytes: &mut self.pending_bytes,
+                buf: &mut self.pending_buf,
+                chunk_lens: &mut self.chunk_lens,
             })?;
             if n == 0 {
                 break;
@@ -304,37 +329,49 @@ impl TlsStealthWriter {
     }
 
     fn consume_pending(&mut self, mut written: usize) {
-        self.pending_bytes = self.pending_bytes.saturating_sub(written);
+        self.pending_buf.advance(written);
         while written > 0 {
             let front = self
-                .pending_tls
+                .chunk_lens
                 .front_mut()
                 .expect("written bytes cannot exceed queued TLS records");
-            if written >= front.len() {
-                written -= front.len();
-                self.pending_tls.pop_front();
+            if written >= *front {
+                written -= *front;
+                self.chunk_lens.pop_front();
             } else {
-                front.advance(written);
+                *front -= written;
                 break;
             }
         }
+        if self.pending_buf.is_empty() {
+            self.chunk_lens.clear();
+        }
     }
 
-    /// Flushes `pending_tls` to the underlying OS socket **100% outside `SharedTlsSession::conn`**
+    /// Flushes `pending_buf` to the underlying OS socket **100% outside `SharedTlsSession::conn`**
     /// using `poll_write_vectored` (`writev(2)`) whenever multiple TLS records are queued or
     /// vectored writes are supported.
     fn poll_flush_pending_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.pending_tls.is_empty() {
-            let poll_res = if self.pending_tls.len() > 1 || self.io.is_write_vectored() {
+        while !self.pending_buf.is_empty() {
+            let poll_res = if self.chunk_lens.len() > 1 || self.io.is_write_vectored() {
                 let mut slices = [io::IoSlice::new(&[]); 64];
-                let count = self.pending_tls.len().min(slices.len());
-                for (dst, chunk) in slices[..count].iter_mut().zip(self.pending_tls.iter()) {
-                    *dst = io::IoSlice::new(chunk);
+                let mut offset = 0usize;
+                let mut count = 0usize;
+                for &len in &self.chunk_lens {
+                    if count == slices.len() {
+                        break;
+                    }
+                    slices[count] = io::IoSlice::new(&self.pending_buf[offset..offset + len]);
+                    offset += len;
+                    count += 1;
+                }
+                if count == 0 {
+                    slices[0] = io::IoSlice::new(&self.pending_buf);
+                    count = 1;
                 }
                 Pin::new(&mut self.io).poll_write_vectored(cx, &slices[..count])
             } else {
-                let front = &self.pending_tls[0];
-                Pin::new(&mut self.io).poll_write(cx, front)
+                Pin::new(&mut self.io).poll_write(cx, &self.pending_buf)
             };
 
             match poll_res {
@@ -365,20 +402,30 @@ impl AsyncWrite for TlsStealthWriter {
         this.shared.writer_waker.register(cx.waker());
         this.drain_session_tls()?;
 
-        if this.pending_bytes >= MAX_PENDING_TLS_WRITE_BYTES {
+        let incoming_len = buf.len();
+        if !this.pending_buf.is_empty() {
             let _ = this.poll_flush_pending_io(cx)?;
-            if this.pending_bytes >= MAX_PENDING_TLS_WRITE_BYTES {
+            let backpressure_limit = (this.max_pending_write_bytes / 2).max(16 * 1024);
+            if this.pending_buf.len() >= backpressure_limit
+                || (!this.pending_buf.is_empty()
+                    && this.pending_buf.len().saturating_add(incoming_len)
+                        > this.max_pending_write_bytes)
+            {
                 return Poll::Pending;
             }
         }
 
         let written = {
+            if this.pending_buf.is_empty() {
+                this.pending_buf.clear();
+                this.pending_buf.reserve(16 * 1024);
+            }
             let mut conn = this.shared.conn.lock();
             let n = io::Write::write(&mut conn.writer(), buf)?;
             while conn.wants_write() {
                 let drained = conn.write_tls(&mut TlsChunkDrain {
-                    queue: &mut this.pending_tls,
-                    total_bytes: &mut this.pending_bytes,
+                    buf: &mut this.pending_buf,
+                    chunk_lens: &mut this.chunk_lens,
                 })?;
                 if drained == 0 {
                     break;
@@ -406,20 +453,30 @@ impl AsyncWrite for TlsStealthWriter {
         this.shared.writer_waker.register(cx.waker());
         this.drain_session_tls()?;
 
-        if this.pending_bytes >= MAX_PENDING_TLS_WRITE_BYTES {
+        let incoming_len: usize = bufs.iter().map(|b| b.len()).sum();
+        if !this.pending_buf.is_empty() {
             let _ = this.poll_flush_pending_io(cx)?;
-            if this.pending_bytes >= MAX_PENDING_TLS_WRITE_BYTES {
+            let backpressure_limit = (this.max_pending_write_bytes / 2).max(16 * 1024);
+            if this.pending_buf.len() >= backpressure_limit
+                || (!this.pending_buf.is_empty()
+                    && this.pending_buf.len().saturating_add(incoming_len)
+                        > this.max_pending_write_bytes)
+            {
                 return Poll::Pending;
             }
         }
 
         let written = {
+            if this.pending_buf.is_empty() {
+                this.pending_buf.clear();
+                this.pending_buf.reserve(16 * 1024);
+            }
             let mut conn = this.shared.conn.lock();
             let n = io::Write::write_vectored(&mut conn.writer(), bufs)?;
             while conn.wants_write() {
                 let drained = conn.write_tls(&mut TlsChunkDrain {
-                    queue: &mut this.pending_tls,
-                    total_bytes: &mut this.pending_bytes,
+                    buf: &mut this.pending_buf,
+                    chunk_lens: &mut this.chunk_lens,
                 })?;
                 if drained == 0 {
                     break;
@@ -458,8 +515,8 @@ impl AsyncWrite for TlsStealthWriter {
                 conn.send_close_notify();
                 while conn.wants_write() {
                     let drained = conn.write_tls(&mut TlsChunkDrain {
-                        queue: &mut this.pending_tls,
-                        total_bytes: &mut this.pending_bytes,
+                        buf: &mut this.pending_buf,
+                        chunk_lens: &mut this.chunk_lens,
                     })?;
                     if drained == 0 {
                         break;
@@ -539,11 +596,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStealthStream<S> {
     }
 }
 
-impl<S> VirtualTcpSocket for TlsStealthStream<S>
+impl<S> TlsStealthStream<S>
 where
     S: VirtualTcpSocket,
 {
-    fn into_split(self) -> VirtualTcpSplit {
+    fn into_split_with_notifier(self) -> (TlsStealthReader, TlsStealthWriter, Arc<Notify>) {
+        self.into_split_with_notifier_and_tier(crate::common::memory_tier::host_memory_tier())
+    }
+
+    fn into_split_with_notifier_and_tier(
+        self,
+        tier: MemoryTier,
+    ) -> (TlsStealthReader, TlsStealthWriter, Arc<Notify>) {
         let (io, session) = match self.inner {
             tokio_rustls::TlsStream::Client(client) => {
                 let (io, conn) = client.into_inner();
@@ -555,14 +619,55 @@ where
             }
         };
         let (io_read, io_write) = io.into_split();
+        let flush_notifier = Arc::new(Notify::new());
         let shared = Arc::new(SharedTlsSession {
             conn: Mutex::new(session),
             writer_waker: AtomicWaker::new(),
+            flush_notifier: flush_notifier.clone(),
         });
         (
-            Box::new(TlsStealthReader::new(io_read, shared.clone())),
-            Box::new(TlsStealthWriter::new(io_write, shared)),
+            TlsStealthReader::new(io_read, shared.clone()),
+            TlsStealthWriter::new_with_tier(io_write, shared, tier),
+            flush_notifier,
         )
+    }
+}
+
+fn wrap_tls_stealth_tunnel<S>(stream: TlsStealthStream<S>, info: TunnelInfo) -> Box<dyn Tunnel>
+where
+    S: VirtualTcpSocket,
+{
+    wrap_tls_stealth_tunnel_with_tier(stream, info, crate::common::memory_tier::host_memory_tier())
+}
+
+pub(crate) fn wrap_tls_stealth_tunnel_with_tier<S>(
+    stream: TlsStealthStream<S>,
+    info: TunnelInfo,
+    tier: MemoryTier,
+) -> Box<dyn Tunnel>
+where
+    S: VirtualTcpSocket,
+{
+    let (reader, writer, flush_notifier) = stream.into_split_with_notifier_and_tier(tier);
+    Box::new(
+        TunnelWrapper::new(
+            FramedReader::new(reader, TCP_MAX_PACKET_SIZE),
+            FramedWriter::new(writer).with_max_buffer_bytes(
+                easytier_core::config::memory_tier::framed_max_buffer_bytes(tier),
+            ),
+            Some(info),
+        )
+        .with_flush_notifier(flush_notifier),
+    )
+}
+
+impl<S> VirtualTcpSocket for TlsStealthStream<S>
+where
+    S: VirtualTcpSocket,
+{
+    fn into_split(self) -> VirtualTcpSplit {
+        let (reader, writer, _) = self.into_split_with_notifier();
+        (Box::new(reader), Box::new(writer))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -1524,7 +1629,10 @@ where
             build_url_from_socket_addr(&peer_addr.to_string(), TLS_STEALTH_SCHEME).into(),
         ),
     };
-    TcpTunnelUpgrader::new(info).upgrade(TlsStealthStream::new(tls_stream, local_addr, peer_addr))
+    Ok(wrap_tls_stealth_tunnel(
+        TlsStealthStream::new(tls_stream, local_addr, peer_addr),
+        info,
+    ))
 }
 
 enum ServerPreAuthRead {
@@ -1906,7 +2014,10 @@ where
         remote_addr: Some(remote_url.clone().into()),
         resolved_remote_addr: Some(remote_url.into()),
     };
-    TcpTunnelUpgrader::new(info).upgrade(TlsStealthStream::new(tls_stream, local_addr, peer_addr))
+    Ok(wrap_tls_stealth_tunnel(
+        TlsStealthStream::new(tls_stream, local_addr, peer_addr),
+        info,
+    ))
 }
 
 #[cfg(test)]
@@ -3246,5 +3357,217 @@ mod tests {
         r2.unwrap();
         assert_eq!(s_got.unwrap(), *c2s_payload);
         assert_eq!(c_got.unwrap(), *s2c_payload);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tls_stealth_idle_tx_key_update_flushes_via_control_flush_notifier() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use easytier_core::tunnel::{
+            framed::{TcpZCPacketToBytes, ZCPacketToBytes as _},
+            mpsc::MpscTunnel,
+        };
+        use futures::StreamExt as _;
+
+        struct CountingWriteHalf {
+            inner: tokio::io::WriteHalf<DuplexStream>,
+            bytes_written: Arc<AtomicUsize>,
+        }
+
+        impl AsyncWrite for CountingWriteHalf {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                    Poll::Ready(Ok(n)) => {
+                        self.bytes_written.fetch_add(n, Ordering::Relaxed);
+                        Poll::Ready(Ok(n))
+                    }
+                    other => other,
+                }
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        struct CountingSocket {
+            inner: DuplexStream,
+            local: SocketAddr,
+            peer: SocketAddr,
+            bytes_written: Arc<AtomicUsize>,
+        }
+
+        impl AsyncRead for CountingSocket {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for CountingSocket {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                    Poll::Ready(Ok(n)) => {
+                        self.bytes_written.fetch_add(n, Ordering::Relaxed);
+                        Poll::Ready(Ok(n))
+                    }
+                    other => other,
+                }
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        impl VirtualTcpSocket for CountingSocket {
+            fn into_split(self) -> VirtualTcpSplit {
+                let (r, w) = tokio::io::split(self.inner);
+                (
+                    Box::new(r),
+                    Box::new(CountingWriteHalf {
+                        inner: w,
+                        bytes_written: self.bytes_written,
+                    }),
+                )
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.local)
+            }
+
+            fn peer_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.peer)
+            }
+        }
+
+        crate::utils::init_crypto_provider();
+        let (a, b) = duplex(64 * 1024);
+        let client_addr: SocketAddr = "127.0.0.1:41020".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:11014".parse().unwrap();
+        let server_bytes_written = Arc::new(AtomicUsize::new(0));
+
+        let client_sock = DuplexVirtualTcpSocket {
+            inner: a,
+            local: client_addr,
+            peer: server_addr,
+        };
+        let server_sock = CountingSocket {
+            inner: b,
+            local: server_addr,
+            peer: client_addr,
+            bytes_written: server_bytes_written.clone(),
+        };
+
+        let sni = derive_auto_sni("idle-key-update-mesh", None);
+        let server_cfg = build_server_tls_config(&sni, None, None).unwrap();
+        let client_cfg = build_client_tls_config().unwrap();
+        let (c_tls_res, s_tls_res) = tokio::join!(
+            TlsConnector::from(client_cfg).connect(ServerName::try_from(sni).unwrap(), client_sock),
+            TlsAcceptor::from(server_cfg).accept(server_sock),
+        );
+        let mut c_tls = c_tls_res.unwrap();
+        let server_info = TunnelInfo {
+            tunnel_type: TLS_STEALTH_SCHEME.to_owned(),
+            local_addr: None,
+            remote_addr: None,
+            resolved_remote_addr: None,
+        };
+        struct BoxedTunnel(Box<dyn Tunnel>);
+        impl Tunnel for BoxedTunnel {
+            fn split(&self) -> easytier_core::tunnel::SplitTunnel {
+                self.0.split()
+            }
+
+            fn info(&self) -> Option<TunnelInfo> {
+                self.0.info()
+            }
+
+            fn control_flush_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+                self.0.control_flush_notifier()
+            }
+        }
+
+        let server_tunnel = wrap_tls_stealth_tunnel(
+            TlsStealthStream::new(s_tls_res.unwrap(), server_addr, client_addr),
+            server_info,
+        );
+        assert!(server_tunnel.control_flush_notifier().is_some());
+
+        let mut mpsc = MpscTunnel::new(BoxedTunnel(server_tunnel), Some(Duration::from_secs(5)));
+        let mut server_rx = mpsc.get_stream();
+        let _server_tx_kept_idle = mpsc.get_sink();
+
+        let pkt = ZCPacket::new_with_payload(b"trigger-tls-control-read");
+        let frame = TcpZCPacketToBytes.zcpacket_into_bytes(pkt).unwrap();
+        c_tls.write_all(&frame).await.unwrap();
+        c_tls.flush().await.unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(2), server_rx.next())
+            .await
+            .expect("server must receive initial packet")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.payload(), b"trigger-tls-control-read");
+
+        let bytes_before_alert = server_bytes_written.load(Ordering::Relaxed);
+
+        // Inject a malformed TLS ciphertext record directly onto the underlying duplex socket
+        // while server MpscTunnel TX is completely idle. rustls ServerConnection queues a fatal
+        // bad_record_mac alert (`wants_write() == true`), TlsStealthReader signals
+        // control_flush_notifier, and MpscTunnel must flush the encrypted alert onto the wire.
+        c_tls
+            .get_mut()
+            .0
+            .write_all(b"\x17\x03\x03\x00\x05bad!!")
+            .await
+            .unwrap();
+        c_tls.get_mut().0.flush().await.unwrap();
+
+        let err_res = tokio::time::timeout(Duration::from_secs(2), server_rx.next())
+            .await
+            .expect("server reader must observe bad_record_mac error");
+        assert!(matches!(err_res, Some(Err(_))));
+
+        // MpscTunnel must wake via control_flush_notifier and flush the TLS alert response
+        // even though _server_tx_kept_idle never sends any EasyTier packet!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if server_bytes_written.load(Ordering::Relaxed) > bytes_before_alert {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(
+            "MpscTunnel must flush TLS alert ciphertext via control_flush_notifier while TX is idle",
+        );
+        drop(mpsc);
     }
 }

@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    MemoryTier,
     gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig},
     peers::{AclRuleConfig, PeerRuntimeSnapshot, PublicIpv6ProviderConfig},
 };
@@ -60,6 +61,7 @@ pub struct CoreInstanceRuntimeConfig {
 
 struct CoreRuntimeConfigStoreInner {
     snapshot: ArcSwap<CoreInstanceRuntimeConfig>,
+    memory_tier: MemoryTier,
     update: Mutex<()>,
     peer_changes: tokio::sync::watch::Sender<u64>,
     service_changes: tokio::sync::watch::Sender<u64>,
@@ -74,16 +76,29 @@ pub struct CoreRuntimeConfigStore {
 
 impl CoreRuntimeConfigStore {
     pub fn new(services: CoreRuntimeConfig, peer: Arc<PeerRuntimeSnapshot>) -> Self {
+        Self::new_with_memory_tier(services, peer, MemoryTier::default())
+    }
+
+    pub fn new_with_memory_tier(
+        services: CoreRuntimeConfig,
+        peer: Arc<PeerRuntimeSnapshot>,
+        memory_tier: MemoryTier,
+    ) -> Self {
         let (peer_changes, _) = tokio::sync::watch::channel(0);
         let (service_changes, _) = tokio::sync::watch::channel(0);
         Self {
             inner: Arc::new(CoreRuntimeConfigStoreInner {
                 snapshot: ArcSwap::from_pointee(CoreInstanceRuntimeConfig { services, peer }),
+                memory_tier,
                 update: Mutex::new(()),
                 peer_changes,
                 service_changes,
             }),
         }
+    }
+
+    pub fn memory_tier(&self) -> MemoryTier {
+        self.inner.memory_tier
     }
 
     pub fn snapshot(&self) -> Arc<CoreInstanceRuntimeConfig> {

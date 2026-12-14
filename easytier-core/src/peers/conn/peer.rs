@@ -551,14 +551,14 @@ impl Peer {
             .peer_manager_header()
             .is_some_and(|hdr| hdr.packet_type == PacketType::L4MuxTcp as u8);
         let selected_conn = if require_reliable {
-            if let Some(key) = msg.flow_key {
+            if let Some(key) = msg.flow_key() {
                 self.select_flow_conn(key)
                     .filter(|conn| conn.is_reliable_scheme())
                     .or_else(|| self.select_reliable_conn())
             } else {
                 self.select_reliable_conn()
             }
-        } else if let Some(key) = msg.flow_key {
+        } else if let Some(key) = msg.flow_key() {
             self.select_flow_conn(key)
         } else {
             let cached = self
@@ -570,6 +570,7 @@ impl Peer {
         let Some(conn) = selected_conn else {
             return Ok(Err(msg));
         };
+        msg.for_each_packet_mut(crate::peers::peer_manager::capture_pre_encrypt_aqm_metadata);
         if let Some(encryptor) = deferred_encryptor
             && !can_skip_inner_aead_on_conn(&msg, &conn)
         {
@@ -644,9 +645,16 @@ impl Peer {
     }
 
     pub(crate) fn needs_priority_upgrade(&self, priority: &TransportPriority) -> bool {
-        !priority.ordered_ranks().is_empty()
-            && self.has_directly_connected_conn()
-            && self.best_direct_priority_rank(priority) > 0
+        if priority.ordered_ranks().is_empty() || !self.has_directly_connected_conn() {
+            return false;
+        }
+        let has_open_rank_zero_direct_conn = self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed()
+                && !conn.is_hole_punched()
+                && priority.effective_rank(conn.tunnel_scheme()) == 0
+        });
+        !has_open_rank_zero_direct_conn && self.best_direct_priority_rank(priority) > 0
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
@@ -873,7 +881,7 @@ mod tests {
 
         let mut packet = ZCPacket::new_with_payload(b"packet after failure");
         packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-        packet.flow_key = flow_key;
+        packet.set_flow_key(flow_key);
         peer.send_msg(packet).await.unwrap();
         let envelope = crate::foundation::time::timeout(
             Duration::from_secs(1),
@@ -969,7 +977,7 @@ mod tests {
         ] {
             let mut packet = ZCPacket::new_with_payload(b"business data");
             packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-            packet.flow_key = Some(key);
+            packet.set_flow_key(Some(key));
             peer.send_msg(packet).await.unwrap();
             let envelope = crate::foundation::time::timeout(
                 Duration::from_secs(1),
@@ -1304,7 +1312,7 @@ mod tests {
         // 1. Healthy primary binds the 5-tuple flow bucket to quic-hy2.
         let mut pkt1 = ZCPacket::new_with_payload(b"flow-pkt-1");
         pkt1.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-        pkt1.flow_key = Some(flow_key);
+        pkt1.set_flow_key(Some(flow_key));
         peer.send_msg(pkt1).await.unwrap();
         let (_, ingress1) = crate::foundation::time::timeout(
             Duration::from_secs(1),
@@ -1330,7 +1338,7 @@ mod tests {
 
         let mut pkt2 = ZCPacket::new_with_payload(b"flow-pkt-2");
         pkt2.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-        pkt2.flow_key = Some(flow_key);
+        pkt2.set_flow_key(Some(flow_key));
         peer.send_msg(pkt2).await.unwrap();
         let (_, ingress2) = crate::foundation::time::timeout(
             Duration::from_secs(1),
@@ -1765,5 +1773,68 @@ mod tests {
                 "1-hop transport-authenticated {pkt_type:?} must be accepted"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn needs_priority_upgrade_ignores_degraded_rank_zero_direct_conn() {
+        let flags = easytier_proto::common::Flags {
+            transport_priority: "quic-hy2,tls-stealth".to_owned(),
+            ..Default::default()
+        };
+        let ctx = Arc::new(NoopPeerContext::default().with_flags(flags));
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender.clone(), ctx.clone());
+
+        let (tls_id, _tls_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender.clone(),
+            "tls-stealth",
+            "tls-stealth://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            25_000,
+        )
+        .await;
+        let (hy2_id, hy2_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender,
+            "quic-hy2",
+            "quic-hy2://203.0.113.9:11014",
+            PeerConnectionOrigin::Direct,
+            90_000,
+        )
+        .await;
+
+        let priority = TransportPriority::parse("quic-hy2,tls-stealth").unwrap();
+        assert!(!peer.needs_priority_upgrade(&priority));
+
+        for _ in 0..20 {
+            peer.conns
+                .get(&hy2_id)
+                .unwrap()
+                .record_latency_for_test(220_000);
+        }
+
+        // Degraded quic-hy2 fails over to tls-stealth, raising best_direct_priority_rank to 1,
+        // but must NOT trigger priority upgrade re-dialing while quic-hy2 remains open.
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), tls_id);
+        assert_eq!(peer.best_direct_priority_rank(&priority), 1);
+        assert!(!peer.needs_priority_upgrade(&priority));
+
+        // Once the open rank-0 connection closes, priority upgrade is allowed again.
+        let hy2_conn = peer.conns.get(&hy2_id).unwrap().value().clone();
+        drop(hy2_server);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !hy2_conn.is_closed() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(hy2_conn.is_closed());
+        assert!(peer.needs_priority_upgrade(&priority));
     }
 }

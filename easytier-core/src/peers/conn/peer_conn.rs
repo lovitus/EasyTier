@@ -57,7 +57,7 @@ use crate::{
     tunnel::{
         Tunnel, TunnelError, ZCPacketStream,
         filter::{StatsRecorderTunnelFilter, TunnelFilter, TunnelFilterChain, TunnelWithFilter},
-        mpsc::{MpscTunnel, MpscTunnelSender, is_heartbeat},
+        mpsc::{MpscTunnel, MpscTunnelConfig, MpscTunnelSender, is_heartbeat},
         stats::{Throughput, WindowLatency},
     },
 };
@@ -282,6 +282,30 @@ impl TunnelFilter for PeerSessionTunnelFilter {
     fn filter_output(&self) {}
 }
 
+fn is_hybrid_stream_tunnel(
+    tunnel_info: Option<&TunnelInfo>,
+    flags: &crate::proto::common::Flags,
+) -> bool {
+    let url_profile = tunnel_info
+        .into_iter()
+        .flat_map(|info| [info.remote_addr.as_ref(), info.local_addr.as_ref()])
+        .flatten()
+        .filter_map(|u| url::Url::parse(&u.url).ok())
+        .find_map(|parsed| {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k.eq_ignore_ascii_case("profile"))
+                .map(|(_, v)| v.into_owned())
+        });
+    match url_profile {
+        Some(profile) => profile.trim().eq_ignore_ascii_case("hybrid-stream"),
+        None => flags
+            .quic_hy2_profile
+            .trim()
+            .eq_ignore_ascii_case("hybrid-stream"),
+    }
+}
+
 pub struct PeerConnCloseNotify {
     conn_id: PeerConnId,
     sender: Arc<std::sync::Mutex<Option<broadcast::Sender<()>>>>,
@@ -420,13 +444,37 @@ impl PeerConn {
             .as_ref()
             .is_some_and(|info| info.tunnel_type == "udp")
             .then(|| Arc::new(PeerConnFec::new(&flags, context.udp_fec_metrics())));
+        let memory_tier = context.memory_tier();
+        let mpsc_config = MpscTunnelConfig {
+            memory_tier,
+            aqm_enabled: true,
+            expired_drops: context.mpsc_expired_drops_counter(),
+        };
         let (recv, sink, tunnel_owner): (_, _, Box<dyn Any + Send>) = if let Some(fec) = &fec {
-            let mut io = PeerConnFecIo::new(tunnel, filter_chain, fec.clone());
+            let mut io =
+                PeerConnFecIo::new_with_options(tunnel, filter_chain, fec.clone(), mpsc_config);
             (io.get_stream(), io.get_sink(), Box::new(io))
         } else {
+            let scheme = tunnel_info
+                .as_ref()
+                .map(|info| {
+                    crate::connectivity::transport_priority::normalize_tunnel_scheme(
+                        &info.tunnel_type,
+                    )
+                })
+                .unwrap_or_default();
+            let is_reliable_transport =
+                matches!(scheme, "tcp" | "tls-stealth" | "ws" | "wss" | "quic")
+                    || (scheme == "quic-hy2"
+                        && is_hybrid_stream_tunnel(tunnel_info.as_ref(), &flags));
+            let send_timeout = if is_reliable_transport {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(7)
+            };
             let peer_conn_tunnel = TunnelWithFilter::new(tunnel, filter_chain);
             let mut mpsc_tunnel =
-                MpscTunnel::new_peer_conn(peer_conn_tunnel, Duration::from_secs(7));
+                MpscTunnel::new_peer_conn_with_config(peer_conn_tunnel, send_timeout, mpsc_config);
             (
                 mpsc_tunnel.get_stream(),
                 mpsc_tunnel.get_sink(),
@@ -1857,7 +1905,7 @@ mod tests {
             };
             // Pre-fill without yielding to the writer, then exercise the
             // connection's admission policy with its ordinary queue full.
-            for _ in 0..32 {
+            for _ in 0..crate::tunnel::mpsc::ORDINARY_QUEUE_CAPACITY {
                 conn.sink.try_send(packet(PacketType::Data)).unwrap();
             }
             assert_eq!(network_slots.available_permits(), 1);
@@ -2023,6 +2071,8 @@ mod tests {
         let tunnel = MpscTunnel::new_peer_conn(
             TunnelWithFilter::new(RingTunnel::new(local, None), filter),
             Duration::from_secs(7),
+            true,
+            None,
         );
         let session = Arc::new(PeerSession::new(
             3,

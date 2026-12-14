@@ -149,15 +149,6 @@ impl ReplayWindow256 {
         self.set_bit(delta);
         true
     }
-
-    fn can_accept(&self, seq: u64) -> bool {
-        if !self.valid || seq > self.max_seq {
-            return true;
-        }
-
-        let delta = (self.max_seq - seq) as usize;
-        delta < 256 && !self.test_bit(delta)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -223,6 +214,10 @@ pub struct SecureDatagramSession {
 
     invalidated: AtomicBool,
     decrypt_fail_count: AtomicU32,
+    decrypt_fail_window_start_ms: AtomicU64,
+    last_decrypt_fail_sample_ms: AtomicU64,
+    last_valid_decrypt_ms: AtomicU64,
+    rx_epoch_hint: [AtomicU32; 2],
 }
 
 impl std::fmt::Debug for SecureDatagramSession {
@@ -253,7 +248,10 @@ impl SecureDatagramSession {
     const ROTATE_AFTER_PACKETS: u64 = 1_000_000;
     const ROTATE_AFTER_MS: u64 = 10 * 60 * 1000;
     const MAX_ACCEPTED_RX_EPOCH_AHEAD: u32 = 3;
-    const DECRYPT_FAIL_THRESHOLD: u32 = 10;
+    const DECRYPT_FAIL_THRESHOLD: u32 = 20;
+    const DECRYPT_FAIL_SAMPLE_INTERVAL_MS: u64 = 500;
+    const DECRYPT_FAIL_SUSTAINED_WINDOW_MS: u64 = 10_000;
+    const DECRYPT_FAIL_IDLE_GRACE_MS: u64 = 15_000;
 
     pub fn new(
         root_key: [u8; 32],
@@ -286,6 +284,10 @@ impl SecureDatagramSession {
             recv_cipher_algorithm,
             invalidated: AtomicBool::new(false),
             decrypt_fail_count: AtomicU32::new(0),
+            decrypt_fail_window_start_ms: AtomicU64::new(0),
+            last_decrypt_fail_sample_ms: AtomicU64::new(0),
+            last_valid_decrypt_ms: AtomicU64::new(now_ms),
+            rx_epoch_hint: [AtomicU32::new(0), AtomicU32::new(0)],
         }
     }
 
@@ -357,18 +359,25 @@ impl SecureDatagramSession {
         self.session_generation
             .store(session_generation, Ordering::Relaxed);
 
+        let now = now_ms();
         self.send_epoch.store(initial_epoch, Ordering::Relaxed);
         self.send_seq[0].store(0, Ordering::Relaxed);
         self.send_seq[1].store(0, Ordering::Relaxed);
-        self.send_epoch_started_ms
-            .store(now_ms(), Ordering::Relaxed);
+        self.send_epoch_started_ms.store(now, Ordering::Relaxed);
         self.send_packets_since_epoch.store(0, Ordering::Relaxed);
+        self.decrypt_fail_count.store(0, Ordering::Relaxed);
+        self.decrypt_fail_window_start_ms
+            .store(0, Ordering::Relaxed);
+        self.last_decrypt_fail_sample_ms.store(0, Ordering::Relaxed);
+        self.last_valid_decrypt_ms.store(now, Ordering::Relaxed);
+        self.rx_epoch_hint[0].store(0, Ordering::Relaxed);
+        self.rx_epoch_hint[1].store(0, Ordering::Relaxed);
 
         {
             let mut rx = self.rx_slots.lock().unwrap();
             let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
             if can_preserve_rx_grace {
-                let expires_at_ms = now_ms().saturating_add(Self::SYNC_RX_GRACE_AFTER_MS);
+                let expires_at_ms = now.saturating_add(Self::SYNC_RX_GRACE_AFTER_MS);
                 sync_rx_grace.refresh(*rx, expires_at_ms);
                 self.sync_rx_grace_expires_at_ms
                     .store(expires_at_ms, Ordering::Relaxed);
@@ -536,74 +545,7 @@ impl SecureDatagramSession {
         }
     }
 
-    fn precheck_replay(
-        &self,
-        epoch: u32,
-        seq: u64,
-        dir: SecureDatagramDirection,
-        now_ms: u64,
-    ) -> bool {
-        let dir_idx = dir.idx();
-        let mut rx = self.rx_slots.lock().unwrap();
-        Self::evict_old_rx_slots(&mut rx, now_ms);
-        let sync_rx_grace = if self.sync_rx_grace_active(now_ms) {
-            let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
-            sync_rx_grace.maybe_expire(now_ms);
-            if sync_rx_grace.valid {
-                Self::evict_old_rx_slots(&mut sync_rx_grace.slots, now_ms);
-                Some(sync_rx_grace)
-            } else {
-                self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
-                None
-            }
-        } else {
-            None
-        };
-
-        if sync_rx_grace
-            .as_ref()
-            .is_some_and(|g| Self::epoch_in_slots(&g.slots[dir_idx], epoch))
-        {
-            for slot in sync_rx_grace.as_ref().unwrap().slots[dir_idx].iter() {
-                if slot.valid && slot.epoch == epoch {
-                    return slot.window.can_accept(seq);
-                }
-            }
-        }
-
-        if !rx[dir_idx][0].valid {
-            return true;
-        }
-
-        if rx[dir_idx][0].valid && epoch == rx[dir_idx][0].epoch {
-            return rx[dir_idx][0].window.can_accept(seq);
-        }
-
-        if rx[dir_idx][1].valid && epoch == rx[dir_idx][1].epoch {
-            return rx[dir_idx][1].window.can_accept(seq);
-        }
-
-        if rx[dir_idx][0].valid && epoch > rx[dir_idx][0].epoch {
-            let mut baseline_epoch = self.send_epoch.load(Ordering::Relaxed);
-            if rx[dir_idx][0].valid {
-                baseline_epoch = baseline_epoch.max(rx[dir_idx][0].epoch);
-            }
-            if rx[dir_idx][1].valid {
-                baseline_epoch = baseline_epoch.max(rx[dir_idx][1].epoch);
-            }
-            let max_allowed_epoch =
-                baseline_epoch.saturating_add(Self::MAX_ACCEPTED_RX_EPOCH_AHEAD);
-            if epoch > max_allowed_epoch {
-                return false;
-            }
-
-            return true;
-        }
-
-        false
-    }
-
-    fn commit_replay(
+    fn check_and_commit_replay(
         &self,
         epoch: u32,
         seq: u64,
@@ -634,57 +576,111 @@ impl SecureDatagramSession {
             let mut accepted = false;
             for slot in sync_rx_grace.as_mut().unwrap().slots[dir_idx].iter_mut() {
                 if slot.valid && slot.epoch == epoch {
-                    slot.last_rx_ms = now_ms;
-                    accepted = slot.window.accept(seq);
+                    if slot.window.accept(seq) {
+                        slot.last_rx_ms = now_ms;
+                        accepted = true;
+                    }
                     break;
                 }
             }
             accepted
-        } else {
-            if !rx[dir_idx][0].valid {
+        } else if !rx[dir_idx][0].valid {
+            rx[dir_idx][0] = EpochRxSlot {
+                epoch,
+                window: ReplayWindow256::default(),
+                last_rx_ms: now_ms,
+                valid: true,
+            };
+            self.rx_epoch_hint[dir_idx].store(epoch, Ordering::Relaxed);
+            rx[dir_idx][0].window.accept(seq)
+        } else if epoch == rx[dir_idx][0].epoch {
+            if rx[dir_idx][0].window.accept(seq) {
+                rx[dir_idx][0].last_rx_ms = now_ms;
+                true
+            } else {
+                false
+            }
+        } else if rx[dir_idx][1].valid && epoch == rx[dir_idx][1].epoch {
+            if rx[dir_idx][1].window.accept(seq) {
+                rx[dir_idx][1].last_rx_ms = now_ms;
+                true
+            } else {
+                false
+            }
+        } else if epoch > rx[dir_idx][0].epoch {
+            let mut baseline_epoch = self.send_epoch.load(Ordering::Relaxed);
+            baseline_epoch = baseline_epoch.max(rx[dir_idx][0].epoch);
+            if rx[dir_idx][1].valid {
+                baseline_epoch = baseline_epoch.max(rx[dir_idx][1].epoch);
+            }
+            let max_allowed_epoch =
+                baseline_epoch.saturating_add(Self::MAX_ACCEPTED_RX_EPOCH_AHEAD);
+            if epoch > max_allowed_epoch {
+                false
+            } else {
+                rx[dir_idx][1] = rx[dir_idx][0];
                 rx[dir_idx][0] = EpochRxSlot {
                     epoch,
                     window: ReplayWindow256::default(),
                     last_rx_ms: now_ms,
                     valid: true,
                 };
-            }
-
-            if rx[dir_idx][0].valid && epoch == rx[dir_idx][0].epoch {
-                rx[dir_idx][0].last_rx_ms = now_ms;
+                self.rx_epoch_hint[dir_idx].store(epoch, Ordering::Relaxed);
                 rx[dir_idx][0].window.accept(seq)
-            } else if rx[dir_idx][1].valid && epoch == rx[dir_idx][1].epoch {
-                rx[dir_idx][1].last_rx_ms = now_ms;
-                rx[dir_idx][1].window.accept(seq)
-            } else if rx[dir_idx][0].valid && epoch > rx[dir_idx][0].epoch {
-                let mut baseline_epoch = self.send_epoch.load(Ordering::Relaxed);
-                if rx[dir_idx][0].valid {
-                    baseline_epoch = baseline_epoch.max(rx[dir_idx][0].epoch);
-                }
-                if rx[dir_idx][1].valid {
-                    baseline_epoch = baseline_epoch.max(rx[dir_idx][1].epoch);
-                }
-                let max_allowed_epoch =
-                    baseline_epoch.saturating_add(Self::MAX_ACCEPTED_RX_EPOCH_AHEAD);
-                if epoch > max_allowed_epoch {
-                    false
-                } else {
-                    rx[dir_idx][1] = rx[dir_idx][0];
-                    rx[dir_idx][0] = EpochRxSlot {
-                        epoch,
-                        window: ReplayWindow256::default(),
-                        last_rx_ms: now_ms,
-                        valid: true,
-                    };
-                    rx[dir_idx][0].window.accept(seq)
-                }
-            } else {
-                false
             }
+        } else {
+            false
         };
 
         self.prune_key_cache(&rx, sync_rx_grace.as_deref());
         accepted
+    }
+
+    fn record_decrypt_failure(&self, now_ms: u64) {
+        let last_valid = self.last_valid_decrypt_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_valid) < Self::DECRYPT_FAIL_IDLE_GRACE_MS {
+            return;
+        }
+        let last_sample = self.last_decrypt_fail_sample_ms.load(Ordering::Relaxed);
+        if last_sample != 0
+            && now_ms.saturating_sub(last_sample) < Self::DECRYPT_FAIL_SAMPLE_INTERVAL_MS
+        {
+            return;
+        }
+        if self
+            .last_decrypt_fail_sample_ms
+            .compare_exchange(last_sample, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+
+        let _ = self.decrypt_fail_window_start_ms.compare_exchange(
+            0,
+            now_ms,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        let window_start = self.decrypt_fail_window_start_ms.load(Ordering::Relaxed);
+        let count = self.decrypt_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= Self::DECRYPT_FAIL_THRESHOLD
+            && now_ms.saturating_sub(window_start) >= Self::DECRYPT_FAIL_SUSTAINED_WINDOW_MS
+        {
+            self.invalidate();
+            tracing::warn!(
+                count,
+                elapsed_ms = now_ms.saturating_sub(window_start),
+                "secure datagram session auto-invalidated after sustained decrypt failures"
+            );
+        }
+    }
+
+    fn record_valid_decrypt(&self, now_ms: u64) {
+        self.decrypt_fail_count.store(0, Ordering::Relaxed);
+        self.decrypt_fail_window_start_ms
+            .store(0, Ordering::Relaxed);
+        self.last_decrypt_fail_sample_ms.store(0, Ordering::Relaxed);
+        self.last_valid_decrypt_ms.store(now_ms, Ordering::Relaxed);
     }
 
     pub fn encrypt_payload(
@@ -725,25 +721,22 @@ impl SecureDatagramSession {
         let seq = u64::from_be_bytes(nonce_bytes[4..].try_into().unwrap());
 
         let now_ms = now_ms();
-        if !self.precheck_replay(epoch, seq, dir, now_ms) {
+        let baseline_epoch = self
+            .send_epoch
+            .load(Ordering::Relaxed)
+            .max(self.rx_epoch_hint[dir.idx()].load(Ordering::Relaxed));
+        if epoch > baseline_epoch.saturating_add(Self::MAX_ACCEPTED_RX_EPOCH_AHEAD) {
             return Err(anyhow!("replay rejected"));
         }
 
         let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), false);
         if let Err(e) = encryptor.decrypt(ciphertext_with_tail) {
-            let count = self.decrypt_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
-            if count >= Self::DECRYPT_FAIL_THRESHOLD {
-                self.invalidate();
-                tracing::warn!(
-                    count,
-                    "secure datagram session auto-invalidated after consecutive decrypt failures"
-                );
-            }
+            self.record_decrypt_failure(now_ms);
             return Err(e.into());
         }
-        self.decrypt_fail_count.store(0, Ordering::Relaxed);
+        self.record_valid_decrypt(now_ms);
 
-        if !self.commit_replay(epoch, seq, dir, now_ms) {
+        if !self.check_and_commit_replay(epoch, seq, dir, now_ms) {
             return Err(anyhow!("replay rejected"));
         }
 
@@ -783,11 +776,7 @@ mod tests {
             dir: SecureDatagramDirection,
             now_ms: u64,
         ) -> bool {
-            if self.precheck_replay(epoch, seq, dir, now_ms) {
-                return self.commit_replay(epoch, seq, dir, now_ms);
-            }
-
-            false
+            self.check_and_commit_replay(epoch, seq, dir, now_ms)
         }
     }
 
@@ -1094,5 +1083,67 @@ mod tests {
         rx.decrypt_payload(SecureDatagramDirection::AToB, &mut genuine)
             .unwrap();
         assert_eq!(genuine.payload(), b"authenticated-secret-payload");
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
+    fn spoofed_unauthenticated_packets_do_not_invalidate_live_session() {
+        use crate::packet::PacketType;
+
+        let root_key = SecureDatagramSession::new_root_key();
+        let tx = SecureDatagramSession::new(
+            root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+        let rx = SecureDatagramSession::new(
+            root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+
+        let mut initial = ZCPacket::new_with_payload(b"live-session-pkt");
+        initial.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        tx.encrypt_payload(SecureDatagramDirection::AToB, &mut initial)
+            .unwrap();
+        rx.decrypt_payload(SecureDatagramDirection::AToB, &mut initial)
+            .unwrap();
+
+        for seq in 0..50u64 {
+            let mut spoofed_body = vec![0xde; 32];
+            spoofed_body.extend_from_slice(&[0xab; 16]);
+            spoofed_body.extend_from_slice(&0u32.to_be_bytes());
+            spoofed_body.extend_from_slice(&(100 + seq).to_be_bytes());
+            let mut spoofed = ZCPacket::new_with_payload(&spoofed_body);
+            spoofed.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+            spoofed
+                .mut_peer_manager_header()
+                .unwrap()
+                .set_encrypted(true);
+            assert!(
+                rx.decrypt_payload(SecureDatagramDirection::AToB, &mut spoofed)
+                    .is_err()
+            );
+            assert!(
+                rx.is_valid(),
+                "spoofed packet #{seq} must not invalidate live SecureDatagramSession"
+            );
+        }
+
+        let mut followup = ZCPacket::new_with_payload(b"still-alive");
+        followup.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        tx.encrypt_payload(SecureDatagramDirection::AToB, &mut followup)
+            .unwrap();
+        rx.decrypt_payload(SecureDatagramDirection::AToB, &mut followup)
+            .unwrap();
+        assert_eq!(followup.payload(), b"still-alive");
     }
 }

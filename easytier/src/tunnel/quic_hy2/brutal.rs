@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    collections::VecDeque,
     sync::{
         Arc, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -8,11 +9,11 @@ use std::{
 };
 
 use atomic_shim::AtomicU64;
-use easytier_core::tunnel::TunnelError;
+use easytier_core::{config::MemoryTier, tunnel::TunnelError};
 use parking_lot::RwLock;
 use quinn::{
     AckFrequencyConfig, EndpointConfig, MtuDiscoveryConfig, TransportConfig, VarInt,
-    congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics, CubicConfig},
+    congestion::{Controller, ControllerFactory, ControllerMetrics, CubicConfig},
 };
 use quinn_proto::RttEstimator;
 
@@ -24,11 +25,16 @@ pub const IPV4_PMTU_UPPER_BOUND: u16 = 1444;
 pub const IPV6_PMTU_UPPER_BOUND: u16 = 1424;
 pub const ENDPOINT_MAX_UDP_PAYLOAD: u16 = 1472;
 
-pub const SEND_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
-pub const STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
-pub const CONN_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
-pub const DATAGRAM_RECV_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+pub const SEND_WINDOW_BYTES: u64 =
+    crate::common::memory_tier::quic_hy2_send_window_bounds(MemoryTier::default_const()).2;
+pub const STREAM_RECEIVE_WINDOW_BYTES: u32 =
+    crate::common::memory_tier::quic_hy2_stream_receive_window(MemoryTier::default_const());
+pub const CONN_RECEIVE_WINDOW_BYTES: u32 =
+    crate::common::memory_tier::quic_hy2_conn_receive_window(MemoryTier::default_const());
+pub const DATAGRAM_RECV_BUFFER_BYTES: usize =
+    crate::common::memory_tier::quic_hy2_datagram_recv_buffer(MemoryTier::default_const());
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize =
+    crate::common::memory_tier::quic_hy2_datagram_send_buffer(MemoryTier::default_const());
 pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -114,6 +120,12 @@ impl QuicHy2Profile {
 #[inline]
 pub const fn mbps_to_bytes_per_sec(mbps: u32) -> u64 {
     (mbps as u64).saturating_mul(BYTES_PER_MEGABIT)
+}
+
+/// Converts a bit-per-second rate (e.g. `et-brutal-rx-bps` peer feature) into bytes/sec.
+#[inline]
+pub const fn bits_per_sec_to_bytes_per_sec(bps: u64) -> u64 {
+    bps / 8
 }
 
 pub fn resolve_mbps_param(url: &url::Url, key: &str, flag_default: u32) -> u32 {
@@ -253,15 +265,16 @@ impl BrutalActivityPool {
 }
 
 /// Shared rate-control state between a `QuicHy2Tunnel` (which negotiates `peer_rx_bps` on
-/// Stream 0 and tracks active bulk-sending connections) and its live `BrutalController` instances.
+/// Stream 0 in **bytes/sec** and tracks active bulk-sending connections) and its live
+/// `BrutalController` instances.
 #[derive(Debug)]
 pub struct BrutalSharedState {
     local_tx_bps: AtomicU64,
     negotiated_peer_rx_bps: AtomicU64,
     active_endpoint_conns: Arc<AtomicUsize>,
     activity_lease: Option<(Arc<BrutalActivityPool>, Arc<BrutalConnSlot>)>,
-    tx_sec_bucket: AtomicU64,
-    tx_sec_bytes: AtomicU64,
+    /// Packed `(sec_bucket: u32 << 32) | tx_bytes_in_sec: u32` updated atomically via CAS.
+    tx_sec_state: AtomicU64,
 }
 
 impl Drop for BrutalSharedState {
@@ -279,8 +292,7 @@ impl BrutalSharedState {
             negotiated_peer_rx_bps: AtomicU64::new(0),
             active_endpoint_conns,
             activity_lease: None,
-            tx_sec_bucket: AtomicU64::new(0),
-            tx_sec_bytes: AtomicU64::new(0),
+            tx_sec_state: AtomicU64::new(0),
         })
     }
 
@@ -299,14 +311,19 @@ impl BrutalSharedState {
             negotiated_peer_rx_bps: AtomicU64::new(0),
             active_endpoint_conns,
             activity_lease: Some((pool, slot)),
-            tx_sec_bucket: AtomicU64::new(0),
-            tx_sec_bytes: AtomicU64::new(0),
+            tx_sec_state: AtomicU64::new(0),
         })
     }
 
-    pub fn set_negotiated_peer_rx_bps(&self, peer_rx_bps: u64) {
+    /// Sets the peer's advertised RX cap in **bytes/sec** (matching `AuthOutcome::peer_rx_bps`).
+    pub fn set_negotiated_peer_rx_bps(&self, peer_rx_bytes_per_sec: u64) {
         self.negotiated_peer_rx_bps
-            .store(peer_rx_bps, Ordering::Relaxed);
+            .store(peer_rx_bytes_per_sec, Ordering::Relaxed);
+    }
+
+    /// Sets the peer's advertised RX cap from a **bits/sec** value (e.g. `et-brutal-rx-bps`).
+    pub fn set_negotiated_peer_rx_bits_per_sec(&self, peer_rx_bits_per_sec: u64) {
+        self.set_negotiated_peer_rx_bps(bits_per_sec_to_bytes_per_sec(peer_rx_bits_per_sec));
     }
 
     pub fn set_local_tx_bps(&self, local_tx_bps: u64) {
@@ -323,16 +340,31 @@ impl BrutalSharedState {
         let sec = now
             .saturating_duration_since(pool.epoch)
             .as_secs()
-            .saturating_add(1);
-        let prev_sec = self.tx_sec_bucket.load(Ordering::Relaxed);
-        let total_in_sec = if prev_sec == sec {
-            self.tx_sec_bytes
-                .fetch_add(bytes, Ordering::Relaxed)
-                .saturating_add(bytes)
-        } else {
-            self.tx_sec_bucket.store(sec, Ordering::Relaxed);
-            self.tx_sec_bytes.store(bytes, Ordering::Relaxed);
-            bytes
+            .saturating_add(1)
+            .min(u32::MAX as u64);
+        let add_bytes = bytes.min(u32::MAX as u64);
+        let mut prev = self.tx_sec_state.load(Ordering::Relaxed);
+        let total_in_sec = loop {
+            let prev_sec = prev >> 32;
+            if sec < prev_sec {
+                return;
+            }
+            let prev_bytes = prev & 0xFFFF_FFFF;
+            let new_bytes = if prev_sec == sec {
+                prev_bytes.saturating_add(add_bytes).min(u32::MAX as u64)
+            } else {
+                add_bytes
+            };
+            let next = (sec << 32) | new_bytes;
+            match self.tx_sec_state.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break new_bytes,
+                Err(actual) => prev = actual,
+            }
         };
         if total_in_sec >= BRUTAL_ACTIVE_TX_THRESHOLD_BYTES {
             pool.record_bulk_activity(slot, now);
@@ -627,12 +659,504 @@ impl Controller for BrutalController {
     }
 }
 
-/// Builds a tuned `quinn::TransportConfig` for `quic-hy2` according to [`QuicHy2Profile`].
+const HY2_BBR_MAX_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+const PROBE_BW_GAINS: [f64; 6] = [1.20, 0.85, 1.00, 1.00, 1.00, 1.00];
+const BW_FILTER_ROUNDS: u64 = 6;
+const PROBE_RTT_INTERVAL: Duration = Duration::from_secs(10);
+const PROBE_RTT_DURATION: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hy2BbrMode {
+    Startup,
+    Drain,
+    ProbeBw,
+    ProbeRtt,
+}
+
+#[derive(Debug, Clone)]
+pub struct Hy2BbrConfig {
+    initial_window: u64,
+}
+
+impl Hy2BbrConfig {
+    pub fn new(initial_window: u64) -> Self {
+        Self { initial_window }
+    }
+}
+
+impl ControllerFactory for Hy2BbrConfig {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Hy2BbrController::new(self.initial_window, now, current_mtu))
+    }
+}
+
+/// Round-based delivery-rate BBR controller for `quic-hy2` replacing `quinn-proto`'s built-in
+/// `Bbr` (which triggers immediate `ProbeRtt` on first non-app-limited RTT, derives bandwidth
+/// from single packet/ACK pairs, and exits Startup on isolated `fq_codel` packet drops).
+#[derive(Debug, Clone)]
+pub struct Hy2BbrController {
+    init_cwnd: u64,
+    current_mtu: u64,
+    min_cwnd: u64,
+    mode: Hy2BbrMode,
+    startup_cwnd: u64,
+    drain_cwnd: u64,
+    startup_rounds: u64,
+    bw_at_last_round: u64,
+    round_wo_bw_gain: u64,
+    delivered_bytes: u64,
+    max_sent_pn: u64,
+    max_acked_pn: u64,
+    last_in_flight: u64,
+    round_count: u64,
+    round_start_time: Option<Instant>,
+    round_start_delivered: u64,
+    round_end_pn: u64,
+    round_lost: u64,
+    round_non_app_limited_bytes: u64,
+    last_ack_time: Option<Instant>,
+    bw_history: VecDeque<(u64, u64)>,
+    min_rtt: Duration,
+    round_min_sample_rtt: Duration,
+    startup_high_rtt_acks: u32,
+    probe_bw_idx: usize,
+    loss_scale: f64,
+    probe_rtt_last_at: Option<Instant>,
+    probe_rtt_exit_at: Option<Instant>,
+    pre_probe_rtt_mode: Hy2BbrMode,
+}
+
+impl Hy2BbrController {
+    pub fn new(initial_window: u64, _now: Instant, current_mtu: u16) -> Self {
+        let mtu = u64::from(current_mtu).max(u64::from(INITIAL_QUIC_MTU));
+        let min_cwnd = 4 * mtu;
+        let init_cwnd = initial_window.clamp(min_cwnd, HY2_BBR_MAX_WINDOW_BYTES);
+        Self {
+            init_cwnd,
+            current_mtu: mtu,
+            min_cwnd,
+            mode: Hy2BbrMode::Startup,
+            startup_cwnd: init_cwnd,
+            drain_cwnd: 0,
+            startup_rounds: 0,
+            bw_at_last_round: 0,
+            round_wo_bw_gain: 0,
+            delivered_bytes: 0,
+            max_sent_pn: 0,
+            max_acked_pn: 0,
+            last_in_flight: 0,
+            round_count: 0,
+            round_start_time: None,
+            round_start_delivered: 0,
+            round_end_pn: 0,
+            round_lost: 0,
+            round_non_app_limited_bytes: 0,
+            last_ack_time: None,
+            bw_history: VecDeque::with_capacity(BW_FILTER_ROUNDS as usize + 1),
+            min_rtt: Duration::ZERO,
+            round_min_sample_rtt: Duration::MAX,
+            startup_high_rtt_acks: 0,
+            probe_bw_idx: 0,
+            loss_scale: 1.0,
+            probe_rtt_last_at: None,
+            probe_rtt_exit_at: None,
+            pre_probe_rtt_mode: Hy2BbrMode::ProbeBw,
+        }
+    }
+
+    #[inline]
+    fn max_bw(&self) -> u64 {
+        self.bw_history.iter().map(|(_, bw)| *bw).max().unwrap_or(0)
+    }
+
+    #[inline]
+    fn bdp_bytes(&self) -> u64 {
+        let bw = self.max_bw();
+        if bw == 0 {
+            return 0;
+        }
+        let rtt = self.min_rtt.max(Duration::from_millis(1));
+        ((bw as u128).saturating_mul(rtt.as_nanos()) / 1_000_000_000u128) as u64
+    }
+
+    #[inline]
+    fn target_window_for_mode(&self) -> u64 {
+        let bdp = self.bdp_bytes();
+        if bdp == 0 {
+            return self.init_cwnd;
+        }
+        match self.mode {
+            Hy2BbrMode::Startup => self.startup_cwnd,
+            Hy2BbrMode::Drain => bdp,
+            Hy2BbrMode::ProbeBw => {
+                (bdp as f64 * PROBE_BW_GAINS[self.probe_bw_idx] * self.loss_scale) as u64
+            }
+            Hy2BbrMode::ProbeRtt => (bdp as f64 * 0.75) as u64,
+        }
+    }
+
+    fn on_ack_sample(
+        &mut self,
+        now: Instant,
+        bytes: u64,
+        app_limited: bool,
+        sample_rtt: Duration,
+        min_rtt: Duration,
+    ) {
+        self.delivered_bytes = self.delivered_bytes.saturating_add(bytes);
+        if !app_limited {
+            self.round_non_app_limited_bytes =
+                self.round_non_app_limited_bytes.saturating_add(bytes);
+        }
+        if !sample_rtt.is_zero() {
+            self.round_min_sample_rtt = self.round_min_sample_rtt.min(sample_rtt);
+            if self.mode == Hy2BbrMode::Startup && !self.min_rtt.is_zero() {
+                if sample_rtt > self.min_rtt + Duration::from_millis(25) {
+                    self.startup_high_rtt_acks = self.startup_high_rtt_acks.saturating_add(1);
+                } else if sample_rtt <= self.min_rtt + Duration::from_millis(20) {
+                    self.startup_high_rtt_acks = self.startup_high_rtt_acks.saturating_sub(1);
+                }
+            }
+        }
+        match self.mode {
+            Hy2BbrMode::Startup => {
+                if self.round_wo_bw_gain == 0
+                    && self.startup_high_rtt_acks < 8
+                    && (!app_limited || self.last_in_flight >= self.startup_cwnd / 2)
+                {
+                    let growth = if self.startup_cwnd >= self.init_cwnd.saturating_mul(4) {
+                        bytes.saturating_mul(2) / 5
+                    } else {
+                        bytes.saturating_mul(3) / 4
+                    };
+                    self.startup_cwnd = self
+                        .startup_cwnd
+                        .saturating_add(growth)
+                        .min(HY2_BBR_MAX_WINDOW_BYTES);
+                }
+            }
+            Hy2BbrMode::Drain => {
+                let target = self.bdp_bytes().max(self.min_cwnd);
+                self.drain_cwnd = self.drain_cwnd.saturating_sub(bytes / 2).max(target);
+            }
+            Hy2BbrMode::ProbeBw | Hy2BbrMode::ProbeRtt => {
+                if self.drain_cwnd > 0 {
+                    let target = self.target_window_for_mode().max(self.min_cwnd);
+                    if self.drain_cwnd > target {
+                        self.drain_cwnd = self.drain_cwnd.saturating_sub(bytes / 2).max(target);
+                    } else {
+                        self.drain_cwnd = 0;
+                    }
+                }
+            }
+        }
+        self.last_ack_time = Some(now);
+        self.probe_rtt_last_at.get_or_insert(now);
+        if !min_rtt.is_zero() && (self.min_rtt.is_zero() || min_rtt < self.min_rtt) {
+            self.min_rtt = min_rtt;
+        }
+    }
+}
+
+impl Controller for Hy2BbrController {
+    fn on_sent(&mut self, now: Instant, _bytes: u64, last_packet_number: u64) {
+        self.max_sent_pn = self.max_sent_pn.max(last_packet_number);
+        let idle_gap = self
+            .min_rtt
+            .max(Duration::from_millis(50))
+            .saturating_mul(2);
+        let is_idle_restart = self.last_in_flight == 0
+            && self
+                .last_ack_time
+                .is_some_and(|t| now.saturating_duration_since(t) > idle_gap);
+        if self.round_start_time.is_none() || is_idle_restart {
+            self.round_start_time = Some(now);
+            self.round_end_pn = last_packet_number;
+            self.round_start_delivered = self.delivered_bytes;
+            self.round_lost = 0;
+            self.round_non_app_limited_bytes = 0;
+            self.round_min_sample_rtt = Duration::MAX;
+            if is_idle_restart && self.mode == Hy2BbrMode::Startup {
+                self.round_wo_bw_gain = 0;
+                self.startup_rounds = 0;
+                self.bw_at_last_round = 0;
+                self.startup_high_rtt_acks = 0;
+                self.probe_rtt_last_at = Some(now);
+            }
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.on_ack_sample(
+            now,
+            bytes,
+            app_limited,
+            now.saturating_duration_since(sent),
+            rtt.min(),
+        );
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.last_in_flight = in_flight;
+        if let Some(pn) = largest_packet_num_acked {
+            self.max_acked_pn = self.max_acked_pn.max(pn);
+        }
+
+        let min_round_dt = self.min_rtt.max(Duration::from_millis(20));
+        let round_delivered = self
+            .delivered_bytes
+            .saturating_sub(self.round_start_delivered);
+        if let Some(start) = self.round_start_time
+            && now.saturating_duration_since(start) >= min_round_dt
+            && self.max_acked_pn >= self.round_end_pn
+            && round_delivered > 0
+        {
+            let prev_max_bw = self.max_bw();
+            let dt_ns = now.saturating_duration_since(start).as_nanos().max(1);
+            let sample_bw =
+                ((round_delivered as u128).saturating_mul(1_000_000_000) / dt_ns) as u64;
+            if self.round_non_app_limited_bytes > 0
+                || (sample_bw > prev_max_bw && round_delivered >= self.init_cwnd / 2)
+            {
+                self.bw_history.push_back((self.round_count, sample_bw));
+                while let Some((r, _)) = self.bw_history.front() {
+                    if self.round_count.saturating_sub(*r) > BW_FILTER_ROUNDS {
+                        self.bw_history.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            match self.mode {
+                Hy2BbrMode::Startup => {
+                    if round_delivered >= self.init_cwnd {
+                        let has_meaningful_bw_sample = self.round_non_app_limited_bytes > 0
+                            || !app_limited
+                            || round_delivered >= self.init_cwnd.saturating_mul(4);
+                        if sample_bw >= self.bw_at_last_round.saturating_mul(5) / 4 {
+                            self.bw_at_last_round = sample_bw;
+                            self.round_wo_bw_gain = 0;
+                        } else if has_meaningful_bw_sample
+                            && round_delivered >= self.init_cwnd.saturating_mul(2)
+                            && sample_bw > 0
+                        {
+                            self.round_wo_bw_gain += 1;
+                        }
+                        let bdp = self.bdp_bytes();
+                        if self.round_wo_bw_gain == 1 && bdp >= self.init_cwnd.saturating_mul(2) {
+                            self.startup_cwnd = self
+                                .startup_cwnd
+                                .min((bdp.saturating_mul(5) / 4).max(self.init_cwnd));
+                        }
+                        let standing_queue_inflated = self.startup_rounds >= 3
+                            && round_delivered >= self.init_cwnd.saturating_mul(2)
+                            && bdp >= self.init_cwnd.saturating_mul(2)
+                            && !self.min_rtt.is_zero()
+                            && (self.startup_high_rtt_acks >= 16
+                                || (self.round_min_sample_rtt != Duration::MAX
+                                    && self.round_min_sample_rtt
+                                        > self.min_rtt + Duration::from_millis(25)));
+                        if self.round_wo_bw_gain >= 2
+                            || (self.startup_rounds >= 3
+                                && round_delivered >= self.init_cwnd.saturating_mul(2)
+                                && self.round_lost > round_delivered / 4)
+                            || standing_queue_inflated
+                        {
+                            self.mode = Hy2BbrMode::Drain;
+                            self.startup_high_rtt_acks = 0;
+                            self.probe_rtt_last_at = Some(now);
+                            self.drain_cwnd = in_flight
+                                .saturating_add(self.current_mtu.saturating_mul(2))
+                                .max(bdp)
+                                .max(self.min_cwnd);
+                        }
+                        self.startup_rounds += 1;
+                    }
+                }
+                Hy2BbrMode::Drain => {
+                    let bdp = self.bdp_bytes();
+                    if bdp > 0
+                        && self.drain_cwnd <= bdp.max(self.min_cwnd)
+                        && in_flight <= bdp.saturating_mul(11) / 10
+                    {
+                        self.mode = Hy2BbrMode::ProbeBw;
+                        self.startup_high_rtt_acks = 0;
+                        self.probe_rtt_last_at = Some(now);
+                        self.probe_bw_idx = 0;
+                        self.drain_cwnd = 0;
+                    }
+                }
+                Hy2BbrMode::ProbeBw => {
+                    if self.round_lost > round_delivered / 8 {
+                        self.loss_scale = (self.loss_scale * 0.85).max(0.65);
+                        self.probe_bw_idx = 1;
+                    } else {
+                        self.loss_scale = (self.loss_scale + 0.05).min(1.0);
+                        let bw_expanded = prev_max_bw > 0
+                            && sample_bw >= prev_max_bw.saturating_mul(108) / 100
+                            && self.round_lost <= round_delivered / 16
+                            && (self.min_rtt.is_zero()
+                                || self.round_min_sample_rtt == Duration::MAX
+                                || self.round_min_sample_rtt
+                                    <= self.min_rtt + Duration::from_millis(25));
+                        if self.probe_bw_idx == 0 && bw_expanded {
+                            self.probe_bw_idx = 0;
+                        } else {
+                            self.probe_bw_idx = (self.probe_bw_idx + 1) % PROBE_BW_GAINS.len();
+                        }
+                    }
+                    let target = self.target_window_for_mode().max(self.min_cwnd);
+                    if in_flight > target {
+                        self.drain_cwnd = in_flight
+                            .saturating_add(self.current_mtu.saturating_mul(2))
+                            .max(target);
+                    } else {
+                        self.drain_cwnd = 0;
+                    }
+                }
+                Hy2BbrMode::ProbeRtt => {}
+            }
+
+            self.round_count += 1;
+            self.round_start_time = Some(now);
+            self.round_end_pn = self.max_sent_pn;
+            self.round_start_delivered = self.delivered_bytes;
+            self.round_lost = 0;
+            self.round_non_app_limited_bytes = 0;
+            self.round_min_sample_rtt = Duration::MAX;
+        }
+
+        let bdp = self.bdp_bytes();
+        if self.mode == Hy2BbrMode::Drain && bdp > 0 && in_flight <= bdp {
+            self.mode = Hy2BbrMode::ProbeBw;
+            self.startup_high_rtt_acks = 0;
+            self.probe_rtt_last_at = Some(now);
+            self.probe_bw_idx = 0;
+            self.drain_cwnd = 0;
+        }
+        if !app_limited
+            && self.mode != Hy2BbrMode::ProbeRtt
+            && self
+                .probe_rtt_last_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= PROBE_RTT_INTERVAL)
+        {
+            self.pre_probe_rtt_mode = self.mode;
+            self.mode = Hy2BbrMode::ProbeRtt;
+            self.startup_high_rtt_acks = 0;
+            self.probe_rtt_exit_at = Some(now + PROBE_RTT_DURATION);
+            self.probe_rtt_last_at = Some(now);
+            let target = self.target_window_for_mode().max(self.min_cwnd);
+            self.drain_cwnd = in_flight
+                .saturating_add(self.current_mtu.saturating_mul(2))
+                .max(target);
+        }
+        if self.mode == Hy2BbrMode::ProbeRtt
+            && self.probe_rtt_exit_at.is_some_and(|exit| now >= exit)
+        {
+            self.mode = if self.pre_probe_rtt_mode == Hy2BbrMode::ProbeRtt {
+                Hy2BbrMode::ProbeBw
+            } else {
+                self.pre_probe_rtt_mode
+            };
+            self.startup_high_rtt_acks = 0;
+            self.probe_rtt_exit_at = None;
+            self.probe_rtt_last_at = Some(now);
+            self.drain_cwnd = 0;
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.round_lost = self.round_lost.saturating_add(lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.current_mtu = u64::from(new_mtu).max(u64::from(INITIAL_QUIC_MTU));
+        self.min_cwnd = 4 * self.current_mtu;
+    }
+
+    fn window(&self) -> u64 {
+        match self.mode {
+            Hy2BbrMode::Startup => self
+                .startup_cwnd
+                .clamp(self.min_cwnd, HY2_BBR_MAX_WINDOW_BYTES),
+            Hy2BbrMode::Drain => self
+                .drain_cwnd
+                .max(self.bdp_bytes())
+                .clamp(self.min_cwnd, HY2_BBR_MAX_WINDOW_BYTES),
+            Hy2BbrMode::ProbeBw | Hy2BbrMode::ProbeRtt => self
+                .target_window_for_mode()
+                .max(self.drain_cwnd)
+                .clamp(self.min_cwnd, HY2_BBR_MAX_WINDOW_BYTES),
+        }
+    }
+
+    #[allow(clippy::field_reassign_with_default)]
+    fn metrics(&self) -> ControllerMetrics {
+        let mut m = ControllerMetrics::default();
+        m.congestion_window = self.window();
+        let bw = self.max_bw();
+        m.pacing_rate = (bw > 0).then(|| bw.saturating_mul(8));
+        m
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.init_cwnd
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Builds a tuned `quinn::TransportConfig` for `quic-hy2` according to [`QuicHy2Profile`]
+/// using the detected host [`MemoryTier`].
 pub fn build_hy2_transport_config(
     is_ipv6: bool,
     brutal_state: Option<Arc<BrutalSharedState>>,
     stealth_mode: StealthMode,
     profile: QuicHy2Profile,
+) -> Arc<TransportConfig> {
+    build_hy2_transport_config_with_tier(
+        is_ipv6,
+        brutal_state,
+        stealth_mode,
+        profile,
+        crate::common::memory_tier::host_memory_tier(),
+    )
+}
+
+/// Builds a tuned `quinn::TransportConfig` for `quic-hy2` according to [`QuicHy2Profile`]
+/// and an explicit [`MemoryTier`].
+pub fn build_hy2_transport_config_with_tier(
+    is_ipv6: bool,
+    brutal_state: Option<Arc<BrutalSharedState>>,
+    stealth_mode: StealthMode,
+    profile: QuicHy2Profile,
+    tier: MemoryTier,
 ) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
 
@@ -645,13 +1169,22 @@ pub fn build_hy2_transport_config(
     let mut mtud = MtuDiscoveryConfig::default();
     mtud.upper_bound(upper_bound);
 
+    let (_, _, max_send_window) = crate::common::memory_tier::quic_hy2_send_window_bounds(tier);
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(32))
         .max_concurrent_uni_streams(VarInt::from_u32(32))
-        .send_window(SEND_WINDOW_BYTES)
-        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))
-        .receive_window(VarInt::from_u32(CONN_RECEIVE_WINDOW_BYTES))
-        .datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_BYTES))
-        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
+        .send_window(max_send_window)
+        .stream_receive_window(VarInt::from_u32(
+            crate::common::memory_tier::quic_hy2_stream_receive_window(tier),
+        ))
+        .receive_window(VarInt::from_u32(
+            crate::common::memory_tier::quic_hy2_conn_receive_window(tier),
+        ))
+        .datagram_receive_buffer_size(Some(
+            crate::common::memory_tier::quic_hy2_datagram_recv_buffer(tier),
+        ))
+        .datagram_send_buffer_size(crate::common::memory_tier::quic_hy2_datagram_send_buffer(
+            tier,
+        ))
         .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
         .max_idle_timeout(Some(
             MAX_IDLE_TIMEOUT
@@ -669,10 +1202,10 @@ pub fn build_hy2_transport_config(
         QuicHy2Profile::JitterBbrFixedMtu => {
             let mut ack_freq = AckFrequencyConfig::default();
             ack_freq
-                .ack_eliciting_threshold(VarInt::from_u32(2))
+                .ack_eliciting_threshold(VarInt::from_u32(1))
                 .max_ack_delay(Some(Duration::from_millis(10)))
                 .reordering_threshold(VarInt::from_u32(3));
-            mtud.black_hole_cooldown(Duration::from_secs(3));
+            mtud.black_hole_cooldown(Duration::from_secs(30));
             cfg.packet_threshold(6)
                 .time_threshold(1.25)
                 .ack_frequency_config(Some(ack_freq))
@@ -681,37 +1214,41 @@ pub fn build_hy2_transport_config(
                 .mtu_discovery_config(Some(mtud));
         }
         QuicHy2Profile::HybridStream => {
-            // Reliable 8-shard QUIC streams carry TUN TCP (`protocol == 6`) and `L4MuxTcp`.
-            // Use RFC 9002 fast retransmit (`packet_threshold = 3`, `time_threshold = 9/8`)
-            // and immediate gap-ACK (`reordering_threshold = 1`) so lost stream packets
-            // retransmit within ~1 RTT instead of stalling head-of-line for `2.0 * RTT`.
+            // Reliable 8-shard QUIC streams carry TUN TCP (`protocol == 6`) and `L4MuxTcp`
+            // (and `Ping`/`Pong` when `hybrid-stream` is selected). Use the same jitter-tolerant
+            // recovery thresholds (`packet_threshold = 6`, `time_threshold = 1.25`,
+            // `reordering_threshold = 3`) and delayed ACK (`ack_eliciting_threshold = 1`) as
+            // `JitterBbr` so `fq_codel` queueing jitter does not trigger spurious
+            // `in_recovery()` Startup exit in `Bbr` while still recovering promptly under loss.
             let mut ack_freq = AckFrequencyConfig::default();
             ack_freq
-                .ack_eliciting_threshold(VarInt::from_u32(2))
+                .ack_eliciting_threshold(VarInt::from_u32(1))
                 .max_ack_delay(Some(Duration::from_millis(10)))
-                .reordering_threshold(VarInt::from_u32(1));
-            mtud.black_hole_cooldown(Duration::from_secs(3));
-            cfg.packet_threshold(3)
-                .time_threshold(1.125)
+                .reordering_threshold(VarInt::from_u32(3));
+            mtud.black_hole_cooldown(Duration::from_secs(30));
+            cfg.packet_threshold(6)
+                .time_threshold(1.25)
                 .ack_frequency_config(Some(ack_freq))
-                .initial_mtu(upper_bound)
+                .initial_mtu(INITIAL_QUIC_MTU)
                 .min_mtu(INITIAL_QUIC_MTU)
                 .mtu_discovery_config(Some(mtud));
         }
         QuicHy2Profile::JitterBbr | QuicHy2Profile::JitterCubic | QuicHy2Profile::JitterBrutal => {
-            // Default profile carries TUN datagrams alongside 8-shard `L4MuxTcp` (`--socks5`)
-            // and Stream 0 control frames: tolerate mild ECMP/Wi-Fi packet reordering (`6`
-            // packets / `1.25 * RTT`) without paralyzing reliable-stream fast retransmit.
+            // Default profile shards `L4MuxTcp` and TUN TCP (`FlowKey.protocol == 6`) across 8
+            // `HybridShard` uni-streams while carrying lossy UDP/ICMP/`L4MuxUdp` and `Ping`/`Pong`
+            // on `QUIC DATAGRAM` alongside Stream 0 control frames: tolerate mild ECMP/Wi-Fi
+            // packet reordering (`6` packets / `1.25 * RTT`) without paralyzing reliable-stream
+            // fast retransmit.
             let mut ack_freq = AckFrequencyConfig::default();
             ack_freq
-                .ack_eliciting_threshold(VarInt::from_u32(2))
+                .ack_eliciting_threshold(VarInt::from_u32(1))
                 .max_ack_delay(Some(Duration::from_millis(10)))
                 .reordering_threshold(VarInt::from_u32(3));
-            mtud.black_hole_cooldown(Duration::from_secs(3));
+            mtud.black_hole_cooldown(Duration::from_secs(30));
             cfg.packet_threshold(6)
                 .time_threshold(1.25)
                 .ack_frequency_config(Some(ack_freq))
-                .initial_mtu(upper_bound)
+                .initial_mtu(INITIAL_QUIC_MTU)
                 .min_mtu(INITIAL_QUIC_MTU)
                 .mtu_discovery_config(Some(mtud));
         }
@@ -727,7 +1264,9 @@ pub fn build_hy2_transport_config(
             if let Some(shared) = brutal_state {
                 cfg.congestion_controller_factory(Arc::new(BrutalConfig::new(shared)));
             } else {
-                cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
+                cfg.congestion_controller_factory(Arc::new(Hy2BbrConfig::new(
+                    32 * u64::from(IPV4_PMTU_UPPER_BOUND),
+                )));
             }
         }
     }
@@ -998,5 +1537,447 @@ mod tests {
         peers[0].record_tx_bytes(t_after_idle, 64 * 1024);
         assert_eq!(pool.active_senders_at(t_after_idle), 1);
         assert_eq!(peers[0].effective_bps_at(t_after_idle), 12_500_000);
+    }
+
+    #[test]
+    fn brutal_tx_rollover_is_atomic_and_rx_bits_conversion_matches_bytes_per_sec() {
+        let t0 = Instant::now();
+        let pool = Arc::new(BrutalActivityPool::with_epoch(t0));
+        let total_conns = Arc::new(AtomicUsize::new(1));
+        let shared = BrutalSharedState::from_mbps_with_pool(100, total_conns, pool);
+
+        assert_eq!(bits_per_sec_to_bytes_per_sec(80_000_000), 10_000_000);
+        shared.set_negotiated_peer_rx_bits_per_sec(32_000_000); // 32 Mbps = 4,000,000 B/s
+        assert_eq!(shared.effective_bps_at(t0), 4_000_000);
+
+        // Concurrent updates within the same second accumulate, and rollover resets cleanly.
+        shared.record_tx_bytes(t0, 20_000);
+        shared.record_tx_bytes(t0, 20_000);
+        assert_eq!(
+            shared.tx_sec_state.load(Ordering::Relaxed) & 0xFFFF_FFFF,
+            40_000
+        );
+
+        let t1 = t0 + Duration::from_secs(1);
+        shared.record_tx_bytes(t1, 1_500);
+        assert_eq!(
+            shared.tx_sec_state.load(Ordering::Relaxed) & 0xFFFF_FFFF,
+            1_500
+        );
+        // Stale timestamp from an earlier second must not clobber the newer bucket.
+        shared.record_tx_bytes(t0, 500);
+        assert_eq!(
+            shared.tx_sec_state.load(Ordering::Relaxed) & 0xFFFF_FFFF,
+            1_500
+        );
+    }
+
+    #[test]
+    fn hy2_bbr_skips_immediate_probe_rtt_after_app_limited_pings() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, INITIAL_QUIC_MTU);
+        let rtt = Duration::from_millis(150);
+
+        // Initial app-limited pings must seed probe_rtt_last_at without triggering ProbeRtt
+        // on the very first non-app-limited RTT.
+        for i in 1..=3u64 {
+            let t_sent = t0 + Duration::from_millis((i - 1) * 200);
+            let t_ack = t_sent + rtt;
+            ctrl.on_sent(t_sent, 64, i);
+            ctrl.on_ack_sample(t_ack, 64, true, rtt, rtt);
+            ctrl.on_end_acks(t_ack, 0, true, Some(i));
+        }
+
+        let t_burst = t0 + Duration::from_millis(600);
+        ctrl.on_sent(t_burst, 1444, 4);
+        ctrl.on_ack_sample(t_burst + rtt, 1444, false, rtt, rtt);
+        ctrl.on_end_acks(t_burst + rtt, 10_000, false, Some(4));
+        assert_eq!(ctrl.mode, Hy2BbrMode::Startup);
+        assert!(ctrl.window() >= init_cwnd);
+
+        // After PROBE_RTT_INTERVAL (10s) of non-app-limited traffic, ProbeRtt engages for 150ms.
+        let t_probe = t0 + PROBE_RTT_INTERVAL + Duration::from_secs(1);
+        ctrl.on_end_acks(t_probe, 10_000, false, None);
+        assert_eq!(ctrl.mode, Hy2BbrMode::ProbeRtt);
+        ctrl.on_end_acks(t_probe + PROBE_RTT_DURATION, 10_000, false, None);
+        assert_eq!(ctrl.mode, Hy2BbrMode::Startup);
+    }
+
+    #[test]
+    fn hy2_bbr_round_bandwidth_tracks_true_delivery_rate() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let rtt = Duration::from_millis(150);
+
+        ctrl.on_sent(t0, 1444, 10);
+        // Small bypass datagram sent mid-round must not corrupt round delivery-rate sampling.
+        ctrl.on_sent(t0 + Duration::from_millis(10), 64, 11);
+
+        let t_end = t0 + rtt;
+        ctrl.on_ack_sample(t_end, 375_000, false, rtt, rtt);
+        ctrl.on_end_acks(t_end, 100_000, false, Some(10));
+
+        assert_eq!(ctrl.max_bw(), 2_500_000);
+        assert_eq!(ctrl.bdp_bytes(), 375_000);
+        assert_eq!(ctrl.metrics().pacing_rate, Some(20_000_000));
+    }
+
+    #[test]
+    fn hy2_bbr_startup_survives_isolated_fq_codel_drop() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let rtt = Duration::from_millis(150);
+
+        // 3 rounds with >1.25x BW growth and an isolated 1-packet drop (<= round_delivered / 4):
+        // Startup must remain active and keep growing startup_cwnd.
+        let round_deliveries = [90_000u64, 200_000, 375_000];
+        let mut now = t0;
+        let mut pn = 1u64;
+        for (round_idx, delivered) in round_deliveries.into_iter().enumerate() {
+            pn += 10;
+            ctrl.on_sent(now, delivered, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, delivered, false, rtt, rtt);
+            if round_idx == 2 {
+                ctrl.on_congestion_event(now, now - rtt, false, 1444);
+            }
+            ctrl.on_end_acks(now, delivered / 2, false, Some(pn));
+            assert_eq!(ctrl.mode, Hy2BbrMode::Startup);
+        }
+        assert!(ctrl.startup_cwnd > init_cwnd);
+    }
+
+    #[test]
+    fn hy2_bbr_probe_bw_bounds_bdp_and_scales_down_on_sustained_loss() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let rtt = Duration::from_millis(150);
+        let mut now = t0;
+        let mut pn = 0u64;
+
+        // 3 flat-BW rounds at 20 Mbps (375 KiB/round) exit Startup -> Drain -> ProbeBw.
+        for _ in 0..3 {
+            pn += 20;
+            ctrl.on_sent(now, 375_000, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 375_000, false, rtt, rtt);
+            ctrl.on_end_acks(now, 300_000, false, Some(pn));
+        }
+        assert_eq!(ctrl.mode, Hy2BbrMode::ProbeBw);
+
+        let bdp = ctrl.bdp_bytes();
+        assert_eq!(bdp, 375_000);
+        let min_probe_w = (bdp as f64 * 0.85) as u64;
+        let max_probe_w = (bdp as f64 * 1.20) as u64;
+        for _ in 0..PROBE_BW_GAINS.len() {
+            let w = ctrl.window();
+            assert!(
+                (min_probe_w..=max_probe_w).contains(&w),
+                "ProbeBw window {w} outside [{min_probe_w}, {max_probe_w}]"
+            );
+            pn += 20;
+            ctrl.on_sent(now, 375_000, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 375_000, false, rtt, rtt);
+            ctrl.on_end_acks(now, 300_000, false, Some(pn));
+        }
+
+        // Sustained >12.5% round loss scales ProbeBw down cleanly.
+        pn += 20;
+        ctrl.on_sent(now, 375_000, pn);
+        now += rtt;
+        ctrl.on_congestion_event(now, now - rtt, false, 60_000);
+        ctrl.on_ack_sample(now, 375_000, false, rtt, rtt);
+        ctrl.on_end_acks(now, 300_000, false, Some(pn));
+        assert!((ctrl.loss_scale - 0.85).abs() < 1e-9);
+        assert_eq!(ctrl.probe_bw_idx, 1);
+        assert_eq!(
+            ctrl.window(),
+            300_000 + 2 * u64::from(IPV4_PMTU_UPPER_BOUND)
+        );
+        ctrl.on_ack_sample(now + Duration::from_millis(20), 64_000, false, rtt, rtt);
+        assert_eq!(ctrl.window(), (375_000.0 * 0.85 * 0.85) as u64);
+    }
+
+    #[test]
+    fn hy2_bbr_smooth_drain_never_drops_window_below_in_flight() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let rtt = Duration::from_millis(150);
+        let mut now = t0;
+        let mut pn = 0u64;
+
+        // 3 flat-BW rounds at 20 Mbps (375 KiB/round) with 900 KiB overshoot in flight
+        // transition Startup -> Drain with drain_cwnd >= in_flight + 2 * mtu (no blackout cliff).
+        let mut in_flight = 900_000u64;
+        for _ in 0..3 {
+            pn += 20;
+            ctrl.on_sent(now, 375_000, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 375_000, false, rtt, rtt);
+            ctrl.on_end_acks(now, in_flight, false, Some(pn));
+        }
+        assert_eq!(ctrl.mode, Hy2BbrMode::Drain);
+        assert_eq!(
+            ctrl.window(),
+            in_flight + 2 * u64::from(IPV4_PMTU_UPPER_BOUND)
+        );
+        assert_eq!(ctrl.bdp_bytes(), 375_000);
+
+        // Each ACK reduces in_flight by `bytes` while drain_cwnd steps down by `bytes / 2`,
+        // keeping window() > in_flight so QUIC DATAGRAM probes never black out.
+        while in_flight > 375_000 {
+            let acked = 60_000u64.min(in_flight - 375_000);
+            in_flight -= acked;
+            now += Duration::from_millis(20);
+            ctrl.on_ack_sample(now, acked, false, rtt, rtt);
+            assert!(
+                ctrl.window() > in_flight,
+                "Drain window {} did not retain headroom above in_flight {}",
+                ctrl.window(),
+                in_flight
+            );
+            assert!(ctrl.window() >= 375_000);
+        }
+
+        ctrl.on_end_acks(now, in_flight, false, Some(pn));
+        assert_eq!(ctrl.mode, Hy2BbrMode::ProbeBw);
+        assert_eq!(ctrl.drain_cwnd, 0);
+    }
+
+    #[test]
+    fn hy2_bbr_standing_queue_exits_startup_above_25ms_with_hysteresis_and_mid_round_freeze() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let min_rtt = Duration::from_millis(150);
+        let mut now = t0;
+        let mut pn = 0u64;
+
+        // First 3 Startup rounds with growing BW and sample_rtt = min_rtt + 25 ms (<= 25 ms)
+        // must remain in Startup.
+        for delivered in [100_000u64, 200_000, 375_000] {
+            pn += 20;
+            ctrl.on_sent(now, delivered, pn);
+            now += min_rtt;
+            ctrl.on_ack_sample(
+                now,
+                delivered,
+                false,
+                min_rtt + Duration::from_millis(25),
+                min_rtt,
+            );
+            ctrl.on_end_acks(now, delivered, false, Some(pn));
+            assert_eq!(ctrl.mode, Hy2BbrMode::Startup);
+        }
+
+        // Round 3 starts with an unqueued packet (min_rtt + 2 ms) keeping round_min_sample_rtt
+        // low, then hits 8+ high-RTT ACKs (> 25 ms) which freezes startup_cwnd mid-round, decays
+        // by only -1 on a <= 20 ms ACK, and exits Startup -> Drain at >= 16 ACKs.
+        let in_flight = 500_000u64;
+        pn += 20;
+        ctrl.on_sent(now, 500_000, pn);
+        now += min_rtt;
+        ctrl.on_ack_sample(
+            now,
+            20_000,
+            false,
+            min_rtt + Duration::from_millis(2),
+            min_rtt,
+        );
+        for _ in 0..8 {
+            ctrl.on_ack_sample(
+                now,
+                20_000,
+                false,
+                min_rtt + Duration::from_millis(26),
+                min_rtt,
+            );
+        }
+        assert_eq!(ctrl.startup_high_rtt_acks, 8);
+        let frozen_cwnd = ctrl.startup_cwnd;
+        ctrl.on_ack_sample(
+            now,
+            20_000,
+            false,
+            min_rtt + Duration::from_millis(26),
+            min_rtt,
+        );
+        assert_eq!(ctrl.startup_cwnd, frozen_cwnd);
+        assert_eq!(ctrl.startup_high_rtt_acks, 9);
+
+        ctrl.on_ack_sample(
+            now,
+            10_000,
+            false,
+            min_rtt + Duration::from_millis(20),
+            min_rtt,
+        );
+        assert_eq!(ctrl.startup_high_rtt_acks, 8);
+        for _ in 0..8 {
+            ctrl.on_ack_sample(
+                now,
+                20_000,
+                false,
+                min_rtt + Duration::from_millis(26),
+                min_rtt,
+            );
+        }
+        assert_eq!(ctrl.startup_high_rtt_acks, 16);
+        ctrl.on_end_acks(now, in_flight, false, Some(pn));
+        assert_eq!(ctrl.mode, Hy2BbrMode::Drain);
+        assert_eq!(ctrl.startup_high_rtt_acks, 0);
+        assert_eq!(
+            ctrl.window(),
+            in_flight + 2 * u64::from(IPV4_PMTU_UPPER_BOUND)
+        );
+    }
+
+    #[test]
+    fn hy2_bbr_startup_tapers_growth_at_four_x_init_cwnd() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let rtt = Duration::from_millis(150);
+
+        // Below 4 * init_cwnd: grows by 0.75 * bytes (1.75x/RTT).
+        ctrl.on_ack_sample(t0 + rtt, 10_000, false, rtt, rtt);
+        assert_eq!(ctrl.startup_cwnd, init_cwnd + 7_500);
+
+        // At or above 4 * init_cwnd: tapers growth to 0.40 * bytes (1.40x/RTT).
+        let four_x = init_cwnd * 4;
+        ctrl.startup_cwnd = four_x;
+        ctrl.on_ack_sample(t0 + rtt * 2, 10_000, false, rtt, rtt);
+        assert_eq!(ctrl.startup_cwnd, four_x + 4_000);
+    }
+
+    #[test]
+    fn hy2_bbr_startup_ignores_ping_rounds_and_does_not_freeze_on_single_flat_round() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let rtt = Duration::from_millis(150);
+        let mut now = t0;
+        let mut pn = 0u64;
+
+        // 1. Small app-limited ping rounds must neither pollute bw_history nor advance startup_rounds.
+        for _ in 0..5 {
+            pn += 1;
+            ctrl.on_sent(now, 128, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 128, true, rtt, rtt);
+            ctrl.on_end_acks(now, 0, true, Some(pn));
+        }
+        assert_eq!(ctrl.max_bw(), 0);
+        assert_eq!(ctrl.startup_rounds, 0);
+        assert_eq!(ctrl.round_wo_bw_gain, 0);
+        assert_eq!(ctrl.mode, Hy2BbrMode::Startup);
+
+        // 2. Round 0 (non-app-limited) sets initial bw_at_last_round.
+        pn += 20;
+        ctrl.on_sent(now, 100_000, pn);
+        now += rtt;
+        ctrl.on_ack_sample(now, 100_000, false, rtt, rtt);
+        ctrl.on_end_acks(now, 100_000, false, Some(pn));
+        assert_eq!(ctrl.startup_rounds, 1);
+        assert_eq!(ctrl.round_wo_bw_gain, 0);
+
+        // 3. An app-limited inner-TCP slow-start round < 4 * init_cwnd must NOT increment round_wo_bw_gain.
+        pn += 20;
+        ctrl.on_sent(now, 100_000, pn);
+        now += rtt;
+        ctrl.on_ack_sample(now, 100_000, true, rtt, rtt);
+        ctrl.on_end_acks(now, 50_000, true, Some(pn));
+        assert_eq!(ctrl.round_wo_bw_gain, 0);
+        assert_eq!(ctrl.mode, Hy2BbrMode::Startup);
+
+        // 4. A single flat non-app-limited round increments round_wo_bw_gain to 1 and bounds
+        //    startup_cwnd to 1.25 * BDP; the following growth round resets round_wo_bw_gain
+        //    to 0 and resumes Startup cwnd growth.
+        pn += 20;
+        ctrl.on_sent(now, 100_000, pn);
+        now += rtt;
+        ctrl.on_ack_sample(now, 100_000, false, rtt, rtt);
+        ctrl.on_end_acks(now, 100_000, false, Some(pn));
+        assert_eq!(ctrl.round_wo_bw_gain, 1);
+        assert_eq!(ctrl.mode, Hy2BbrMode::Startup);
+        let expected_cap = (ctrl.bdp_bytes().saturating_mul(5) / 4).max(init_cwnd);
+        assert_eq!(ctrl.startup_cwnd, expected_cap);
+        assert!((124_990..=125_000).contains(&ctrl.startup_cwnd));
+
+        let cwnd_before = ctrl.startup_cwnd;
+        pn += 20;
+        ctrl.on_sent(now, 200_000, pn);
+        now += rtt;
+        ctrl.on_ack_sample(now, 200_000, false, rtt, rtt);
+        assert_eq!(ctrl.startup_cwnd, cwnd_before);
+        ctrl.on_end_acks(now, 150_000, false, Some(pn));
+        assert_eq!(ctrl.round_wo_bw_gain, 0);
+        assert_eq!(ctrl.mode, Hy2BbrMode::Startup);
+
+        pn += 20;
+        ctrl.on_sent(now, 250_000, pn);
+        now += rtt;
+        ctrl.on_ack_sample(now, 250_000, false, rtt, rtt);
+        assert!(ctrl.startup_cwnd > cwnd_before);
+    }
+
+    #[test]
+    fn hy2_bbr_probe_bw_scales_up_promptly_when_bottleneck_lifts() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let rtt = Duration::from_millis(150);
+        let mut now = t0;
+        let mut pn = 0u64;
+
+        // 1. Settle into ProbeBw at 20 Mbps (375 KiB / 150 ms).
+        for _ in 0..3 {
+            pn += 20;
+            ctrl.on_sent(now, 375_000, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 375_000, false, rtt, rtt);
+            ctrl.on_end_acks(now, 300_000, false, Some(pn));
+        }
+        assert_eq!(ctrl.mode, Hy2BbrMode::ProbeBw);
+        assert_eq!(ctrl.probe_bw_idx, 0);
+
+        // 2. Under a steady 20 Mbps bottleneck, ProbeBw cycles through [1.20, 0.85, 1.00...].
+        let mut seen_indices = Vec::new();
+        for _ in 0..PROBE_BW_GAINS.len() {
+            seen_indices.push(ctrl.probe_bw_idx);
+            pn += 20;
+            ctrl.on_sent(now, 375_000, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 375_000, false, rtt, rtt);
+            ctrl.on_end_acks(now, 300_000, false, Some(pn));
+        }
+        assert_eq!(seen_indices, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(ctrl.probe_bw_idx, 0);
+
+        // 3. Bottleneck lifts: sustained >= 8% BW growth with low queue keeps probe_bw_idx == 0
+        //    so bandwidth ramps promptly without waiting for a 6-round cycle per +20% step.
+        for delivered in [450_000u64, 540_000] {
+            pn += 20;
+            ctrl.on_sent(now, delivered, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, delivered, false, rtt + Duration::from_millis(5), rtt);
+            ctrl.on_end_acks(now, delivered / 2, false, Some(pn));
+            assert_eq!(ctrl.probe_bw_idx, 0);
+            assert_eq!(ctrl.window(), (ctrl.bdp_bytes() as f64 * 1.20) as u64);
+        }
+
+        // 4. Once queue builds (> min_rtt + 25 ms), ProbeUp stops holding idx 0 and drains.
+        pn += 20;
+        ctrl.on_sent(now, 648_000, pn);
+        now += rtt;
+        ctrl.on_ack_sample(now, 648_000, false, rtt + Duration::from_millis(30), rtt);
+        ctrl.on_end_acks(now, 400_000, false, Some(pn));
+        assert_eq!(ctrl.probe_bw_idx, 1);
     }
 }

@@ -41,7 +41,7 @@ struct QueueDelayEstimate {
 }
 
 impl QueueDelayEstimate {
-    fn record(&mut self, now: Instant, rtt_us: u32) -> u32 {
+    fn record(&mut self, now: Instant, rtt_us: u32) -> (u32, u32) {
         while self
             .samples
             .front()
@@ -64,9 +64,15 @@ impl QueueDelayEstimate {
             _ => minimum_us,
         };
         self.baseline_us = Some(baseline_us);
-        baseline_us
+        let max_delay_us = baseline_us
             .saturating_mul(QUEUE_RTT_MULTIPLIER)
-            .max(MIN_QUEUE_DELAY_US)
+            .max(MIN_QUEUE_DELAY_US);
+        (baseline_us, max_delay_us)
+    }
+
+    #[cfg(test)]
+    fn baseline_us(&self) -> Option<u32> {
+        self.baseline_us
     }
 }
 
@@ -343,8 +349,9 @@ impl PeerConnPinger {
                 Ok(PingResponse::Pong(lat)) => {
                     let rtt_us = *lat as u32;
                     self.latency_stats.record_latency(rtt_us);
-                    let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
-                    self.sink.set_max_queue_delay_us(max_delay_us);
+                    let (baseline_us, _max_delay_us) =
+                        queue_delay_estimate.record(Instant::now(), rtt_us);
+                    self.sink.set_baseline_rtt_us(baseline_us);
                     if let Some(token) = liveness_token {
                         self.liveness.finish_probe(token);
                     }
@@ -423,15 +430,20 @@ mod tests {
     fn queue_delay_uses_recent_minimum_and_adapts_upward_gradually() {
         let start = Instant::now();
         let mut estimate = QueueDelayEstimate::default();
-        assert_eq!(estimate.record(start, 90_000), 180_000);
+        assert_eq!(estimate.baseline_us(), None);
+        assert_eq!(estimate.record(start, 90_000), (90_000, 180_000));
+        assert_eq!(estimate.baseline_us(), Some(90_000));
         assert_eq!(
             estimate.record(start + Duration::from_secs(1), 400_000),
-            180_000
+            (90_000, 180_000)
         );
-        assert_eq!(estimate.record(start + QUEUE_RTT_WINDOW, 400_000), 257_500);
+        assert_eq!(
+            estimate.record(start + QUEUE_RTT_WINDOW, 400_000),
+            (128_750, 257_500)
+        );
         assert_eq!(
             estimate.record(start + QUEUE_RTT_WINDOW + Duration::from_secs(1), 10_000),
-            MIN_QUEUE_DELAY_US
+            (10_000, MIN_QUEUE_DELAY_US)
         );
     }
     #[tokio::test]

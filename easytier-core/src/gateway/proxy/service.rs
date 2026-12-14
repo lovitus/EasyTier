@@ -157,6 +157,10 @@ where
     fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool {
         self.peer_manager.is_local_virtual_ip(ip)
     }
+
+    fn memory_tier(&self) -> crate::config::MemoryTier {
+        self.config.memory_tier()
+    }
 }
 
 impl<H> TcpProxyRuntime for CoreProxyRuntime<H>
@@ -231,6 +235,10 @@ where
 
     fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool {
         ProxyRuntimeInfo::is_ip_local_virtual_ip(self.policy.as_ref(), ip)
+    }
+
+    fn memory_tier(&self) -> crate::config::MemoryTier {
+        self.policy.memory_tier()
     }
 }
 
@@ -334,11 +342,12 @@ where
             udp_proxy_bind_options(udp_socket_context),
             UDP_PROXY_SOCKET_IDLE_TIMEOUT,
         ));
-        let udp = UdpProxyService::new(
+        let udp = UdpProxyService::new_with_tier(
             peer_manager,
             udp_runtime.clone(),
             cidr_table.clone(),
             PROXY_FRAGMENT_TIMEOUT,
+            runtime.memory_tier(),
         );
 
         Arc::new(Self {

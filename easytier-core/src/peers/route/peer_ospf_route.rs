@@ -4702,7 +4702,11 @@ impl Route for PeerRoute {
         }
     }
 
-    async fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
+    fn supports_sync_ip_lookup(&self) -> bool {
+        true
+    }
+
+    fn get_peer_id_by_ipv4_sync(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
         let route_table = &self.service_impl.route_table;
         if let Some(peer_id) = route_table.get_peer_id_by_ipv4(ipv4_addr) {
             return Some(peer_id);
@@ -4722,7 +4726,7 @@ impl Route for PeerRoute {
         None
     }
 
-    async fn get_peer_id_by_ipv6(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
+    fn get_peer_id_by_ipv6_sync(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
         let route_table = &self.service_impl.route_table;
         if let Some(peer_id) = route_table.get_peer_id_by_ipv6(ipv6_addr) {
             return Some(peer_id);
@@ -4740,6 +4744,14 @@ impl Route for PeerRoute {
 
         tracing::debug!(?ipv6_addr, "no peer id for ipv6");
         None
+    }
+
+    async fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
+        self.get_peer_id_by_ipv4_sync(ipv4_addr)
+    }
+
+    async fn get_peer_id_by_ipv6(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
+        self.get_peer_id_by_ipv6_sync(ipv6_addr)
     }
 
     async fn set_route_cost_fn(&self, _cost_fn: RouteCostCalculator) {
@@ -4824,7 +4836,14 @@ impl Route for PeerRoute {
     }
 }
 
-impl PeerPacketFilter for PeerRoute {}
+impl PeerPacketFilter for PeerRoute {
+    fn try_process_packet_from_peer_sync(
+        &self,
+        zc_packet: crate::packet::ZCPacket,
+    ) -> Result<crate::peers::PeerPacketFilterResult, crate::packet::ZCPacket> {
+        Ok(crate::peers::PeerPacketFilterResult::Pass(zc_packet))
+    }
+}
 
 #[cfg(test)]
 mod tests {

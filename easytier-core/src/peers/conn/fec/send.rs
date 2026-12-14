@@ -44,20 +44,36 @@ impl Tx {
 
     /// Preparing a source does not consume its ID or repair allowance. The
     /// writer commits it only after the underlying sink accepts the frame.
-    pub fn prepare(&self, packet: &ZCPacket) -> Option<(u64, ZCPacket)> {
+    pub fn prepare_with_id(&self, id: u64, packet: &ZCPacket) -> Option<ZCPacket> {
         packet.peer_manager_header()?;
         let peer = packet.tunnel_payload();
         if self.exhausted
-            || self.next_source == u64::MAX
+            || id < self.next_source
+            || id == u64::MAX
             || peer.len() + 2 > self.max_symbol_len
             || !wire::eligible_peer(peer)
         {
             return None;
         }
-        Some((
-            self.next_source,
-            wire::wrap_source(self.next_source, packet),
-        ))
+        Some(wire::wrap_source(id, packet))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn prepare(&self, packet: &ZCPacket) -> Option<(u64, ZCPacket)> {
+        self.prepare_with_id(self.next_source, packet)
+            .map(|frame| (self.next_source, frame))
+    }
+
+    pub fn next_source(&self) -> u64 {
+        self.next_source
+    }
+
+    pub fn max_batch_sources(&self) -> usize {
+        if self.exhausted || self.batch_sources >= BATCH_SIZE {
+            0
+        } else {
+            (5 - (self.batch_sources % 5)).min(BATCH_SIZE - self.batch_sources)
+        }
     }
 
     pub fn accepted(&mut self, id: u64, peer: &[u8], now: Instant) {

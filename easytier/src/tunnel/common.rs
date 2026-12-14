@@ -1,5 +1,10 @@
+use atomic_shim::AtomicU64;
 use bon::builder;
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{LazyLock, OnceLock, atomic::Ordering},
+    time::Instant,
+};
 
 use crate::common::netns::NetNS;
 use easytier_core::tunnel::TunnelError;
@@ -7,6 +12,10 @@ use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 
 /// Default target kernel socket buffer size (2 MiB) for UDP/QUIC datagram sockets.
 pub const DEFAULT_UDP_SOCKET_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+const SOCKET_BUF_CLAMP_WARN_INTERVAL_MS: u64 = 60_000;
+static SOCKET_BUF_CLAMP_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_RECV_BUF_CLAMP_WARN_MS: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(0));
+static LAST_SEND_BUF_CLAMP_WARN_MS: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(0));
 
 pub(crate) fn get_interface_name_by_ip(local_ip: &IpAddr) -> Option<String> {
     if local_ip.is_unspecified() || local_ip.is_multicast() {
@@ -72,8 +81,11 @@ fn linux_is_tun_device(name: &str) -> bool {
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-fn linux_default_route_physical_iface() -> Option<String> {
-    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+fn parse_linux_default_route_iface(
+    content: &str,
+    mut is_tun: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
     for line in content.lines().skip(1) {
         let mut fields = line.split_whitespace();
         let Some(iface) = fields.next() else {
@@ -89,19 +101,61 @@ fn linux_default_route_physical_iface() -> Option<String> {
         let Ok(flags) = u32::from_str_radix(flags_hex, 16) else {
             continue;
         };
-        let mask = fields.nth(3).unwrap_or("");
+        let _refcnt = fields.next();
+        let _use = fields.next();
+        let metric = fields
+            .next()
+            .and_then(|m| m.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        let mask = fields.next().unwrap_or("");
         // Match main default route (0.0.0.0/0, RTF_UP) on a physical non-TUN NIC;
         // split-tunnel VPNs use 0.0.0.0/1 (mask 00000080) or policy tables.
         if dest == "00000000"
             && mask == "00000000"
             && (flags & 0x1) != 0
             && !is_virtual_or_tunnel_iface_name(iface)
-            && !linux_is_tun_device(iface)
+            && !is_tun(iface)
         {
-            return Some(iface.to_owned());
+            let replace = best
+                .as_ref()
+                .is_none_or(|(best_metric, _)| metric < *best_metric);
+            if replace {
+                best = Some((metric, iface.to_owned()));
+            }
         }
     }
-    None
+    best.map(|(_, iface)| iface)
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+fn linux_default_route_physical_iface() -> Option<String> {
+    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+    parse_linux_default_route_iface(&content, linux_is_tun_device)
+}
+
+fn resolve_egress_physical_interface(remote_addr: SocketAddr) -> Option<String> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::for_address(remote_addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .ok()?;
+    sock.connect(&socket2::SockAddr::from(remote_addr)).ok()?;
+    let local_ip = sock.local_addr().ok()?.as_socket()?.ip();
+    let iface = get_interface_name_by_ip(&local_ip)?;
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        all(target_os = "macos", not(feature = "macos-ne")),
+        target_os = "freebsd"
+    ))]
+    if is_virtual_or_tunnel_iface_name(&iface) {
+        return None;
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    if linux_is_tun_device(&iface) {
+        return None;
+    }
+    Some(iface)
 }
 
 /// Resolves the active physical underlay interface for `0.0.0.0` / `[::]` outbound sockets
@@ -189,6 +243,23 @@ pub(crate) fn get_default_physical_interface(is_ipv6: bool) -> Option<String> {
     }
 }
 
+#[inline]
+fn is_buffer_clamped_severely(requested: usize, actual: usize) -> bool {
+    actual < requested / 2
+}
+
+fn should_emit_clamp_warn(last_warn_ms: &AtomicU64) -> bool {
+    let epoch = SOCKET_BUF_CLAMP_EPOCH.get_or_init(Instant::now);
+    let now_ms = (epoch.elapsed().as_millis() as u64).saturating_add(1);
+    let prev = last_warn_ms.load(Ordering::Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < SOCKET_BUF_CLAMP_WARN_INTERVAL_MS {
+        return false;
+    }
+    last_warn_ms
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
 fn try_set_socket_buffer_sizes(
     socket: &socket2::Socket,
     recv_buffer_size: Option<usize>,
@@ -207,11 +278,22 @@ fn try_set_socket_buffer_sizes(
         if let Ok(actual) = socket.recv_buffer_size()
             && actual < requested
         {
-            tracing::debug!(
-                requested,
-                actual,
-                "OS capped socket recv_buffer_size below requested target"
-            );
+            if is_buffer_clamped_severely(requested, actual)
+                && should_emit_clamp_warn(&LAST_RECV_BUF_CLAMP_WARN_MS)
+            {
+                tracing::warn!(
+                    target: "easytier::sys_tuning",
+                    requested,
+                    actual,
+                    "OS kernel clamped SO_RCVBUF below half of requested target; recommend raising net.core.rmem_max / kern.ipc.maxsockbuf"
+                );
+            } else {
+                tracing::debug!(
+                    requested,
+                    actual,
+                    "OS capped socket recv_buffer_size below requested target"
+                );
+            }
         }
     }
 
@@ -226,11 +308,22 @@ fn try_set_socket_buffer_sizes(
         if let Ok(actual) = socket.send_buffer_size()
             && actual < requested
         {
-            tracing::debug!(
-                requested,
-                actual,
-                "OS capped socket send_buffer_size below requested target"
-            );
+            if is_buffer_clamped_severely(requested, actual)
+                && should_emit_clamp_warn(&LAST_SEND_BUF_CLAMP_WARN_MS)
+            {
+                tracing::warn!(
+                    target: "easytier::sys_tuning",
+                    requested,
+                    actual,
+                    "OS kernel clamped SO_SNDBUF below half of requested target; recommend raising net.core.wmem_max / kern.ipc.maxsockbuf"
+                );
+            } else {
+                tracing::debug!(
+                    requested,
+                    actual,
+                    "OS capped socket send_buffer_size below requested target"
+                );
+            }
         }
     }
 }
@@ -467,10 +560,12 @@ pub async fn bind<B: Bindable>(
             BindDev::Auto => {
                 if !addr.ip().is_unspecified() {
                     (get_interface_name_by_ip(&addr.ip()), true)
-                } else if remote_addr.is_some_and(|r| {
+                } else if let Some(remote) = remote_addr.filter(|r| {
                     !r.ip().is_loopback() && !r.ip().is_unspecified() && !r.ip().is_multicast()
                 }) {
-                    (get_default_physical_interface(addr.is_ipv6()), false)
+                    let iface = resolve_egress_physical_interface(remote)
+                        .or_else(|| get_default_physical_interface(addr.is_ipv6()));
+                    (iface, false)
                 } else {
                     (None, false)
                 }
@@ -1025,5 +1120,35 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(condition().await, "Timeout waiting for {what}")
+    }
+
+    #[test]
+    fn socket_buffer_severe_clamping_threshold_detects_below_half() {
+        assert!(super::is_buffer_clamped_severely(2 * 1024 * 1024, 425_984));
+        assert!(super::is_buffer_clamped_severely(
+            2 * 1024 * 1024,
+            1024 * 1024 - 1
+        ));
+        assert!(!super::is_buffer_clamped_severely(
+            2 * 1024 * 1024,
+            1024 * 1024
+        ));
+        assert!(!super::is_buffer_clamped_severely(
+            2 * 1024 * 1024,
+            2 * 1024 * 1024
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn linux_default_route_parser_prefers_lowest_metric_and_skips_virtual_ifaces() {
+        let route_table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+tun0\t00000000\t00000000\t0001\t0\t0\t10\t00000000\t0\t0\t0
+eth1\t00000000\t0100A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+";
+        let picked = super::parse_linux_default_route_iface(route_table, |name| name == "tun0");
+        assert_eq!(picked.as_deref(), Some("eth0"));
     }
 }

@@ -128,7 +128,7 @@ struct Subscriber {
 }
 
 struct InterfaceWorker {
-    tx: Mutex<Box<dyn DataLinkSender>>,
+    tx: std::sync::Mutex<Box<dyn DataLinkSender>>,
     subscribers: Arc<DashMap<u32, Subscriber>>,
 }
 
@@ -173,7 +173,7 @@ impl InterfaceWorker {
         });
 
         Ok(Arc::new(Self {
-            tx: Mutex::new(tx),
+            tx: std::sync::Mutex::new(tx),
             subscribers,
         }))
     }
@@ -310,18 +310,13 @@ impl stack::Tun for PnetTun {
 
     fn try_send(&self, packet: &Bytes) -> Result<(), std::io::Error> {
         tracing::trace!(len = packet.len(), "PnetTun try_sending packet");
-        // We need async lock for tx.
-        // try_send is sync. We can use try_lock if available or blocking lock.
-        // tokio::sync::Mutex::try_lock is available.
-        if let Ok(mut tx) = self.worker.tx.try_lock() {
-            tx.send_to(packet, None)
-                .ok_or(std::io::Error::other("send_to failed"))?
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "PnetTun tx lock busy",
-            ))
-        }
+        let mut tx = self
+            .worker
+            .tx
+            .lock()
+            .map_err(|_| std::io::Error::other("PnetTun tx mutex poisoned"))?;
+        tx.send_to(packet, None)
+            .ok_or_else(|| std::io::Error::other("send_to failed"))?
     }
 
     fn driver_type(&self) -> &'static str {

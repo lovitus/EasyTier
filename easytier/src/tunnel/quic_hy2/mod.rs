@@ -13,7 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 
@@ -21,11 +21,12 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use bytes::BytesMut;
 use easytier_core::{
+    config::{MemoryTier, memory_tier::framed_max_buffer_bytes},
     connectivity::protocol::raw::TunnelDialer,
     packet::{FlowKey, PEER_MANAGER_HEADER_SIZE, PacketType, ZCPacket, ZCPacketType},
     socket::{ListenerConnectionCounter, SocketContext, SocketListener},
     tunnel::{
-        Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
+        DatagramBypassSink, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
         framed::{FramedReader, FramedWriter, TcpZCPacketToBytes},
         wrapper::TunnelWrapper,
     },
@@ -46,7 +47,12 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    common::{dns::socket_addrs, global_ctx::GlobalCtx, netns::NetNS},
+    common::{
+        dns::socket_addrs,
+        global_ctx::GlobalCtx,
+        memory_tier::{host_memory_tier, quic_hy2_send_window_bounds},
+        netns::NetNS,
+    },
     proto::common::TunnelInfo,
     tunnel::{TunnelUrl, build_url_from_socket_addr, common::BindDev},
 };
@@ -54,7 +60,7 @@ use crate::{
 use self::{
     brutal::{
         BrutalActivityPool, BrutalSharedState, QuicHy2Profile, build_endpoint_config,
-        build_hy2_transport_config, mbps_to_bytes_per_sec, resolve_mbps_param,
+        build_hy2_transport_config_with_tier, mbps_to_bytes_per_sec, resolve_mbps_param,
     },
     stealth_udp::{
         BoundStealthUdpOptions, StealthMode, bind_quinn_stealth_socket, derive_salamander_psk,
@@ -62,7 +68,7 @@ use self::{
     tls::{
         ALPN_H3, build_client_config, build_client_quic_crypto, build_server_config,
         client_authenticate_stream0, derive_auth_secret_key, resolve_client_sni,
-        server_authenticate_connection,
+        server_authenticate_connection_with_permit,
     },
 };
 use crate::tunnel::stealth_tls::ServerTlsConfigCache;
@@ -95,6 +101,7 @@ pub struct QuicHy2Options {
     pub need_protect: bool,
     pub active_conns: Option<Arc<AtomicUsize>>,
     pub brutal_activity_pool: Option<Arc<BrutalActivityPool>>,
+    pub memory_tier: MemoryTier,
 }
 
 impl QuicHy2Options {
@@ -116,6 +123,7 @@ impl QuicHy2Options {
             need_protect: true,
             active_conns: None,
             brutal_activity_pool: None,
+            memory_tier: host_memory_tier(),
         }
     }
 
@@ -147,6 +155,7 @@ impl QuicHy2Options {
             need_protect: true,
             active_conns: None,
             brutal_activity_pool: Some(global_ctx.quic_hy2_brutal_pool()),
+            memory_tier: host_memory_tier(),
         }
     }
 
@@ -157,6 +166,11 @@ impl QuicHy2Options {
 
     pub fn with_brutal_activity_pool(mut self, pool: Arc<BrutalActivityPool>) -> Self {
         self.brutal_activity_pool = Some(pool);
+        self
+    }
+
+    pub fn with_memory_tier(mut self, memory_tier: MemoryTier) -> Self {
+        self.memory_tier = memory_tier;
         self
     }
 }
@@ -223,7 +237,9 @@ enum HybridShard {
         fut: OpenShardFut,
         pending: VecDeque<ZCPacket>,
     },
-    Ready(FramedWriter<SendStream, TcpZCPacketToBytes>),
+    Ready {
+        writer: FramedWriter<SendStream, TcpZCPacketToBytes>,
+    },
     Closed,
 }
 
@@ -234,29 +250,206 @@ fn hybrid_shard_index(flow_key: &FlowKey) -> usize {
     (hasher.finish() as usize) % HYBRID_TCP_SHARD_COUNT
 }
 
+fn open_hybrid_shard(conn: &Connection, first_pkt: ZCPacket) -> HybridShard {
+    let conn = conn.clone();
+    let fut: OpenShardFut = Box::pin(async move {
+        let mut send = conn.open_uni().await.map_err(|err| {
+            anyhow::Error::new(err).context("quic-hy2 hybrid-stream open_uni failed")
+        })?;
+        send.write_all(&[ET_DATA_STREAM_MAGIC])
+            .await
+            .map_err(|err| {
+                anyhow::Error::new(err).context("quic-hy2 hybrid-stream magic write failed")
+            })?;
+        Ok(send)
+    });
+    let mut pending = VecDeque::with_capacity(4);
+    pending.push_back(first_pkt);
+    HybridShard::Opening { fut, pending }
+}
+
 fn poll_opening_shard(
     shard: &mut HybridShard,
+    conn: &Connection,
     guard: &Arc<QuicHy2ConnGuard>,
+    framed_max_buffer_bytes: usize,
     cx: &mut Context<'_>,
 ) -> Poll<Result<(), TunnelError>> {
-    let HybridShard::Opening { fut, pending } = shard else {
+    let res = {
+        let HybridShard::Opening { fut, .. } = shard else {
+            return Poll::Ready(Ok(()));
+        };
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(res) => res,
+        }
+    };
+    let HybridShard::Opening { mut pending, .. } = std::mem::replace(shard, HybridShard::Closed)
+    else {
+        unreachable!();
+    };
+    match res {
+        Ok(send) => {
+            let mut writer =
+                FramedWriter::new_with_associate_data(send, Some(Box::new(guard.clone())))
+                    .with_max_buffer_bytes(framed_max_buffer_bytes);
+            for pkt in pending.drain(..) {
+                if let Err(err) = Pin::new(&mut writer).start_send(pkt) {
+                    if conn.close_reason().is_some() {
+                        return Poll::Ready(Err(err));
+                    }
+                    tracing::debug!(
+                        ?err,
+                        "quic-hy2 hybrid-stream initial shard write failed; resetting shard"
+                    );
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            *shard = HybridShard::Ready { writer };
+            Poll::Ready(Ok(()))
+        }
+        Err(err) => {
+            if conn.close_reason().is_some() {
+                Poll::Ready(Err(err))
+            } else {
+                tracing::debug!(
+                    ?err,
+                    "quic-hy2 hybrid-stream shard open failed; closing only that shard"
+                );
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+type PendingDgramFut = Pin<Box<dyn Future<Output = Result<(), quinn::SendDatagramError>> + Send>>;
+
+#[inline]
+fn is_heartbeat_pkt(pkt: &ZCPacket) -> bool {
+    pkt.peer_manager_header().is_some_and(|hdr| {
+        hdr.packet_type == PacketType::Ping as u8 || hdr.packet_type == PacketType::Pong as u8
+    })
+}
+
+fn poll_pending_dgram_slot(
+    pending_dgram_fut: &mut Option<PendingDgramFut>,
+    cx: &mut Context<'_>,
+) -> Poll<Result<(), TunnelError>> {
+    let Some(fut) = pending_dgram_fut.as_mut() else {
         return Poll::Ready(Ok(()));
     };
     match fut.as_mut().poll(cx) {
         Poll::Pending => Poll::Pending,
-        Poll::Ready(Ok(send)) => {
-            let mut writer =
-                FramedWriter::new_with_associate_data(send, Some(Box::new(guard.clone())));
-            for pkt in pending.drain(..) {
-                Pin::new(&mut writer).start_send(pkt)?;
+        Poll::Ready(res) => {
+            *pending_dgram_fut = None;
+            match res {
+                Ok(())
+                | Err(
+                    quinn::SendDatagramError::Disabled
+                    | quinn::SendDatagramError::UnsupportedByPeer
+                    | quinn::SendDatagramError::TooLarge,
+                ) => Poll::Ready(Ok(())),
+                Err(quinn::SendDatagramError::ConnectionLost(err)) => {
+                    Poll::Ready(Err(anyhow::Error::new(err)
+                        .context("quic-hy2 datagram send lost connection")
+                        .into()))
+                }
             }
-            *shard = HybridShard::Ready(writer);
-            Poll::Ready(Ok(()))
         }
-        Poll::Ready(Err(err)) => {
-            *shard = HybridShard::Closed;
-            Poll::Ready(Err(err))
+    }
+}
+
+struct QuicHy2DatagramBypassSink {
+    conn: Connection,
+    pending_dgram_fut: Option<PendingDgramFut>,
+    saturated_dgram_drops: u64,
+    last_dgram_drop_warn: Option<Instant>,
+}
+
+impl QuicHy2DatagramBypassSink {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            pending_dgram_fut: None,
+            saturated_dgram_drops: 0,
+            last_dgram_drop_warn: None,
         }
+    }
+
+    fn record_saturated_dgram_drop(&mut self, pkt_len: usize, avail_space: usize) {
+        self.saturated_dgram_drops = self.saturated_dgram_drops.saturating_add(1);
+        let now = Instant::now();
+        let should_warn = self
+            .last_dgram_drop_warn
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(5));
+        if should_warn {
+            self.last_dgram_drop_warn = Some(now);
+            tracing::warn!(
+                drops = self.saturated_dgram_drops,
+                pkt_len,
+                avail_space,
+                "quic-hy2 datagram bypass send buffer saturated; dropping lossy datagram cleanly"
+            );
+        }
+    }
+}
+
+impl Sink<ZCPacket> for QuicHy2DatagramBypassSink {
+    type Error = TunnelError;
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let this = self.get_mut();
+        poll_pending_dgram_slot(&mut this.pending_dgram_fut, cx)
+    }
+
+    fn start_send(self: Pin<&mut Self>, pkt: ZCPacket) -> Result<(), Self::Error> {
+        let this = self.get_mut();
+        let dgram_bytes = pkt.convert_type(ZCPacketType::DummyTunnel).into_bytes();
+        let len = dgram_bytes.len();
+        if this.conn.datagram_send_buffer_space() >= len {
+            match this.conn.send_datagram(dgram_bytes) {
+                Ok(()) => Ok(()),
+                Err(
+                    quinn::SendDatagramError::TooLarge
+                    | quinn::SendDatagramError::UnsupportedByPeer
+                    | quinn::SendDatagramError::Disabled,
+                ) => {
+                    this.record_saturated_dgram_drop(len, 0);
+                    Ok(())
+                }
+                Err(quinn::SendDatagramError::ConnectionLost(err)) => Err(anyhow::Error::new(err)
+                    .context("quic-hy2 datagram bypass send lost connection")
+                    .into()),
+            }
+        } else {
+            let conn = this.conn.clone();
+            this.pending_dgram_fut = Some(Box::pin(async move {
+                conn.send_datagram_wait(dgram_bytes).await
+            }));
+            Ok(())
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let this = self.get_mut();
+        poll_pending_dgram_slot(&mut this.pending_dgram_fut, cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.get_mut().pending_dgram_fut = None;
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct ShardFlushWaker(Arc<tokio::sync::Notify>);
+
+impl std::task::Wake for ShardFlushWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
     }
 }
 
@@ -266,31 +459,226 @@ struct QuicHy2PacketSink {
     conn: Connection,
     _guard: Arc<QuicHy2ConnGuard>,
     profile: QuicHy2Profile,
-    brutal_state: Option<Arc<BrutalSharedState>>,
+    _brutal_state: Option<Arc<BrutalSharedState>>,
     hybrid_shards: Option<[HybridShard; HYBRID_TCP_SHARD_COUNT]>,
+    framed_max_buffer_bytes: usize,
+    shard_waker: std::task::Waker,
+    pending_dgram_fut: Option<PendingDgramFut>,
+    pending_shard_pkt: Option<(usize, ZCPacket)>,
+    send_window_min: u64,
+    send_window_lowat: u64,
+    send_window_max: u64,
+    last_send_window: u64,
+    smoothed_cwnd: u64,
+    last_cwnd_sample: Option<Instant>,
+    saturated_dgram_drops: u64,
+    last_dgram_drop_warn: Option<Instant>,
 }
 
 impl QuicHy2PacketSink {
+    #[allow(dead_code)]
     fn new(
         send: SendStream,
         conn: Connection,
         guard: Arc<QuicHy2ConnGuard>,
         profile: QuicHy2Profile,
         brutal_state: Option<Arc<BrutalSharedState>>,
+        flush_notifier: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self::new_with_tier(
+            send,
+            conn,
+            guard,
+            profile,
+            brutal_state,
+            flush_notifier,
+            host_memory_tier(),
+        )
+    }
+
+    fn new_with_tier(
+        send: SendStream,
+        conn: Connection,
+        guard: Arc<QuicHy2ConnGuard>,
+        profile: QuicHy2Profile,
+        brutal_state: Option<Arc<BrutalSharedState>>,
+        flush_notifier: Arc<tokio::sync::Notify>,
+        tier: MemoryTier,
     ) -> Self {
         let hybrid_shards = (!matches!(profile, QuicHy2Profile::Baseline))
             .then(|| std::array::from_fn(|_| HybridShard::Unopened));
+        let framed_max_bytes = framed_max_buffer_bytes(tier);
+        let (send_window_min, send_window_lowat, send_window_max) =
+            quic_hy2_send_window_bounds(tier);
+        let shard_waker = std::task::Waker::from(Arc::new(ShardFlushWaker(flush_notifier)));
         Self {
             framed_writer: FramedWriter::new_with_associate_data(
                 send,
                 Some(Box::new(guard.clone())),
-            ),
+            )
+            .with_max_buffer_bytes(framed_max_bytes),
             stream0_closed: false,
             conn,
             _guard: guard,
             profile,
-            brutal_state,
+            _brutal_state: brutal_state,
             hybrid_shards,
+            framed_max_buffer_bytes: framed_max_bytes,
+            shard_waker,
+            pending_dgram_fut: None,
+            pending_shard_pkt: None,
+            send_window_min,
+            send_window_lowat,
+            send_window_max,
+            last_send_window: 0,
+            smoothed_cwnd: 0,
+            last_cwnd_sample: None,
+            saturated_dgram_drops: 0,
+            last_dgram_drop_warn: None,
+        }
+    }
+
+    fn sync_send_window(&mut self) {
+        let cwnd = self.conn.stats().path.cwnd;
+        if cwnd == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if cwnd >= self.smoothed_cwnd {
+            self.smoothed_cwnd = cwnd;
+            self.last_cwnd_sample = Some(now);
+        } else if self
+            .last_cwnd_sample
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(20))
+        {
+            self.smoothed_cwnd = (self.smoothed_cwnd.saturating_mul(7).saturating_add(cwnd)) / 8;
+            self.last_cwnd_sample = Some(now);
+        }
+        let target = self
+            .smoothed_cwnd
+            .saturating_mul(2)
+            .saturating_add(self.send_window_lowat)
+            .clamp(self.send_window_min, self.send_window_max);
+        if target.abs_diff(self.last_send_window) >= self.send_window_lowat / 2 {
+            self.conn.set_send_window(target);
+            self.last_send_window = target;
+        }
+    }
+
+    fn poll_pending_dgram(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TunnelError>> {
+        poll_pending_dgram_slot(&mut self.pending_dgram_fut, cx)
+    }
+
+    fn poll_pending_shard_pkt(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TunnelError>> {
+        let Some((idx, pkt)) = self.pending_shard_pkt.take() else {
+            return Poll::Ready(Ok(()));
+        };
+        let Some(shards) = self.hybrid_shards.as_mut() else {
+            return Poll::Ready(Pin::new(&mut self.framed_writer).start_send(pkt));
+        };
+        let shard = &mut shards[idx];
+        match shard {
+            HybridShard::Unopened | HybridShard::Closed => {
+                if self.conn.close_reason().is_some() {
+                    return Poll::Ready(Err(TunnelError::Shutdown));
+                }
+                *shard = open_hybrid_shard(&self.conn, pkt);
+                Poll::Ready(Ok(()))
+            }
+            HybridShard::Opening { .. } => {
+                let _ = poll_opening_shard(
+                    shard,
+                    &self.conn,
+                    &self._guard,
+                    self.framed_max_buffer_bytes,
+                    cx,
+                )?;
+                match shard {
+                    HybridShard::Opening { pending, .. } => {
+                        if pending.len() < HYBRID_SHARD_MAX_OPENING_QUEUE {
+                            pending.push_back(pkt);
+                            Poll::Ready(Ok(()))
+                        } else {
+                            self.pending_shard_pkt = Some((idx, pkt));
+                            Poll::Pending
+                        }
+                    }
+                    HybridShard::Ready { writer } => match Pin::new(&mut *writer).poll_ready(cx) {
+                        Poll::Ready(Ok(())) => match Pin::new(writer).start_send(pkt) {
+                            Ok(()) => Poll::Ready(Ok(())),
+                            Err(err) => {
+                                *shard = HybridShard::Closed;
+                                if self.conn.close_reason().is_some() {
+                                    Poll::Ready(Err(err))
+                                } else {
+                                    Poll::Ready(Ok(()))
+                                }
+                            }
+                        },
+                        Poll::Pending => {
+                            self.pending_shard_pkt = Some((idx, pkt));
+                            Poll::Pending
+                        }
+                        Poll::Ready(Err(err)) => {
+                            *shard = HybridShard::Closed;
+                            if self.conn.close_reason().is_some() {
+                                Poll::Ready(Err(err))
+                            } else {
+                                Poll::Ready(Ok(()))
+                            }
+                        }
+                    },
+                    HybridShard::Closed | HybridShard::Unopened => {
+                        if self.conn.close_reason().is_some() {
+                            Poll::Ready(Err(TunnelError::Shutdown))
+                        } else {
+                            Poll::Ready(Ok(()))
+                        }
+                    }
+                }
+            }
+            HybridShard::Ready { writer } => match Pin::new(&mut *writer).poll_ready(cx) {
+                Poll::Ready(Ok(())) => match Pin::new(writer).start_send(pkt) {
+                    Ok(()) => Poll::Ready(Ok(())),
+                    Err(err) => {
+                        *shard = HybridShard::Closed;
+                        if self.conn.close_reason().is_some() {
+                            Poll::Ready(Err(err))
+                        } else {
+                            Poll::Ready(Ok(()))
+                        }
+                    }
+                },
+                Poll::Pending => {
+                    self.pending_shard_pkt = Some((idx, pkt));
+                    Poll::Pending
+                }
+                Poll::Ready(Err(err)) => {
+                    *shard = HybridShard::Closed;
+                    if self.conn.close_reason().is_some() {
+                        Poll::Ready(Err(err))
+                    } else {
+                        Poll::Ready(Ok(()))
+                    }
+                }
+            },
+        }
+    }
+
+    fn record_saturated_dgram_drop(&mut self, pkt_len: usize, avail_space: usize) {
+        self.saturated_dgram_drops = self.saturated_dgram_drops.saturating_add(1);
+        let now = Instant::now();
+        let should_warn = self
+            .last_dgram_drop_warn
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(5));
+        if should_warn {
+            self.last_dgram_drop_warn = Some(now);
+            tracing::warn!(
+                drops = self.saturated_dgram_drops,
+                pkt_len,
+                avail_space,
+                "quic-hy2 datagram send buffer saturated; dropping lossy datagram cleanly"
+            );
         }
     }
 
@@ -301,30 +689,62 @@ impl QuicHy2PacketSink {
         let shard = &mut shards[idx];
         match shard {
             HybridShard::Unopened => {
-                let conn = self.conn.clone();
-                let fut: OpenShardFut = Box::pin(async move {
-                    let mut send = conn.open_uni().await.map_err(|err| {
-                        anyhow::Error::new(err).context("quic-hy2 hybrid-stream open_uni failed")
-                    })?;
-                    send.write_all(&[ET_DATA_STREAM_MAGIC])
-                        .await
-                        .map_err(|err| {
-                            anyhow::Error::new(err)
-                                .context("quic-hy2 hybrid-stream magic write failed")
-                        })?;
-                    Ok(send)
-                });
-                let mut pending = VecDeque::with_capacity(4);
-                pending.push_back(pkt);
-                *shard = HybridShard::Opening { fut, pending };
+                *shard = open_hybrid_shard(&self.conn, pkt);
+                Ok(())
+            }
+            HybridShard::Closed => {
+                if self.conn.close_reason().is_some() {
+                    return Err(TunnelError::Shutdown);
+                }
+                *shard = open_hybrid_shard(&self.conn, pkt);
                 Ok(())
             }
             HybridShard::Opening { pending, .. } => {
+                if pending.len() >= HYBRID_SHARD_MAX_OPENING_QUEUE {
+                    self.pending_shard_pkt = Some((idx, pkt));
+                    return Ok(());
+                }
                 pending.push_back(pkt);
                 Ok(())
             }
-            HybridShard::Ready(writer) => Pin::new(writer).start_send(pkt),
-            HybridShard::Closed => Err(TunnelError::Shutdown),
+            HybridShard::Ready { writer } => {
+                let mut probe_cx = Context::from_waker(futures::task::noop_waker_ref());
+                match Pin::new(&mut *writer).poll_ready(&mut probe_cx) {
+                    Poll::Ready(Ok(())) => match Pin::new(writer).start_send(pkt) {
+                        Ok(()) => Ok(()),
+                        Err(err) => {
+                            *shard = HybridShard::Closed;
+                            if self.conn.close_reason().is_some() {
+                                Err(err)
+                            } else {
+                                tracing::debug!(
+                                    ?err,
+                                    shard = idx,
+                                    "quic-hy2 hybrid-stream shard send failed; marking shard closed"
+                                );
+                                Ok(())
+                            }
+                        }
+                    },
+                    Poll::Pending => {
+                        self.pending_shard_pkt = Some((idx, pkt));
+                        Ok(())
+                    }
+                    Poll::Ready(Err(err)) => {
+                        *shard = HybridShard::Closed;
+                        if self.conn.close_reason().is_some() {
+                            Err(err)
+                        } else {
+                            tracing::debug!(
+                                ?err,
+                                shard = idx,
+                                "quic-hy2 hybrid-stream shard poll_ready failed; marking shard closed"
+                            );
+                            Ok(())
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -334,46 +754,40 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        let mut any_pending = false;
+        this.sync_send_window();
+        ready!(this.poll_pending_dgram(cx))?;
+        ready!(this.poll_pending_shard_pkt(cx))?;
         if let Some(shards) = this.hybrid_shards.as_mut() {
-            for shard in shards.iter_mut() {
+            for (idx, shard) in shards.iter_mut().enumerate() {
                 if matches!(shard, HybridShard::Opening { .. }) {
-                    let _ = poll_opening_shard(shard, &this._guard, cx)?;
+                    let _ = poll_opening_shard(
+                        shard,
+                        &this.conn,
+                        &this._guard,
+                        this.framed_max_buffer_bytes,
+                        cx,
+                    )?;
                 }
-                match shard {
-                    HybridShard::Opening { pending, .. } => {
-                        if pending.len() >= HYBRID_SHARD_MAX_OPENING_QUEUE {
-                            any_pending = true;
-                        }
+                if let HybridShard::Ready { writer } = shard
+                    && let Poll::Ready(Err(err)) = Pin::new(writer).poll_ready(cx)
+                {
+                    *shard = HybridShard::Closed;
+                    if this.conn.close_reason().is_some() {
+                        return Poll::Ready(Err(err));
                     }
-                    HybridShard::Ready(writer) => {
-                        if Pin::new(writer).poll_ready(cx)?.is_pending() {
-                            any_pending = true;
-                        }
-                    }
-                    HybridShard::Unopened | HybridShard::Closed => {}
+                    tracing::debug!(
+                        ?err,
+                        shard = idx,
+                        "quic-hy2 hybrid-stream shard poll_ready failed; isolating shard"
+                    );
                 }
             }
         }
-        if Pin::new(&mut this.framed_writer)
-            .poll_ready(cx)?
-            .is_pending()
-        {
-            any_pending = true;
-        }
-        if any_pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(Ok(()))
-        }
+        Pin::new(&mut this.framed_writer).poll_ready(cx)
     }
 
     fn start_send(self: Pin<&mut Self>, pkt: ZCPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
-        if let Some(brutal) = &this.brutal_state {
-            let wire_bytes = (PEER_MANAGER_HEADER_SIZE + pkt.payload_len()) as u64;
-            brutal.record_tx_bytes(Instant::now(), wire_bytes);
-        }
         if this.hybrid_shards.is_some()
             && let Some(hdr) = pkt.peer_manager_header()
         {
@@ -383,8 +797,7 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
                 let idx = (shard_key as usize) % HYBRID_TCP_SHARD_COUNT;
                 return this.send_on_hybrid_shard(idx, pkt);
             }
-            if this.profile.is_hybrid_stream()
-                && hdr.packet_type == PacketType::Data as u8
+            if hdr.packet_type == PacketType::Data as u8
                 && let Some(flow_key) = pkt.flow_key()
                 && flow_key.protocol == 6
             {
@@ -393,19 +806,16 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
             }
         }
 
-        if pkt.is_lossy() {
+        let is_lossy = pkt.is_lossy();
+        let is_ping_pong = !this.profile.is_hybrid_stream() && is_heartbeat_pkt(&pkt);
+
+        if is_lossy || is_ping_pong {
             let max_dgram = this.conn.max_datagram_size().unwrap_or(0);
             let dummy_len = PEER_MANAGER_HEADER_SIZE + pkt.payload_len();
             if dummy_len <= max_dgram {
                 let dgram_bytes = pkt.convert_type(ZCPacketType::DummyTunnel).into_bytes();
-                match this.conn.send_datagram(dgram_bytes.clone()) {
-                    Ok(()) => return Ok(()),
-                    Err(
-                        quinn::SendDatagramError::TooLarge
-                        | quinn::SendDatagramError::UnsupportedByPeer
-                        | quinn::SendDatagramError::Disabled,
-                    ) => {
-                        // Concurrent PMTU shrink: seamlessly fall back to reliable Stream 0.
+                if is_ping_pong {
+                    if this.conn.datagram_send_buffer_space() < dummy_len {
                         let fallback_buf = dgram_bytes
                             .try_into_mut()
                             .unwrap_or_else(|b| BytesMut::from(b.as_ref()));
@@ -413,11 +823,49 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
                             ZCPacket::new_from_buf(fallback_buf, ZCPacketType::DummyTunnel);
                         return Pin::new(&mut this.framed_writer).start_send(fallback_pkt);
                     }
-                    Err(quinn::SendDatagramError::ConnectionLost(err)) => {
-                        return Err(anyhow::Error::new(err)
-                            .context("quic-hy2 datagram send lost connection")
-                            .into());
+                    match this.conn.send_datagram(dgram_bytes.clone()) {
+                        Ok(()) => return Ok(()),
+                        Err(
+                            quinn::SendDatagramError::TooLarge
+                            | quinn::SendDatagramError::UnsupportedByPeer
+                            | quinn::SendDatagramError::Disabled,
+                        ) => {
+                            let fallback_buf = dgram_bytes
+                                .try_into_mut()
+                                .unwrap_or_else(|b| BytesMut::from(b.as_ref()));
+                            let fallback_pkt =
+                                ZCPacket::new_from_buf(fallback_buf, ZCPacketType::DummyTunnel);
+                            return Pin::new(&mut this.framed_writer).start_send(fallback_pkt);
+                        }
+                        Err(quinn::SendDatagramError::ConnectionLost(err)) => {
+                            return Err(anyhow::Error::new(err)
+                                .context("quic-hy2 datagram send lost connection")
+                                .into());
+                        }
                     }
+                } else if this.conn.datagram_send_buffer_space() >= dummy_len {
+                    match this.conn.send_datagram(dgram_bytes) {
+                        Ok(()) => return Ok(()),
+                        Err(
+                            quinn::SendDatagramError::TooLarge
+                            | quinn::SendDatagramError::UnsupportedByPeer
+                            | quinn::SendDatagramError::Disabled,
+                        ) => {
+                            this.record_saturated_dgram_drop(dummy_len, 0);
+                            return Ok(());
+                        }
+                        Err(quinn::SendDatagramError::ConnectionLost(err)) => {
+                            return Err(anyhow::Error::new(err)
+                                .context("quic-hy2 datagram send lost connection")
+                                .into());
+                        }
+                    }
+                } else {
+                    let conn = this.conn.clone();
+                    this.pending_dgram_fut = Some(Box::pin(async move {
+                        conn.send_datagram_wait(dgram_bytes).await
+                    }));
+                    return Ok(());
                 }
             }
         }
@@ -427,20 +875,43 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        let mut any_pending = Pin::new(&mut this.framed_writer)
+        this.sync_send_window();
+        let mut any_pending = this.poll_pending_dgram(cx)?.is_pending();
+        if Pin::new(&mut this.framed_writer)
             .poll_flush(cx)?
-            .is_pending();
+            .is_pending()
+        {
+            any_pending = true;
+        }
+        let shard_waker = this.shard_waker.clone();
+        let mut shard_cx = Context::from_waker(&shard_waker);
+        let _ = this.poll_pending_shard_pkt(&mut shard_cx)?;
         if let Some(shards) = this.hybrid_shards.as_mut() {
-            for shard in shards.iter_mut() {
-                if matches!(shard, HybridShard::Opening { .. })
-                    && poll_opening_shard(shard, &this._guard, cx)?.is_pending()
-                {
-                    any_pending = true;
+            for (idx, shard) in shards.iter_mut().enumerate() {
+                if matches!(shard, HybridShard::Opening { .. }) {
+                    let _ = poll_opening_shard(
+                        shard,
+                        &this.conn,
+                        &this._guard,
+                        this.framed_max_buffer_bytes,
+                        &mut shard_cx,
+                    )?;
                 }
-                if let HybridShard::Ready(writer) = shard
-                    && Pin::new(writer).poll_flush(cx)?.is_pending()
-                {
-                    any_pending = true;
+                if let HybridShard::Ready { writer } = shard {
+                    match Pin::new(writer).poll_flush(&mut shard_cx) {
+                        Poll::Ready(Ok(())) | Poll::Pending => {}
+                        Poll::Ready(Err(err)) => {
+                            *shard = HybridShard::Closed;
+                            if this.conn.close_reason().is_some() {
+                                return Poll::Ready(Err(err));
+                            }
+                            tracing::debug!(
+                                ?err,
+                                shard = idx,
+                                "quic-hy2 hybrid-stream shard poll_flush failed; isolating shard"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -453,7 +924,17 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
+        this.pending_dgram_fut = None;
         let mut any_pending = false;
+        match this.poll_pending_shard_pkt(cx) {
+            Poll::Pending => any_pending = true,
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => {
+                if this.conn.close_reason().is_some() {
+                    return Poll::Ready(Err(err));
+                }
+            }
+        }
         if !this.stream0_closed {
             if Pin::new(&mut this.framed_writer)
                 .poll_close(cx)?
@@ -469,15 +950,32 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
                 if let HybridShard::Opening { pending, .. } = shard {
                     if pending.is_empty() {
                         *shard = HybridShard::Closed;
-                    } else if poll_opening_shard(shard, &this._guard, cx)?.is_pending() {
+                    } else if poll_opening_shard(
+                        shard,
+                        &this.conn,
+                        &this._guard,
+                        this.framed_max_buffer_bytes,
+                        cx,
+                    )?
+                    .is_pending()
+                    {
                         any_pending = true;
                     }
                 }
-                if let HybridShard::Ready(writer) = shard {
-                    if Pin::new(writer).poll_close(cx)?.is_pending() {
-                        any_pending = true;
-                    } else {
-                        *shard = HybridShard::Closed;
+                if let HybridShard::Ready { writer, .. } = shard {
+                    match Pin::new(writer).poll_close(cx) {
+                        Poll::Pending => {
+                            any_pending = true;
+                        }
+                        Poll::Ready(Ok(())) => {
+                            *shard = HybridShard::Closed;
+                        }
+                        Poll::Ready(Err(err)) => {
+                            *shard = HybridShard::Closed;
+                            if this.conn.close_reason().is_some() {
+                                return Poll::Ready(Err(err));
+                            }
+                        }
                     }
                 }
             }
@@ -670,6 +1168,7 @@ fn build_hybrid_packet_stream(
     Box::pin(stream)
 }
 
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn build_quic_hy2_tunnel(
     conn: Connection,
@@ -682,16 +1181,75 @@ fn build_quic_hy2_tunnel(
     brutal_state: Option<Arc<BrutalSharedState>>,
     info: TunnelInfo,
 ) -> Box<dyn Tunnel> {
+    build_quic_hy2_tunnel_with_tier(
+        conn,
+        endpoint,
+        send,
+        recv,
+        local_ctrl_stream,
+        active_conns,
+        profile,
+        brutal_state,
+        info,
+        host_memory_tier(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_quic_hy2_tunnel_with_tier(
+    conn: Connection,
+    endpoint: Endpoint,
+    send: SendStream,
+    recv: RecvStream,
+    local_ctrl_stream: SendStream,
+    active_conns: Arc<AtomicUsize>,
+    profile: QuicHy2Profile,
+    brutal_state: Option<Arc<BrutalSharedState>>,
+    info: TunnelInfo,
+    tier: MemoryTier,
+) -> Box<dyn Tunnel> {
     let guard = QuicHy2ConnGuard::new(conn.clone(), local_ctrl_stream, endpoint, active_conns);
     let packet_stream = build_hybrid_packet_stream(recv, conn.clone(), guard.clone());
-    let packet_sink = Box::pin(QuicHy2PacketSink::new(
+    let flush_notifier = Arc::new(tokio::sync::Notify::new());
+    let bypass_conn = conn.clone();
+    let dgram_bypass_conn = conn.clone();
+    let is_hybrid_stream = profile.is_hybrid_stream();
+    let can_bypass: Arc<dyn Fn(&ZCPacket) -> bool + Send + Sync> = Arc::new(move |pkt| {
+        let Some(max_dgram) = bypass_conn.max_datagram_size() else {
+            return false;
+        };
+        if PEER_MANAGER_HEADER_SIZE + pkt.payload_len() > max_dgram {
+            return false;
+        }
+        if let Some(hdr) = pkt.peer_manager_header() {
+            if hdr.packet_type == PacketType::L4MuxTcp as u8 {
+                return false;
+            }
+            if hdr.packet_type == PacketType::Data as u8
+                && pkt.flow_key().is_some_and(|fk| fk.protocol == 6)
+            {
+                return false;
+            }
+        }
+        pkt.is_lossy() || (!is_hybrid_stream && is_heartbeat_pkt(pkt))
+    });
+    let packet_sink = Box::pin(QuicHy2PacketSink::new_with_tier(
         send,
         conn,
         guard,
         profile,
         brutal_state,
+        flush_notifier.clone(),
+        tier,
     )) as Pin<Box<dyn ZCPacketSink>>;
-    Box::new(TunnelWrapper::new(packet_stream, packet_sink, Some(info)))
+    Box::new(
+        TunnelWrapper::new(packet_stream, packet_sink, Some(info))
+            .with_flush_notifier(flush_notifier)
+            .with_bypass_sink(DatagramBypassSink {
+                sink: Box::pin(QuicHy2DatagramBypassSink::new(dgram_bypass_conn)),
+                can_bypass,
+            }),
+    )
 }
 
 #[derive(Debug)]
@@ -729,18 +1287,22 @@ impl CachedServerTlsConfig {
         })
     }
 
-    fn current_quic_crypto(
+    async fn current_quic_crypto(
         &self,
     ) -> (
         Arc<quinn::crypto::rustls::QuicServerConfig>,
         bool, /* reloaded */
     ) {
-        match self.tls_cache.get_or_reload(
-            &self.server_sni,
-            &self.cert_path,
-            &self.key_path,
-            &[ALPN_H3.to_vec()],
-        ) {
+        match self
+            .tls_cache
+            .get_or_reload_async(
+                &self.server_sni,
+                &self.cert_path,
+                &self.key_path,
+                &[ALPN_H3.to_vec()],
+            )
+            .await
+        {
             Ok((tls_cfg, true)) => {
                 if let Ok(rebuilt) = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg) {
                     let rebuilt = Arc::new(rebuilt);
@@ -771,6 +1333,7 @@ async fn run_accept_loop(
     is_ipv6: bool,
     stealth_mode: StealthMode,
     profile: QuicHy2Profile,
+    memory_tier: MemoryTier,
     server_tls_cache: Arc<CachedServerTlsConfig>,
     active_conns: Arc<AtomicUsize>,
     brutal_pool: Arc<BrutalActivityPool>,
@@ -800,80 +1363,99 @@ async fn run_accept_loop(
                     incoming.refuse();
                     continue;
                 };
-                let (server_crypto, reloaded) = server_tls_cache.current_quic_crypto();
-                if reloaded {
-                    let default_transport =
-                        build_hy2_transport_config(is_ipv6, None, stealth_mode, profile);
-                    endpoint.set_server_config(Some(build_server_config(
-                        server_crypto.clone(),
-                        default_transport,
-                    )));
-                }
                 let remote_addr = incoming.remote_address();
-                let brutal_state = (server_tx_mbps > 0).then(|| {
-                    BrutalSharedState::from_mbps_with_pool(
-                        server_tx_mbps,
-                        active_conns.clone(),
-                        brutal_pool.clone(),
-                    )
-                });
-                let per_conn_transport =
-                    build_hy2_transport_config(is_ipv6, brutal_state.clone(), stealth_mode, profile);
-                let per_conn_server_cfg = Arc::new(build_server_config(server_crypto, per_conn_transport));
+                let endpoint_clone = endpoint.clone();
+                let local_url_clone = local_url.clone();
+                let active_conns_clone = active_conns.clone();
+                let server_tls_cache_clone = server_tls_cache.clone();
+                let brutal_pool_clone = brutal_pool.clone();
+                tasks.spawn(async move {
+                    let (server_crypto, reloaded) = server_tls_cache_clone.current_quic_crypto().await;
+                    if reloaded {
+                        let default_transport = build_hy2_transport_config_with_tier(
+                            is_ipv6,
+                            None,
+                            stealth_mode,
+                            profile,
+                            memory_tier,
+                        );
+                        endpoint_clone.set_server_config(Some(build_server_config(
+                            server_crypto.clone(),
+                            default_transport,
+                        )));
+                    }
+                    let brutal_state = (server_tx_mbps > 0).then(|| {
+                        BrutalSharedState::from_mbps_with_pool(
+                            server_tx_mbps,
+                            active_conns_clone.clone(),
+                            brutal_pool_clone,
+                        )
+                    });
+                    let per_conn_transport = build_hy2_transport_config_with_tier(
+                        is_ipv6,
+                        brutal_state.clone(),
+                        stealth_mode,
+                        profile,
+                        memory_tier,
+                    );
+                    let per_conn_server_cfg =
+                        Arc::new(build_server_config(server_crypto, per_conn_transport));
 
-                match incoming.accept_with(per_conn_server_cfg) {
-                    Ok(connecting) => {
-                        let endpoint_clone = endpoint.clone();
-                        let local_url_clone = local_url.clone();
-                        let active_conns_clone = active_conns.clone();
-                        tasks.spawn(async move {
-                            let conn = match tokio::time::timeout(QUIC_HY2_CONNECT_TIMEOUT, connecting).await {
-                                Ok(Ok(c)) => c,
-                                Ok(Err(err)) => {
-                                    tracing::debug!(?err, ?remote_addr, "quic-hy2 server handshake failed");
-                                    return None;
-                                }
-                                Err(_) => {
-                                    tracing::debug!(?remote_addr, "quic-hy2 server handshake timed out");
-                                    return None;
-                                }
-                            };
-                            let _permit = permit;
-                            let (send, recv, ctrl_send, outcome) =
-                                match server_authenticate_connection(&conn, &auth_secret, server_rx_bps).await {
-                                    Ok(res) => res,
-                                    Err(err) => {
-                                        tracing::debug!(?err, ?remote_addr, "quic-hy2 inbound probe/auth rejected");
-                                        return None;
-                                    }
-                                };
-                            if let Some(brutal) = &brutal_state {
-                                brutal.set_negotiated_peer_rx_bps(outcome.peer_rx_bps);
-                            }
-                            let remote_url = build_url_from_socket_addr(&remote_addr.to_string(), QUIC_HY2_SCHEME);
-                            let info = TunnelInfo {
-                                tunnel_type: QUIC_HY2_SCHEME.to_owned(),
-                                local_addr: Some(local_url_clone.into()),
-                                remote_addr: Some(remote_url.clone().into()),
-                                resolved_remote_addr: Some(remote_url.into()),
-                            };
-                            Some(build_quic_hy2_tunnel(
-                                conn,
-                                endpoint_clone,
-                                send,
-                                recv,
-                                ctrl_send,
-                                active_conns_clone,
-                                profile,
-                                brutal_state,
-                                info,
-                            ))
-                        });
+                    let connecting = match incoming.accept_with(per_conn_server_cfg) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            tracing::debug!(?err, ?remote_addr, "quic-hy2 incoming.accept_with failed");
+                            return None;
+                        }
+                    };
+                    let conn = match tokio::time::timeout(QUIC_HY2_CONNECT_TIMEOUT, connecting).await {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(err)) => {
+                            tracing::debug!(?err, ?remote_addr, "quic-hy2 server handshake failed");
+                            return None;
+                        }
+                        Err(_) => {
+                            tracing::debug!(?remote_addr, "quic-hy2 server handshake timed out");
+                            return None;
+                        }
+                    };
+                    let (send, recv, ctrl_send, outcome) = match server_authenticate_connection_with_permit(
+                        &conn,
+                        &auth_secret,
+                        server_rx_bps,
+                        Some(permit),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            tracing::debug!(?err, ?remote_addr, "quic-hy2 inbound probe/auth rejected");
+                            return None;
+                        }
+                    };
+                    if let Some(brutal) = &brutal_state {
+                        brutal.set_negotiated_peer_rx_bps(outcome.peer_rx_bps);
                     }
-                    Err(err) => {
-                        tracing::debug!(?err, ?remote_addr, "quic-hy2 incoming.accept_with failed");
-                    }
-                }
+                    let remote_url = build_url_from_socket_addr(&remote_addr.to_string(), QUIC_HY2_SCHEME);
+                    let info = TunnelInfo {
+                        tunnel_type: QUIC_HY2_SCHEME.to_owned(),
+                        local_addr: Some(local_url_clone.into()),
+                        remote_addr: Some(remote_url.clone().into()),
+                        resolved_remote_addr: Some(remote_url.into()),
+                    };
+                    Some(build_quic_hy2_tunnel_with_tier(
+                        conn,
+                        endpoint_clone,
+                        send,
+                        recv,
+                        ctrl_send,
+                        active_conns_clone,
+                        profile,
+                        brutal_state,
+                        info,
+                        memory_tier,
+                    ))
+                });
             }
         }
     }
@@ -996,11 +1578,16 @@ impl SocketListener for QuicHy2TunnelListener {
             self.options.stealth_cert_path.clone(),
             self.options.stealth_key_path.clone(),
         )?);
-        let (server_crypto, _) = server_tls_cache.current_quic_crypto();
+        let (server_crypto, _) = server_tls_cache.current_quic_crypto().await;
         let tx_mbps = resolve_mbps_param(&self.listen_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.listen_url, "rx_mbps", self.options.quic_rx_mbps);
-        let default_transport =
-            build_hy2_transport_config(actual_local.is_ipv6(), None, stealth_mode, profile);
+        let default_transport = build_hy2_transport_config_with_tier(
+            actual_local.is_ipv6(),
+            None,
+            stealth_mode,
+            profile,
+            self.options.memory_tier,
+        );
         let server_config = build_server_config(server_crypto, default_transport);
 
         let runtime = default_runtime().ok_or_else(|| {
@@ -1025,6 +1612,7 @@ impl SocketListener for QuicHy2TunnelListener {
             actual_local.is_ipv6(),
             stealth_mode,
             profile,
+            self.options.memory_tier,
             server_tls_cache,
             self.active_conns.clone(),
             self.brutal_pool.clone(),
@@ -1118,7 +1706,53 @@ fn can_route_udp(target: SocketAddr) -> bool {
     socket.connect(target).is_ok()
 }
 
-fn order_candidate_addrs(addrs: Vec<SocketAddr>, net_ns: &NetNS) -> Vec<SocketAddr> {
+const MAX_WORKING_ADDR_CACHE: usize = 256;
+
+static LAST_WORKING_HY2_ADDRS: std::sync::LazyLock<
+    parking_lot::Mutex<VecDeque<(String, SocketAddr)>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(VecDeque::with_capacity(64)));
+
+fn working_addr_cache_key(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?;
+    let port = url.port().unwrap_or(QUIC_HY2_DEFAULT_PORT);
+    Some(format!("{host}:{port}"))
+}
+
+fn get_prior_working_addr(url: &url::Url) -> Option<SocketAddr> {
+    let key = working_addr_cache_key(url)?;
+    let guard = LAST_WORKING_HY2_ADDRS.lock();
+    guard
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == key)
+        .map(|(_, addr)| *addr)
+}
+
+fn record_working_addr(url: &url::Url, addr: SocketAddr) {
+    let Some(key) = working_addr_cache_key(url) else {
+        return;
+    };
+    let mut guard = LAST_WORKING_HY2_ADDRS.lock();
+    guard.retain(|(k, _)| *k != key);
+    if guard.len() >= MAX_WORKING_ADDR_CACHE {
+        guard.pop_front();
+    }
+    guard.push_back((key, addr));
+}
+
+fn clear_working_addr(url: &url::Url, addr: SocketAddr) {
+    let Some(key) = working_addr_cache_key(url) else {
+        return;
+    };
+    let mut guard = LAST_WORKING_HY2_ADDRS.lock();
+    guard.retain(|(k, a)| *k != key || *a != addr);
+}
+
+fn order_candidate_addrs_with_prior(
+    addrs: Vec<SocketAddr>,
+    net_ns: &NetNS,
+    prior_working: Option<SocketAddr>,
+) -> Vec<SocketAddr> {
     let mut deduped = Vec::with_capacity(addrs.len());
     for addr in addrs {
         if !deduped.contains(&addr) {
@@ -1130,7 +1764,18 @@ fn order_candidate_addrs(addrs: Vec<SocketAddr>, net_ns: &NetNS) -> Vec<SocketAd
     let mut rng = rand::thread_rng();
     routable.shuffle(&mut rng);
     routable.extend(unroutable);
+    if let Some(prior) = prior_working
+        && let Some(pos) = routable.iter().position(|addr| *addr == prior)
+    {
+        routable.remove(pos);
+        routable.insert(0, prior);
+    }
     routable
+}
+
+#[allow(dead_code)]
+fn order_candidate_addrs(addrs: Vec<SocketAddr>, net_ns: &NetNS) -> Vec<SocketAddr> {
+    order_candidate_addrs_with_prior(addrs, net_ns, None)
 }
 
 impl QuicHy2TunnelConnector {
@@ -1168,7 +1813,11 @@ impl QuicHy2TunnelConnector {
             .into_iter()
             .filter(|addr| self.options.enable_ipv6 || explicit_ipv6 || addr.is_ipv4())
             .collect();
-        let candidates = order_candidate_addrs(filtered, &net_ns);
+        let candidates = order_candidate_addrs_with_prior(
+            filtered,
+            &net_ns,
+            get_prior_working_addr(&self.remote_url),
+        );
         if candidates.is_empty() {
             return Err(TunnelError::NoDnsRecordFound(
                 easytier_core::tunnel::IpVersion::Both,
@@ -1240,11 +1889,12 @@ impl QuicHy2TunnelConnector {
         });
 
         let client_crypto = build_client_quic_crypto()?;
-        let transport = build_hy2_transport_config(
+        let transport = build_hy2_transport_config_with_tier(
             remote_addr.is_ipv6(),
             brutal_state.clone(),
             stealth_mode,
             profile,
+            self.options.memory_tier,
         );
         let client_cfg = build_client_config(client_crypto, transport);
         endpoint.set_default_client_config(client_cfg.clone());
@@ -1307,7 +1957,7 @@ impl QuicHy2TunnelConnector {
         cleanup.conn = None;
         cleanup.endpoint = None;
 
-        Ok(build_quic_hy2_tunnel(
+        Ok(build_quic_hy2_tunnel_with_tier(
             conn,
             endpoint,
             send,
@@ -1317,6 +1967,7 @@ impl QuicHy2TunnelConnector {
             profile,
             brutal_state,
             info,
+            self.options.memory_tier,
         ))
     }
 
@@ -1344,8 +1995,12 @@ impl QuicHy2TunnelConnector {
                 .connect_to_addr(remote_addr, profile, attempt_timeout)
                 .await
             {
-                Ok(tunnel) => return Ok(tunnel),
+                Ok(tunnel) => {
+                    record_working_addr(&self.remote_url, remote_addr);
+                    return Ok(tunnel);
+                }
                 Err(err) => {
+                    clear_working_addr(&self.remote_url, remote_addr);
                     tracing::debug!(
                         ?err,
                         %remote_addr,
@@ -1405,7 +2060,9 @@ mod tests {
     use quinn_udp::{RecvMeta, Transmit};
 
     use super::{
-        brutal::{BrutalController, BrutalSharedState, mbps_to_bytes_per_sec},
+        brutal::{
+            BrutalController, BrutalSharedState, build_hy2_transport_config, mbps_to_bytes_per_sec,
+        },
         stealth_udp::{SALAMANDER_SALT_LEN, SalamanderUdpSocket, derive_salamander_psk},
         tls::{
             H3_DECOY_404_BODY, H3_DECOY_404_RESPONSE, H3_SETTINGS_FRAME, derive_auto_sni,
@@ -2565,6 +3222,9 @@ mod tests {
             .open(key_file.path())
             .and_then(|f| f.set_modified(bumped));
 
+        // Wait past the 5s PEM stat poll TTL so the listener checks disk mtime and hot-reloads.
+        tokio::time::sleep(Duration::from_secs(5) + Duration::from_millis(50)).await;
+
         assert_eq!(fetch_presented_der(server_addr).await, der_v2);
     }
 
@@ -2720,6 +3380,652 @@ mod tests {
                 l4_mux_elapsed < Duration::from_millis(2500),
                 "jitter-bbr L4MuxTcp shard took {l4_mux_elapsed:?} (expected < 2500ms via fast retransmit; >= 2850ms indicates packet_threshold=64 stall)"
             );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn order_candidate_addrs_prioritizes_working_addr_first() {
+        let net_ns = NetNS::new(None);
+        let a: SocketAddr = "127.0.0.1:11014".parse().unwrap();
+        let b: SocketAddr = "198.51.100.1:11014".parse().unwrap();
+        let c: SocketAddr = "203.0.113.2:11014".parse().unwrap();
+        let ordered = order_candidate_addrs_with_prior(vec![a, b, c, b], &net_ns, Some(c));
+        assert_eq!(ordered.len(), 3);
+        assert_eq!(ordered[0], c);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sink_isolates_stalled_or_closed_shard_and_routes_ping_over_datagram() {
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(std::ptr::null(), &VTABLE)
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut server_opts = QuicHy2Options::new("sink-iso-mesh", "sink-iso-secret");
+            server_opts.bind_device = false;
+            let mut listener = QuicHy2TunnelListener::new(
+                "quic-hy2://127.0.0.1:0?profile=jitter-bbr".parse().unwrap(),
+                server_opts,
+            );
+            listener.listen().await.unwrap();
+            let server_addr: SocketAddr =
+                format!("127.0.0.1:{}", listener.local_url().port().unwrap())
+                    .parse()
+                    .unwrap();
+
+            let server_task = tokio::spawn(async move {
+                let server_tunnel = listener.accept().await.unwrap();
+                let (mut rx, _tx) = server_tunnel.split();
+                rx.next().await.unwrap().unwrap()
+            });
+
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let transport =
+                build_hy2_transport_config(false, None, StealthMode::H3, QuicHy2Profile::JitterBbr);
+            let client_cfg = build_client_config(client_crypto, transport);
+            let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            ep.set_default_client_config(client_cfg);
+            let conn = ep
+                .connect(server_addr, &derive_auto_sni("sink-iso-mesh", None))
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut send0, mut recv0) = conn.open_bi().await.unwrap();
+            let auth_secret = derive_auth_secret_key("sink-iso-mesh", "sink-iso-secret");
+            let (ctrl_send, _) =
+                client_authenticate_stream0(&conn, &mut send0, &mut recv0, &auth_secret, 0)
+                    .await
+                    .unwrap();
+
+            let guard = QuicHy2ConnGuard::new(
+                conn.clone(),
+                ctrl_send,
+                ep.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let mut sink = QuicHy2PacketSink::new(
+                send0,
+                conn.clone(),
+                guard,
+                QuicHy2Profile::JitterBbr,
+                None,
+                Arc::new(tokio::sync::Notify::new()),
+            );
+
+            // Simulate shard 0 Closed and shard 1 Opening with full 64-item queue.
+            {
+                let shards = sink.hybrid_shards.as_mut().unwrap();
+                shards[0] = HybridShard::Closed;
+                let mut full_q = VecDeque::with_capacity(HYBRID_SHARD_MAX_OPENING_QUEUE);
+                for _ in 0..HYBRID_SHARD_MAX_OPENING_QUEUE {
+                    full_q.push_back(make_test_packet(b"queued", PacketType::L4MuxTcp));
+                }
+                shards[1] = HybridShard::Opening {
+                    fut: Box::pin(std::future::pending()),
+                    pending: full_q,
+                };
+            }
+
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            // 1. Stalled shard 1 & Closed shard 0 must NOT block poll_ready for Stream 0 / datagrams.
+            assert!(matches!(
+                Pin::new(&mut sink).poll_ready(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+
+            // 2. Sending to Closed shard 0 lazily reopens it instead of returning Shutdown.
+            sink.send_on_hybrid_shard(0, make_test_packet(b"reopen-shard0", PacketType::L4MuxTcp))
+                .expect("Closed shard must lazily reopen while connection is open");
+            assert!(matches!(
+                sink.hybrid_shards.as_ref().unwrap()[0],
+                HybridShard::Opening { .. }
+            ));
+
+            // 3. Sending to saturated Opening shard 1 parks overflow in pending_shard_pkt without error.
+            sink.send_on_hybrid_shard(1, make_test_packet(b"overflow-drop", PacketType::L4MuxTcp))
+                .expect("saturated shard must park overflow cleanly");
+            if let HybridShard::Opening { pending, .. } = &sink.hybrid_shards.as_ref().unwrap()[1] {
+                assert_eq!(pending.len(), HYBRID_SHARD_MAX_OPENING_QUEUE);
+            } else {
+                panic!("expected shard 1 to stay Opening");
+            }
+
+            // 4. Ping under !is_hybrid_stream() routes over QUIC DATAGRAM (arrives immediately without flush).
+            Pin::new(&mut sink)
+                .start_send(make_test_packet(b"dgram-ping", PacketType::Ping))
+                .unwrap();
+            let received = server_task.await.unwrap();
+            assert_eq!(received.payload(), b"dgram-ping");
+
+            drop(sink);
+            drop(recv0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_shard_flush_notifier_wakes_idle_mpsc_tunnel_after_flow_control_backpressure() {
+        use easytier_core::tunnel::mpsc::MpscTunnel;
+
+        struct BoxedTunnel(Box<dyn Tunnel>);
+        impl Tunnel for BoxedTunnel {
+            fn split(&self) -> easytier_core::tunnel::SplitTunnel {
+                self.0.split()
+            }
+
+            fn info(&self) -> Option<TunnelInfo> {
+                self.0.info()
+            }
+
+            fn control_flush_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+                self.0.control_flush_notifier()
+            }
+
+            fn datagram_bypass_sink(&self) -> Option<DatagramBypassSink> {
+                self.0.datagram_bypass_sink()
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let sni = derive_auto_sni("shard-wake-mesh", None);
+            let server_crypto = tls::build_server_quic_crypto(&sni, None, None).unwrap();
+            let mut srv_transport = quinn::TransportConfig::default();
+            srv_transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(16));
+            srv_transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
+            srv_transport.stream_receive_window(quinn::VarInt::from_u32(4096));
+            srv_transport.receive_window(quinn::VarInt::from_u32(1024 * 1024));
+            let server_cfg = build_server_config(server_crypto, Arc::new(srv_transport));
+            let server_ep =
+                Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let server_addr = server_ep.local_addr().unwrap();
+
+            let auth_secret = derive_auth_secret_key("shard-wake-mesh", "shard-wake-secret");
+            let auth_secret_srv = auth_secret;
+            let server_ep_clone = server_ep.clone();
+            let server_accept = tokio::spawn(async move {
+                let incoming = server_ep_clone.accept().await.unwrap();
+                let conn = incoming.await.unwrap();
+                let (send0, recv0, ctrl_send, _) =
+                    tls::server_authenticate_connection(&conn, &auth_secret_srv, 0)
+                        .await
+                        .unwrap();
+                build_quic_hy2_tunnel(
+                    conn,
+                    server_ep_clone,
+                    send0,
+                    recv0,
+                    ctrl_send,
+                    Arc::new(AtomicUsize::new(0)),
+                    QuicHy2Profile::HybridStream,
+                    None,
+                    TunnelInfo {
+                        tunnel_type: QUIC_HY2_SCHEME.to_owned(),
+                        local_addr: None,
+                        remote_addr: None,
+                        resolved_remote_addr: None,
+                    },
+                )
+            });
+
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let client_transport =
+                build_hy2_transport_config(false, None, StealthMode::H3, QuicHy2Profile::HybridStream);
+            let client_cfg = build_client_config(client_crypto, client_transport);
+            let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client_ep.set_default_client_config(client_cfg);
+            let c_conn = client_ep
+                .connect(server_addr, &derive_auto_sni("shard-wake-mesh", None))
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut c_send0, mut c_recv0) = c_conn.open_bi().await.unwrap();
+            let (c_ctrl_send, _) =
+                client_authenticate_stream0(&c_conn, &mut c_send0, &mut c_recv0, &auth_secret, 0)
+                    .await
+                    .unwrap();
+            let client_tunnel = build_quic_hy2_tunnel(
+                c_conn,
+                client_ep,
+                c_send0,
+                c_recv0,
+                c_ctrl_send,
+                Arc::new(AtomicUsize::new(0)),
+                QuicHy2Profile::HybridStream,
+                None,
+                TunnelInfo {
+                    tunnel_type: QUIC_HY2_SCHEME.to_owned(),
+                    local_addr: None,
+                    remote_addr: None,
+                    resolved_remote_addr: None,
+                },
+            );
+            assert!(client_tunnel.control_flush_notifier().is_some());
+
+            let server_tunnel = server_accept.await.unwrap();
+            let (mut s_rx, _s_tx) = server_tunnel.split();
+
+            let client_mpsc =
+                MpscTunnel::new(BoxedTunnel(client_tunnel), Some(Duration::from_secs(5)));
+            let c_tx = client_mpsc.get_sink();
+
+            // Send 20 x 1500B L4MuxTcp packets (~30 KiB > 4 KiB stream_receive_window) on shard 1,
+            // staying under FramedWriter::max_buffer_count() = 64 so zero frames are dropped.
+            const COUNT: usize = 20;
+            let mut payload = vec![0x5au8; 1500];
+            for seq in 0..COUNT {
+                payload[..8].copy_from_slice(&(seq as u64).to_be_bytes());
+                let mut pkt = make_test_packet(&payload, PacketType::L4MuxTcp);
+                pkt.set_l4_mux_shard_key(Some(1));
+                c_tx.send(pkt).await.unwrap();
+            }
+
+            // Pause reading on server while client MpscTunnel TX goes completely idle;
+            // MpscTunnel must finish its round immediately without blocking on the stalled shard.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+
+            // Now drain server RX: MAX_STREAM_DATA unblocks SendStream, ShardFlushWake triggers
+            // control_flush_notifier, and idle MpscTunnel drains every remaining buffered frame
+            // well under 1s (without waiting for any 5s heartbeat/next packet).
+            let drain_start = Instant::now();
+            let mut received_seqs = Vec::with_capacity(COUNT);
+            while received_seqs.len() < COUNT {
+                let pkt = tokio::time::timeout(Duration::from_secs(2), s_rx.next())
+                    .await
+                    .expect("idle MpscTunnel must wake via control_flush_notifier and drain tail frames")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pkt.payload().len(), 1500);
+                let seq = u64::from_be_bytes(pkt.payload()[..8].try_into().unwrap()) as usize;
+                received_seqs.push(seq);
+            }
+            assert_eq!(received_seqs, (0..COUNT).collect::<Vec<_>>());
+            assert!(
+                drain_start.elapsed() < Duration::from_secs(2),
+                "expected prompt idle flush wakeup, took {:?}",
+                drain_start.elapsed()
+            );
+
+            drop(client_mpsc);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_shard_flush_notifier_wakes_idle_mpsc_tunnel_after_bypass_drain() {
+        use easytier_core::tunnel::mpsc::MpscTunnel;
+
+        struct BoxedTunnel(Box<dyn Tunnel>);
+        impl Tunnel for BoxedTunnel {
+            fn split(&self) -> easytier_core::tunnel::SplitTunnel {
+                self.0.split()
+            }
+
+            fn info(&self) -> Option<TunnelInfo> {
+                self.0.info()
+            }
+
+            fn control_flush_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+                self.0.control_flush_notifier()
+            }
+
+            fn datagram_bypass_sink(&self) -> Option<DatagramBypassSink> {
+                self.0.datagram_bypass_sink()
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let sni = derive_auto_sni("shard-wake-bypass-mesh", None);
+            let server_crypto = tls::build_server_quic_crypto(&sni, None, None).unwrap();
+            let mut srv_transport = quinn::TransportConfig::default();
+            srv_transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(16));
+            srv_transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
+            srv_transport.stream_receive_window(quinn::VarInt::from_u32(4096));
+            srv_transport.receive_window(quinn::VarInt::from_u32(1024 * 1024));
+            srv_transport.datagram_receive_buffer_size(Some(256 * 1024));
+            let server_cfg = build_server_config(server_crypto, Arc::new(srv_transport));
+            let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let server_addr = server_ep.local_addr().unwrap();
+
+            let auth_secret =
+                derive_auth_secret_key("shard-wake-bypass-mesh", "shard-wake-bypass-secret");
+            let server_accept = tokio::spawn(async move {
+                let incoming = server_ep.accept().await.unwrap();
+                let conn = incoming.await.unwrap();
+                let (send0, recv0, ctrl_send, _) =
+                    tls::server_authenticate_connection(&conn, &auth_secret, 0)
+                        .await
+                        .unwrap();
+                (server_ep, conn, send0, recv0, ctrl_send)
+            });
+
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let client_transport = build_hy2_transport_config_with_tier(
+                false,
+                None,
+                StealthMode::H3,
+                QuicHy2Profile::JitterBbr,
+                MemoryTier::Compact,
+            );
+            let client_cfg = build_client_config(client_crypto, client_transport);
+            let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client_ep.set_default_client_config(client_cfg);
+            let c_conn = client_ep
+                .connect(
+                    server_addr,
+                    &derive_auto_sni("shard-wake-bypass-mesh", None),
+                )
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut c_send0, mut c_recv0) = c_conn.open_bi().await.unwrap();
+            let (c_ctrl_send, _) =
+                client_authenticate_stream0(&c_conn, &mut c_send0, &mut c_recv0, &auth_secret, 0)
+                    .await
+                    .unwrap();
+            let client_tunnel = build_quic_hy2_tunnel_with_tier(
+                c_conn,
+                client_ep,
+                c_send0,
+                c_recv0,
+                c_ctrl_send,
+                Arc::new(AtomicUsize::new(0)),
+                QuicHy2Profile::JitterBbr,
+                None,
+                TunnelInfo {
+                    tunnel_type: QUIC_HY2_SCHEME.to_owned(),
+                    local_addr: None,
+                    remote_addr: None,
+                    resolved_remote_addr: None,
+                },
+                MemoryTier::Compact,
+            );
+            assert!(client_tunnel.control_flush_notifier().is_some());
+            assert!(client_tunnel.datagram_bypass_sink().is_some());
+
+            let (_server_ep, s_conn, _s_send0, _s_recv0, _s_ctrl_send) =
+                server_accept.await.unwrap();
+
+            let client_mpsc = MpscTunnel::new_peer_conn(
+                BoxedTunnel(client_tunnel),
+                Duration::from_secs(5),
+                false,
+                None,
+            );
+            let c_tx = client_mpsc.get_sink();
+
+            // Send a backpressuring burst of 32 x 1500B Data(protocol==6) packets (> 32 KiB
+            // Compact FramedWriter cap + 4 KiB stream_receive_window), followed by 1 trailing
+            // bypass UDP Data(protocol==17) packet while the server holds stream_receive_window.
+            const TCP_COUNT: usize = 32;
+            let tcp_flow = FlowKey {
+                src: "192.0.2.10:42001".parse().unwrap(),
+                dst: "198.51.100.20:5202".parse().unwrap(),
+                protocol: 6,
+            };
+            let mut tcp_payload = vec![0x5bu8; 1500];
+            for seq in 0..TCP_COUNT {
+                tcp_payload[..8].copy_from_slice(&(seq as u64).to_be_bytes());
+                let mut pkt = make_test_packet(&tcp_payload, PacketType::Data);
+                pkt.set_flow_key(Some(tcp_flow));
+                c_tx.send(pkt).await.unwrap();
+            }
+
+            let udp_flow = FlowKey {
+                src: "192.0.2.10:50001".parse().unwrap(),
+                dst: "198.51.100.20:9998".parse().unwrap(),
+                protocol: 17,
+            };
+            let mut udp_pkt = make_test_packet(b"udp-trailing-bypass", PacketType::Data);
+            udp_pkt.set_flow_key(Some(udp_flow));
+            c_tx.send(udp_pkt).await.unwrap();
+
+            // Trailing UDP packet must bypass immediately over QUIC DATAGRAM even while the TCP
+            // shard is stalled behind stream_receive_window(4096).
+            let dgram = tokio::time::timeout(Duration::from_secs(2), s_conn.read_datagram())
+                .await
+                .expect("trailing UDP packet must bypass stalled TCP HybridShard immediately")
+                .unwrap();
+            let dgram_buf = dgram
+                .try_into_mut()
+                .unwrap_or_else(|b| BytesMut::from(b.as_ref()));
+            let dgram_pkt = ZCPacket::new_from_buf(dgram_buf, ZCPacketType::DummyTunnel);
+            assert_eq!(dgram_pkt.payload(), b"udp-trailing-bypass");
+
+            // Let MpscTunnel finish bypass drain and settle idle while TCP shard remains stalled.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+
+            // Now accept and drain the 0x54 uni shard on server: flush_notifier must wake idle
+            // MpscTunnel after bypass drain and deliver all TCP packets including the tail packet.
+            let drain_start = Instant::now();
+            let mut uni_recv = loop {
+                let recv = tokio::time::timeout(Duration::from_secs(2), s_conn.accept_uni())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let AcceptedUniHeader::Data(reader) = read_hybrid_uni_header(recv).await {
+                    break reader;
+                }
+            };
+            let mut received_seqs = Vec::with_capacity(TCP_COUNT);
+            while received_seqs.len() < TCP_COUNT {
+                let pkt = tokio::time::timeout(Duration::from_secs(2), uni_recv.next())
+                    .await
+                    .expect("idle MpscTunnel must re-arm flush_notifier after bypass drain")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pkt.payload().len(), 1500);
+                let seq = u64::from_be_bytes(pkt.payload()[..8].try_into().unwrap()) as usize;
+                received_seqs.push(seq);
+            }
+            assert_eq!(received_seqs, (0..TCP_COUNT).collect::<Vec<_>>());
+            assert!(
+                drain_start.elapsed() < Duration::from_secs(2),
+                "expected prompt idle flush wakeup after bypass drain, took {:?}",
+                drain_start.elapsed()
+            );
+
+            drop(client_mpsc);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn datagram_bypass_sink_delivers_udp_and_ping_while_hybrid_shard_is_backpressured() {
+        use futures::SinkExt as _;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let sni = derive_auto_sni("dgram-bypass-mesh", None);
+            let server_crypto = tls::build_server_quic_crypto(&sni, None, None).unwrap();
+            let mut srv_transport = quinn::TransportConfig::default();
+            srv_transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(16));
+            srv_transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
+            srv_transport.stream_receive_window(quinn::VarInt::from_u32(4096));
+            srv_transport.receive_window(quinn::VarInt::from_u32(1024 * 1024));
+            srv_transport.datagram_receive_buffer_size(Some(256 * 1024));
+            let server_cfg = build_server_config(server_crypto, Arc::new(srv_transport));
+            let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let server_addr = server_ep.local_addr().unwrap();
+
+            let auth_secret = derive_auth_secret_key("dgram-bypass-mesh", "dgram-bypass-secret");
+            let server_accept = tokio::spawn(async move {
+                let incoming = server_ep.accept().await.unwrap();
+                let conn = incoming.await.unwrap();
+                let (send0, recv0, ctrl_send, _) =
+                    tls::server_authenticate_connection(&conn, &auth_secret, 0)
+                        .await
+                        .unwrap();
+                (server_ep, conn, send0, recv0, ctrl_send)
+            });
+
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let client_transport = build_hy2_transport_config_with_tier(
+                false,
+                None,
+                StealthMode::H3,
+                QuicHy2Profile::JitterBbr,
+                MemoryTier::Compact,
+            );
+            let client_cfg = build_client_config(client_crypto, client_transport);
+            let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client_ep.set_default_client_config(client_cfg);
+            let c_conn = client_ep
+                .connect(server_addr, &derive_auto_sni("dgram-bypass-mesh", None))
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut c_send0, mut c_recv0) = c_conn.open_bi().await.unwrap();
+            let (c_ctrl_send, _) =
+                client_authenticate_stream0(&c_conn, &mut c_send0, &mut c_recv0, &auth_secret, 0)
+                    .await
+                    .unwrap();
+            let client_tunnel = build_quic_hy2_tunnel_with_tier(
+                c_conn,
+                client_ep,
+                c_send0,
+                c_recv0,
+                c_ctrl_send,
+                Arc::new(AtomicUsize::new(0)),
+                QuicHy2Profile::JitterBbr,
+                None,
+                TunnelInfo {
+                    tunnel_type: QUIC_HY2_SCHEME.to_owned(),
+                    local_addr: None,
+                    remote_addr: None,
+                    resolved_remote_addr: None,
+                },
+                MemoryTier::Compact,
+            );
+            let mut bypass = client_tunnel
+                .datagram_bypass_sink()
+                .expect("quic-hy2 tunnel must expose DatagramBypassSink");
+            let (_c_rx, mut c_tx) = client_tunnel.split();
+
+            let (_server_ep, s_conn, _s_send0, _s_recv0, _s_ctrl_send) =
+                server_accept.await.unwrap();
+
+            // Saturate a HybridShard (Compact FramedWriter cap = 32 KiB + 4 KiB stream_receive_window)
+            // without reading uni shards on the server until c_tx.poll_ready stalls.
+            let tcp_flow = FlowKey {
+                src: "192.0.2.10:42000".parse().unwrap(),
+                dst: "198.51.100.20:5201".parse().unwrap(),
+                protocol: 6,
+            };
+            let mut l4_mux_tcp = make_test_packet(b"l4-mux-tcp", PacketType::L4MuxTcp);
+            l4_mux_tcp.set_l4_mux_shard_key(Some(1));
+            assert!(!(bypass.can_bypass)(&l4_mux_tcp));
+
+            let mut tcp_count = 0usize;
+            let mut tcp_payload = vec![0x55u8; 1500];
+            for seq in 0..128usize {
+                tcp_payload[..8].copy_from_slice(&(seq as u64).to_be_bytes());
+                let mut pkt = make_test_packet(&tcp_payload, PacketType::Data);
+                pkt.set_flow_key(Some(tcp_flow));
+                assert!(!(bypass.can_bypass)(&pkt));
+                match tokio::time::timeout(
+                    Duration::from_millis(200),
+                    std::future::poll_fn(|cx| c_tx.as_mut().poll_ready(cx)),
+                )
+                .await
+                {
+                    Ok(res) => {
+                        res.unwrap();
+                        c_tx.as_mut().start_send(pkt).unwrap();
+                        tcp_count += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            assert!(
+                tcp_count > 0 && tcp_count < 128,
+                "expected HybridShard to backpressure primary sink, accepted {tcp_count} packets"
+            );
+
+            // Send a UDP Data packet + Ping heartbeat via DatagramBypassSink while c_tx is stalled.
+            let udp_flow = FlowKey {
+                src: "192.0.2.10:50000".parse().unwrap(),
+                dst: "198.51.100.20:9999".parse().unwrap(),
+                protocol: 17,
+            };
+            let mut udp_pkt = make_test_packet(b"udp-bypass-echo", PacketType::Data);
+            udp_pkt.set_flow_key(Some(udp_flow));
+            let ping_pkt = make_test_packet(b"ping-bypass", PacketType::Ping);
+            assert!((bypass.can_bypass)(&udp_pkt));
+            assert!((bypass.can_bypass)(&ping_pkt));
+
+            bypass.sink.send(udp_pkt).await.unwrap();
+            bypass.sink.send(ping_pkt).await.unwrap();
+            bypass.sink.flush().await.unwrap();
+
+            let mut dgram_payloads = Vec::new();
+            for _ in 0..2 {
+                let dgram = tokio::time::timeout(Duration::from_secs(2), s_conn.read_datagram())
+                    .await
+                    .expect(
+                        "UDP and Ping datagrams must bypass stalled TCP HybridShard immediately",
+                    )
+                    .unwrap();
+                let buf = dgram
+                    .try_into_mut()
+                    .unwrap_or_else(|b| BytesMut::from(b.as_ref()));
+                let pkt = ZCPacket::new_from_buf(buf, ZCPacketType::DummyTunnel);
+                dgram_payloads.push(pkt.payload().to_vec());
+            }
+            assert!(dgram_payloads.contains(&b"udp-bypass-echo".to_vec()));
+            assert!(dgram_payloads.contains(&b"ping-bypass".to_vec()));
+
+            // Now accept and drain the uni shard on the server and verify all TCP frames arrive.
+            let mut uni_recv = loop {
+                let recv = tokio::time::timeout(Duration::from_secs(2), s_conn.accept_uni())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let AcceptedUniHeader::Data(reader) = read_hybrid_uni_header(recv).await {
+                    break reader;
+                }
+            };
+            let mut tcp_seqs = Vec::with_capacity(tcp_count);
+            let drain_fut = async {
+                while tcp_seqs.len() < tcp_count {
+                    let pkt = tokio::time::timeout(Duration::from_secs(2), uni_recv.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    let seq = u64::from_be_bytes(pkt.payload()[..8].try_into().unwrap()) as usize;
+                    tcp_seqs.push(seq);
+                }
+                Ok::<(), TunnelError>(())
+            };
+            let flush_loop = async {
+                loop {
+                    std::future::poll_fn(|cx| c_tx.as_mut().poll_ready(cx)).await?;
+                    c_tx.flush().await?;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), TunnelError>(())
+            };
+            tokio::select! {
+                res = drain_fut => res.unwrap(),
+                res = flush_loop => unreachable!("flush_loop exited early: {res:?}"),
+            }
+            assert_eq!(tcp_seqs, (0..tcp_count).collect::<Vec<_>>());
+
+            bypass.sink.close().await.unwrap();
+            c_tx.close().await.unwrap();
         })
         .await
         .unwrap();

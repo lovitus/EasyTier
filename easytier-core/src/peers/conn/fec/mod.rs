@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 use crate::{
     foundation::{
         stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
-        time::Instant,
+        time::{Duration, Instant},
     },
     packet::{PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket},
     proto::{common::Flags, core_peer::peer::PeerConnFecStats},
@@ -39,6 +39,7 @@ const QUIC_FEATURE: &str = "udp-fec-quic";
 // This is a datagram limit, not a guarantee about the underlay path MTU.
 const MAX_SYMBOL_SIZE: usize =
     MAX_UDP_SESSION_DATAGRAM_SIZE - UDP_TUNNEL_HEADER_SIZE - wire::REPAIR_HEADER_SIZE;
+const DECODE_EXPIRE_INTERVAL: Duration = Duration::from_millis(5);
 const DELIVERY_WINDOW: usize = 1024;
 const EARLY_PACKET_LIMIT: usize = 32;
 
@@ -84,6 +85,7 @@ struct Rx {
     decoder: codec::Decoder,
     delivered: DeliveryWindow,
     early: VecDeque<(Instant, ZCPacket)>,
+    last_expire: Option<Instant>,
 }
 
 impl Rx {
@@ -92,7 +94,23 @@ impl Rx {
             decoder: codec::Decoder::new(MAX_SYMBOL_SIZE),
             delivered: DeliveryWindow::new(),
             early: VecDeque::new(),
+            last_expire: None,
         }
+    }
+
+    fn maybe_expire(&mut self, now: Instant) {
+        if self
+            .last_expire
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= DECODE_EXPIRE_INTERVAL)
+        {
+            self.decoder.expire(now);
+            self.last_expire = Some(now);
+        }
+    }
+
+    fn force_expire(&mut self, now: Instant) {
+        self.decoder.expire(now);
+        self.last_expire = Some(now);
     }
 }
 
@@ -217,6 +235,7 @@ impl PeerConnFec {
         };
         let state = self.state.lock();
         state.phase == Phase::Active
+            && packet.tunnel_payload().len() + 2 <= MAX_SYMBOL_SIZE
             && match header.packet_type {
                 kind if kind == PacketType::Data as u8 => true,
                 kind if kind == PacketType::KcpSrc as u8 || kind == PacketType::KcpDst as u8 => {
@@ -243,9 +262,7 @@ impl PeerConnFec {
         self.writer_wake.notify_one();
     }
 
-    fn deadline(&self) -> Option<Instant> {
-        let state = self.state.lock();
-        let rx = state.rx.as_ref()?;
+    fn rx_deadline(rx: &Rx) -> Option<Instant> {
         rx.decoder
             .deadline()
             .into_iter()
@@ -257,10 +274,15 @@ impl PeerConnFec {
             .min()
     }
 
+    fn deadline(&self) -> Option<Instant> {
+        let state = self.state.lock();
+        state.rx.as_ref().and_then(Self::rx_deadline)
+    }
+
     fn expire(&self, now: Instant) {
         let mut state = self.state.lock();
         if let Some(rx) = state.rx.as_mut() {
-            rx.decoder.expire(now);
+            rx.force_expire(now);
             while rx
                 .early
                 .front()
@@ -277,6 +299,7 @@ impl PeerConnFec {
             state.stats.invalid_packets += 1;
             return None;
         }
+        let prev_deadline = state.rx.as_ref().and_then(Self::rx_deadline);
         let result = match state.phase {
             Phase::Active => Self::decode(&mut state, packet, now),
             Phase::Waiting => {
@@ -294,14 +317,19 @@ impl PeerConnFec {
             }
             Phase::Disabled | Phase::Closed => None,
         };
+        let new_deadline = state.rx.as_ref().and_then(Self::rx_deadline);
+        let should_wake_writer = matches!((prev_deadline, new_deadline), (None, Some(_)))
+            || matches!((prev_deadline, new_deadline), (Some(prev), Some(new)) if new < prev);
         drop(state);
-        self.writer_wake.notify_one();
+        if should_wake_writer {
+            self.writer_wake.notify_one();
+        }
         result
     }
 
     fn decode(state: &mut State, packet: ZCPacket, now: Instant) -> Option<ZCPacket> {
         let rx = state.rx.as_mut()?;
-        rx.decoder.expire(now);
+        rx.maybe_expire(now);
         if wire::classify(&packet) == wire::FrameKind::Source {
             let Some((id, peer)) = wire::parse_source(&packet, MAX_SYMBOL_SIZE) else {
                 state.stats.invalid_packets += 1;
@@ -346,7 +374,7 @@ impl PeerConnFec {
         }
         loop {
             let rx = state.rx.as_mut()?;
-            rx.decoder.expire(now);
+            rx.maybe_expire(now);
             while let Some((id, peer, _)) = rx.decoder.take_recovered() {
                 let Some(packet) = wire::restore_peer(peer) else {
                     continue;
@@ -367,5 +395,31 @@ impl PeerConnFec {
                 return Some(packet);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::packet::{PEER_MANAGER_HEADER_SIZE, ZCPacket};
+
+    #[test]
+    fn fec_tx_protects_packets_above_local_mtu_up_to_max_symbol_size() {
+        let flags = Flags {
+            enable_udp_fec: true,
+            mtu: 1300,
+            ..Default::default()
+        };
+        let fec = PeerConnFec::new(&flags, None);
+        fec.set_remote_features(&[FEATURE.to_owned(), ENABLED_FEATURE.to_owned()]);
+
+        let mut forwarded = ZCPacket::new_with_payload(&vec![1u8; 1500]);
+        forwarded.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(fec.should_encode(&forwarded));
+
+        let mut too_large =
+            ZCPacket::new_with_payload(&vec![2u8; MAX_SYMBOL_SIZE - PEER_MANAGER_HEADER_SIZE]);
+        too_large.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(!fec.should_encode(&too_large));
     }
 }

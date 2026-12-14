@@ -566,6 +566,38 @@ impl ZCPacketType {
 const L4MUX_META_IS_DATA: u8 = 0b1000_0000;
 const L4MUX_META_HAS_SHARD: u8 = 0b0100_0000;
 const L4MUX_META_SHARD_MASK: u8 = 0b0011_1111;
+const AQM_FLAG_DROPPABLE: u8 = 0b0000_0001;
+
+#[derive(Clone, Copy)]
+struct CompactFlowKey {
+    src_ip: std::net::IpAddr,
+    dst_ip: std::net::IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    protocol: u8,
+}
+
+impl From<FlowKey> for CompactFlowKey {
+    fn from(value: FlowKey) -> Self {
+        Self {
+            src_ip: value.src.ip(),
+            dst_ip: value.dst.ip(),
+            src_port: value.src.port(),
+            dst_port: value.dst.port(),
+            protocol: value.protocol,
+        }
+    }
+}
+
+impl From<CompactFlowKey> for FlowKey {
+    fn from(value: CompactFlowKey) -> Self {
+        Self {
+            src: std::net::SocketAddr::new(value.src_ip, value.src_port),
+            dst: std::net::SocketAddr::new(value.dst_ip, value.dst_port),
+            protocol: value.protocol,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ZCPacket {
@@ -573,8 +605,12 @@ pub struct ZCPacket {
     packet_type: ZCPacketType,
     /// Compact non-serialized L4Mux metadata: bit7=is_data, bit6=has_shard, bits0..=5=shard_bucket.
     l4_mux_meta: u8,
+    /// Pre-encryption AQM scheduling flags (bit0=droppable); never serialized into a tunnel packet.
+    pub(crate) aqm_flags: u8,
     /// Local scheduling metadata; never serialized into a tunnel packet.
-    pub(crate) flow_key: Option<FlowKey>,
+    flow_key: Option<CompactFlowKey>,
+    /// Pre-encryption AQM flow hash; never serialized into a tunnel packet.
+    pub(crate) flow_hash: Option<std::num::NonZeroU32>,
     /// Remaining RPC fragments, kept together only until the connection writer.
     /// Box the Vec header so ordinary packets only carry one extra pointer.
     #[allow(clippy::box_collection)]
@@ -588,7 +624,9 @@ impl std::fmt::Debug for ZCPacket {
         f.debug_struct("ZCPacket")
             .field("inner", &self.inner)
             .field("packet_type", &self.packet_type)
-            .field("flow_key", &self.flow_key)
+            .field("flow_key", &self.flow_key())
+            .field("flow_hash", &self.flow_hash)
+            .field("aqm_droppable", &self.is_aqm_droppable())
             .field("l4_mux_shard_key", &self.l4_mux_shard_key())
             .field("l4_mux_is_data", &self.l4_mux_is_data())
             .field("batch", &self.batch)
@@ -599,11 +637,31 @@ impl std::fmt::Debug for ZCPacket {
 
 impl ZCPacket {
     pub fn flow_key(&self) -> Option<FlowKey> {
-        self.flow_key
+        self.flow_key.map(Into::into)
     }
 
     pub fn set_flow_key(&mut self, flow_key: Option<FlowKey>) {
-        self.flow_key = flow_key;
+        self.flow_key = flow_key.map(Into::into);
+    }
+
+    pub fn flow_hash(&self) -> Option<std::num::NonZeroU32> {
+        self.flow_hash
+    }
+
+    pub fn set_flow_hash(&mut self, flow_hash: Option<std::num::NonZeroU32>) {
+        self.flow_hash = flow_hash;
+    }
+
+    pub(crate) fn is_aqm_droppable(&self) -> bool {
+        (self.aqm_flags & AQM_FLAG_DROPPABLE) != 0
+    }
+
+    pub(crate) fn set_aqm_droppable(&mut self, droppable: bool) {
+        if droppable {
+            self.aqm_flags |= AQM_FLAG_DROPPABLE;
+        } else {
+            self.aqm_flags &= !AQM_FLAG_DROPPABLE;
+        }
     }
 
     pub fn l4_mux_shard_key(&self) -> Option<u32> {
@@ -714,7 +772,9 @@ impl ZCPacket {
             inner: BytesMut::new(),
             packet_type: ZCPacketType::NIC,
             l4_mux_meta: 0,
+            aqm_flags: 0,
             flow_key: None,
+            flow_hash: None,
             batch: None,
             peer_session: None,
         }
@@ -725,7 +785,9 @@ impl ZCPacket {
             inner: buf,
             packet_type,
             l4_mux_meta: 0,
+            aqm_flags: 0,
             flow_key: None,
+            flow_hash: None,
             batch: None,
             peer_session: None,
         }
@@ -776,7 +838,9 @@ impl ZCPacket {
 
         ret.fill_peer_manager_hdr(0, 0, PacketType::ForeignNetworkPacket as u8);
         ret.flow_key = foreign_zc_packet.flow_key;
+        ret.flow_hash = foreign_zc_packet.flow_hash;
         ret.l4_mux_meta = foreign_zc_packet.l4_mux_meta;
+        ret.aqm_flags = foreign_zc_packet.aqm_flags;
         ret.batch = foreign_zc_packet.batch.as_ref().map(|rest| {
             Box::new(
                 rest.iter()
@@ -963,7 +1027,9 @@ impl ZCPacket {
             buf.extend_from_slice(tunnel_payload);
             let mut packet = Self::new_from_buf(buf, target_packet_type);
             packet.flow_key = self.flow_key;
+            packet.flow_hash = self.flow_hash;
             packet.l4_mux_meta = self.l4_mux_meta;
+            packet.aqm_flags = self.aqm_flags;
             packet.batch = self.batch.take();
             packet.peer_session = self.peer_session.take();
             return packet;
@@ -1044,7 +1110,9 @@ impl ZCPacket {
             ZCPacketType::DummyTunnel,
         );
         packet.flow_key = self.flow_key;
+        packet.flow_hash = self.flow_hash;
         packet.l4_mux_meta = self.l4_mux_meta;
+        packet.aqm_flags = self.aqm_flags;
         packet.batch = batch.map(|rest| {
             Box::new(
                 (*rest)
@@ -1251,6 +1319,13 @@ mod tests {
         assert!(!pkt.is_lossy());
         assert_eq!(pkt.l4_mux_shard_key(), None);
         assert!(!pkt.l4_mux_is_data());
+        assert_eq!(pkt.flow_hash(), None);
+        assert!(!pkt.is_aqm_droppable());
+        let hash = std::num::NonZeroU32::new(0x1234_5678).unwrap();
+        pkt.set_flow_hash(Some(hash));
+        pkt.set_aqm_droppable(true);
+        assert_eq!(pkt.flow_hash(), Some(hash));
+        assert!(pkt.is_aqm_droppable());
 
         for key in [0u32, 1, 2, 63] {
             pkt.set_l4_mux_shard_key(Some(key));
@@ -1264,6 +1339,15 @@ mod tests {
         let converted = pkt.convert_type(ZCPacketType::WG);
         assert_eq!(converted.l4_mux_shard_key(), Some(1));
         assert!(converted.l4_mux_is_data());
+        assert_eq!(converted.flow_hash(), Some(hash));
+        assert!(converted.is_aqm_droppable());
+
+        let foreign = ZCPacket::new_for_foreign_network(&"foreign".to_owned(), 2, &converted);
+        assert_eq!(foreign.flow_hash(), Some(hash));
+        assert!(foreign.is_aqm_droppable());
+        let unwrapped = foreign.foreign_network_packet();
+        assert_eq!(unwrapped.flow_hash(), Some(hash));
+        assert!(unwrapped.is_aqm_droppable());
 
         let mut converted = converted;
         converted.set_l4_mux_shard_key(None);

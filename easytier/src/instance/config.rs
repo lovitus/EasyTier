@@ -9,7 +9,7 @@ use crate::{
     tunnel::supported_endpoint_schemes,
 };
 use easytier_core::{
-    config::peers::HostRoutingPolicy,
+    config::{MemoryTier, peers::HostRoutingPolicy},
     instance::{CoreConnectivityMode, CoreInstanceHostConfig},
     peers::credential_manager::CredentialStorage,
 };
@@ -70,9 +70,11 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
         connectivity: CoreConnectivityMode::Full,
         easytier_version: EASYTIER_VERSION.to_owned(),
         endpoint_protocols: supported_endpoint_schemes(),
+        memory_tier: crate::common::memory_tier::host_memory_tier(),
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn compact_runtime_core_host_config() -> CoreInstanceHostConfig {
     let mut config = runtime_core_host_config();
     config.force_exit_node = false;
@@ -89,6 +91,7 @@ pub(crate) fn compact_runtime_core_host_config() -> CoreInstanceHostConfig {
     config.tcp_hole_punching_enabled = false;
     config.l4_mux_enabled = false;
     config.ignore_unsupported_config = true;
+    config.memory_tier = MemoryTier::Compact;
     let mut protocols = Vec::new();
     if cfg!(feature = "quic") {
         protocols.push("quic-hy2".to_owned());

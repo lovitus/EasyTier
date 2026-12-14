@@ -1,7 +1,8 @@
 //! Host-listener adapter that translates SOCKS5 sessions into data-plane calls.
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -9,14 +10,20 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::{
+    sync::{Mutex, Notify},
+    task::JoinSet,
+};
 
 use crate::{
     config::{gateway::Socks5AuthConfig, runtime::CoreRuntimeConfigStore},
     foundation::task::reap_joinset_background,
-    gateway::dataplane::{
-        DataPlaneConsumerLease, DataPlaneError, DataPlaneErrorKind, DataPlaneRuntime,
-        DataPlaneTcpConnectOptions, DataPlaneTcpStream, DataPlaneUdpSocket,
+    gateway::{
+        dataplane::{
+            DataPlaneError, DataPlaneErrorKind, DataPlaneRuntime, DataPlaneTcpConnectOptions,
+            DataPlaneTcpStream, DataPlaneUdpSocket,
+        },
+        l4_mux::L4MuxUdpSocketHandle,
     },
     host::dns::DnsResolver,
     process_runtime::{ProtectedTcpPortLease, ProtectedTcpPortRegistry},
@@ -38,32 +45,126 @@ use super::{
     resolve_udp_reply_ip,
 };
 
-#[async_trait::async_trait]
-impl Socks5OverlayUdpSocket for DataPlaneUdpSocket {
-    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
-        Self::send_to(self, buf, addr).await
+struct LazyOverlayUdpSocket<H>
+where
+    H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
+{
+    data_plane: Arc<DataPlaneRuntime<H>>,
+    l4_mux: L4MuxUdpSocketHandle,
+    fallback: Mutex<Option<Arc<DataPlaneUdpSocket>>>,
+    fallback_bound: Notify,
+}
+
+impl<H> LazyOverlayUdpSocket<H>
+where
+    H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
+{
+    fn new(data_plane: Arc<DataPlaneRuntime<H>>) -> Self {
+        let l4_mux = data_plane
+            .l4_mux
+            .bind_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        Self {
+            data_plane,
+            l4_mux,
+            fallback: Mutex::new(None),
+            fallback_bound: Notify::new(),
+        }
     }
 
-    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        Self::recv_from(self, buf).await
+    async fn get_or_bind_fallback(&self) -> io::Result<Arc<DataPlaneUdpSocket>> {
+        let mut guard = self.fallback.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
+        let sock = Arc::new(
+            self.data_plane
+                .data_plane_udp_bind(0, Duration::from_secs(5))
+                .await
+                .map_err(DataPlaneError::into_io_error)?,
+        );
+        *guard = Some(sock.clone());
+        self.fallback_bound.notify_waiters();
+        Ok(sock)
     }
 }
 
 #[async_trait::async_trait]
-impl<H> Socks5OverlayUdpRouter for DataPlaneRuntime<H>
+impl<H> Socks5OverlayUdpSocket for LazyOverlayUdpSocket<H>
+where
+    H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
+{
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        if let Some(len) = self.l4_mux.try_send_to(buf, addr).await? {
+            return Ok(len);
+        }
+        let fallback = self.get_or_bind_fallback().await?;
+        fallback.send_to(buf, addr).await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            let notified = self.fallback_bound.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+
+            let fallback = self.fallback.lock().await.clone();
+            if let Some(fallback) = fallback {
+                return tokio::select! {
+                    biased;
+                    res = self.l4_mux.recv() => match res {
+                        Some((payload, addr)) => {
+                            let copy_len = payload.len().min(buf.len());
+                            buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+                            Ok((copy_len, addr))
+                        }
+                        None => fallback.recv_from(buf).await,
+                    },
+                    res = fallback.recv_from(buf) => res,
+                };
+            }
+
+            tokio::select! {
+                biased;
+                res = self.l4_mux.recv() => match res {
+                    Some((payload, addr)) => {
+                        let copy_len = payload.len().min(buf.len());
+                        buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+                        return Ok((copy_len, addr));
+                    }
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "L4Mux UDP channel closed",
+                        ));
+                    }
+                },
+                _ = &mut notified => {}
+            }
+        }
+    }
+}
+
+struct DataPlaneOverlayUdpRouter<H>(Arc<DataPlaneRuntime<H>>)
+where
+    H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory;
+
+#[async_trait::async_trait]
+impl<H> Socks5OverlayUdpRouter for DataPlaneOverlayUdpRouter<H>
 where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
 {
     async fn has_overlay_route(&self, dst_ip: IpAddr) -> bool {
-        self.has_overlay_udp_route(dst_ip).await
+        self.0.has_overlay_udp_route(dst_ip).await
     }
 
     async fn bind_overlay_udp(&self) -> anyhow::Result<Arc<dyn Socks5OverlayUdpSocket>> {
-        let sock = self
-            .data_plane_udp_bind(0, Duration::from_secs(5))
-            .await
-            .map_err(anyhow::Error::new)?;
-        Ok(Arc::new(sock))
+        if !self.0.runtime_started.load(Ordering::Acquire) {
+            return Err(anyhow::Error::new(DataPlaneError::new(
+                DataPlaneErrorKind::InstanceStopped,
+                "data-plane runtime is not running",
+            )));
+        }
+        Ok(Arc::new(LazyOverlayUdpSocket::new(self.0.clone())))
     }
 }
 
@@ -182,7 +283,6 @@ where
     protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
     socket_context: SocketContext,
     command_runtime: Arc<HostSocks5ServerRuntime<H>>,
-    consumer_lease: Mutex<Option<DataPlaneConsumerLease>>,
     protected_port_lease: Mutex<Option<ProtectedTcpPortLease>>,
     tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
 }
@@ -201,7 +301,7 @@ where
     ) -> Arc<Self> {
         let command_runtime = Arc::new(
             HostSocks5ServerRuntime::new(host.clone(), dns, socket_context.clone())
-                .with_overlay_router(data_plane.clone()),
+                .with_overlay_router(Arc::new(DataPlaneOverlayUdpRouter(data_plane.clone()))),
         );
         Arc::new(Self {
             operation: Mutex::new(()),
@@ -212,7 +312,6 @@ where
             protected_tcp_ports,
             socket_context,
             command_runtime,
-            consumer_lease: Mutex::new(None),
             protected_port_lease: Mutex::new(None),
             tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
         })
@@ -223,6 +322,12 @@ where
         let Some(bind_addr) = gateway_cfg.socks5_bind else {
             return Ok(());
         };
+        if !self.data_plane.runtime_started.load(Ordering::Acquire) {
+            return Err(anyhow::Error::new(DataPlaneError::new(
+                DataPlaneErrorKind::InstanceStopped,
+                "data-plane runtime is not running",
+            )));
+        }
         let socks5_auth = gateway_cfg.socks5_auth;
         let options = TcpListenOptions::socks5(bind_addr);
         let bind = options
@@ -236,7 +341,6 @@ where
             .unwrap_or_else(|_| bind_addr.port());
         let protected_lease = should_protect_socks5_bind_addr(bind_addr)
             .then(|| self.protected_tcp_ports.protect(actual_port));
-        let consumer_lease = self.data_plane.acquire_consumer_lease()?;
 
         self.tasks.lock().unwrap().spawn(reap_joinset_background(
             Arc::downgrade(&self.tasks),
@@ -266,7 +370,6 @@ where
         if let Some(lease) = protected_lease {
             self.protected_port_lease.lock().await.replace(lease);
         }
-        self.consumer_lease.lock().await.replace(consumer_lease);
         Ok(())
     }
 
@@ -286,7 +389,6 @@ where
     async fn stop_inner(&self) {
         self.started.store(false, Ordering::Release);
         self.protected_port_lease.lock().await.take();
-        self.consumer_lease.lock().await.take();
         let mut tasks = {
             let mut tasks = self.tasks.lock().unwrap();
             std::mem::replace(&mut *tasks, JoinSet::new())

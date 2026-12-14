@@ -12,10 +12,9 @@ use tokio_util::sync::{PollSendError, PollSender};
 
 use super::device::{AsyncDevice, Packet};
 
-#[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
-pub const DEFAULT_CHANNEL_CAPACITY: usize = 4096;
-#[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
-pub const DEFAULT_CHANNEL_CAPACITY: usize = 2048;
+#[allow(dead_code)]
+pub const DEFAULT_CHANNEL_CAPACITY: usize =
+    crate::config::memory_tier::dataplane_channel_cap(crate::config::MemoryTier::default_const());
 
 /// A device that send and receive packets using a channel.
 pub struct ChannelDevice {
@@ -36,6 +35,7 @@ impl ChannelDevice {
     /// Make a new `ChannelDevice` with the default bounded channel capacity.
     ///
     /// The `caps` is used to determine the device capabilities. `DeviceCapabilities::max_transmission_unit` must be set.
+    #[allow(dead_code)]
     pub fn new(caps: DeviceCapabilities) -> ChannelDeviceNewRet {
         Self::new_with_capacity(caps, DEFAULT_CHANNEL_CAPACITY)
     }

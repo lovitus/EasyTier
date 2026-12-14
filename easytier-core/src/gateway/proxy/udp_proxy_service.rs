@@ -4,10 +4,12 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use atomic_shim::AtomicU64;
 use bytes::Bytes;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinSet;
 
+use crate::config::{MemoryTier, memory_tier::udp_proxy_response_channel_cap};
 use crate::packet::ZCPacket;
 use crate::peers::peer_manager::{PeerManagerCore, PipelineRegistrationGuard};
 use crate::peers::{PeerPacketFilter, PeerPacketFilterResult};
@@ -22,29 +24,53 @@ pub struct UdpProxyService<R: UdpProxyRuntime + 'static> {
     engine: Arc<UdpProxyEngine>,
     response_tx: Sender<ZCPacket>,
     response_rx: std::sync::Mutex<Option<Receiver<ZCPacket>>>,
+    response_dropped: AtomicU64,
     pipeline_guard: std::sync::Mutex<Option<PipelineRegistrationGuard>>,
     tasks: std::sync::Mutex<JoinSet<()>>,
     started: AtomicBool,
 }
 
 impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
+    #[allow(dead_code)]
     pub fn new(
         peer_manager: Arc<PeerManagerCore>,
         runtime: Arc<R>,
         cidr_table: Arc<ProxyCidrTable>,
         fragment_timeout: Duration,
     ) -> Arc<Self> {
-        let (response_tx, response_rx) = mpsc::channel(1024);
+        Self::new_with_tier(
+            peer_manager,
+            runtime,
+            cidr_table,
+            fragment_timeout,
+            MemoryTier::default(),
+        )
+    }
+
+    pub fn new_with_tier(
+        peer_manager: Arc<PeerManagerCore>,
+        runtime: Arc<R>,
+        cidr_table: Arc<ProxyCidrTable>,
+        fragment_timeout: Duration,
+        tier: MemoryTier,
+    ) -> Arc<Self> {
+        let (response_tx, response_rx) = mpsc::channel(udp_proxy_response_channel_cap(tier));
         Arc::new(Self {
             peer_manager,
             runtime,
             engine: Arc::new(UdpProxyEngine::new(cidr_table, fragment_timeout)),
             response_tx,
             response_rx: std::sync::Mutex::new(Some(response_rx)),
+            response_dropped: AtomicU64::new(0),
             pipeline_guard: std::sync::Mutex::new(None),
             tasks: std::sync::Mutex::new(JoinSet::new()),
             started: AtomicBool::new(false),
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn response_dropped_packets(&self) -> u64 {
+        self.response_dropped.load(Ordering::Relaxed)
     }
 
     pub async fn start(self: &Arc<Self>) {
@@ -199,7 +225,10 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyResponseSink for UdpProxyService<R> {
             let dst_peer_id: crate::config::PeerId = hdr.to_peer_id.into();
             tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response queued");
             if let Err(err) = self.response_tx.try_send(packet) {
-                tracing::error!(?err, ?dst_peer_id, "queue udp proxy response failed");
+                let drops = self.response_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if drops == 1 || drops.is_power_of_two() {
+                    tracing::warn!(?err, ?dst_peer_id, drops, "queue udp proxy response failed");
+                }
             }
         }
     }

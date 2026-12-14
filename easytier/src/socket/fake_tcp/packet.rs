@@ -122,7 +122,11 @@ pub fn build_tcp_packet(
             v4.set_hop_limit(64);
             v4.set_src_addr(*local.ip());
             v4.set_dst_addr(*remote.ip());
-            v4.set_total_len(total_len.try_into().unwrap());
+            v4.set_total_len(
+                total_len
+                    .try_into()
+                    .expect("FakeTCP IPv4 packet length exceeds u16::MAX"),
+            );
             v4.set_dont_frag(true);
 
             tcp.fill_checksum(
@@ -134,7 +138,11 @@ pub fn build_tcp_packet(
         (SocketAddr::V6(local), SocketAddr::V6(remote)) => {
             let mut v6 = Ipv6Packet::new_unchecked(&mut ip_buf);
             v6.set_version(6);
-            v6.set_payload_len(tcp_total_len.try_into().unwrap());
+            v6.set_payload_len(
+                tcp_total_len
+                    .try_into()
+                    .expect("FakeTCP IPv6 payload length exceeds u16::MAX"),
+            );
             v6.set_next_header(IpProtocol::Tcp);
             v6.set_hop_limit(64);
             v6.set_src_addr(*local.ip());

@@ -7,6 +7,7 @@ mod zstd;
 
 type Error = anyhow::Error;
 
+#[allow(dead_code)]
 #[async_trait::async_trait]
 pub trait Compressor {
     async fn compress(
@@ -30,7 +31,7 @@ impl DefaultCompressor {
         DefaultCompressor {}
     }
 
-    pub async fn compress_raw(
+    pub fn compress_raw_sync(
         &self,
         data: &[u8],
         compress_algo: CompressorAlgo,
@@ -42,7 +43,7 @@ impl DefaultCompressor {
         }
     }
 
-    pub async fn decompress_raw(
+    pub fn decompress_raw_sync(
         &self,
         data: &[u8],
         compress_algo: CompressorAlgo,
@@ -53,11 +54,25 @@ impl DefaultCompressor {
             CompressorAlgo::None => Ok(data.to_vec()),
         }
     }
-}
 
-#[async_trait::async_trait]
-impl Compressor for DefaultCompressor {
-    async fn compress(
+    pub async fn compress_raw(
+        &self,
+        data: &[u8],
+        compress_algo: CompressorAlgo,
+    ) -> Result<Vec<u8>, Error> {
+        self.compress_raw_sync(data, compress_algo)
+    }
+
+    pub async fn decompress_raw(
+        &self,
+        data: &[u8],
+        compress_algo: CompressorAlgo,
+    ) -> Result<Vec<u8>, Error> {
+        self.decompress_raw_sync(data, compress_algo)
+    }
+
+    #[inline]
+    pub fn compress_sync(
         &self,
         zc_packet: &mut ZCPacket,
         compress_algo: CompressorAlgo,
@@ -72,9 +87,7 @@ impl Compressor for DefaultCompressor {
         }
 
         let tail = CompressorTail::new(compress_algo);
-        let buf = self
-            .compress_raw(zc_packet.payload(), compress_algo)
-            .await?;
+        let buf = self.compress_raw_sync(zc_packet.payload(), compress_algo)?;
 
         if buf.len() + COMPRESSOR_TAIL_SIZE > pm_header.len.get() as usize {
             // Compressed data is larger than original data, don't compress
@@ -94,7 +107,8 @@ impl Compressor for DefaultCompressor {
         Ok(())
     }
 
-    async fn decompress(&self, zc_packet: &mut ZCPacket) -> Result<(), Error> {
+    #[inline]
+    pub fn decompress_sync(&self, zc_packet: &mut ZCPacket) -> Result<(), Error> {
         let pm_header = zc_packet.peer_manager_header().unwrap();
         if !pm_header.is_compressed() {
             return Ok(());
@@ -115,9 +129,7 @@ impl Compressor for DefaultCompressor {
             .get_algo()
             .ok_or(anyhow::anyhow!("Unknown algo: {:?}", tail))?;
 
-        let buf = self
-            .decompress_raw(&zc_packet.payload()[..text_len], algo)
-            .await?;
+        let buf = self.decompress_raw_sync(&zc_packet.payload()[..text_len], algo)?;
 
         if buf.len() != pm_header.len.get() as usize {
             anyhow::bail!(
@@ -137,6 +149,21 @@ impl Compressor for DefaultCompressor {
         zc_packet.mut_inner().extend_from_slice(&buf);
 
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Compressor for DefaultCompressor {
+    async fn compress(
+        &self,
+        zc_packet: &mut ZCPacket,
+        compress_algo: CompressorAlgo,
+    ) -> Result<(), Error> {
+        self.compress_sync(zc_packet, compress_algo)
+    }
+
+    async fn decompress(&self, zc_packet: &mut ZCPacket) -> Result<(), Error> {
+        self.decompress_sync(zc_packet)
     }
 }
 

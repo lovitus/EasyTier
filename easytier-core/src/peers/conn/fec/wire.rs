@@ -59,6 +59,7 @@ pub(super) fn eligible_peer(peer: &[u8]) -> bool {
         .contains(&peer[KIND_OFFSET])
 }
 
+#[cfg(test)]
 fn wrap(data: &[u8]) -> ZCPacket {
     let mut bytes = BytesMut::with_capacity(UDP_TUNNEL_HEADER_SIZE + data.len());
     bytes.resize(UDP_TUNNEL_HEADER_SIZE, 0);
@@ -68,21 +69,24 @@ fn wrap(data: &[u8]) -> ZCPacket {
 
 pub(super) fn wrap_source(id: u64, source: &ZCPacket) -> ZCPacket {
     let peer = source.tunnel_payload();
-    let mut data = Vec::with_capacity(SOURCE_HEADER_SIZE + peer.len());
-    data.extend_from_slice(&id.to_le_bytes());
-    data.push(SOURCE);
-    data.extend_from_slice(peer);
-    wrap(&data)
+    let mut bytes =
+        BytesMut::with_capacity(UDP_TUNNEL_HEADER_SIZE + SOURCE_HEADER_SIZE + peer.len());
+    bytes.resize(UDP_TUNNEL_HEADER_SIZE, 0);
+    bytes.extend_from_slice(&id.to_le_bytes());
+    bytes.extend_from_slice(&[SOURCE]);
+    bytes.extend_from_slice(peer);
+    ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
 }
 
 pub(super) fn wrap_repair(first: u64, count: usize, repair: u32, symbol: &[u8]) -> ZCPacket {
-    let mut data = Vec::with_capacity(REPAIR_HEADER_SIZE + symbol.len());
-    data.extend_from_slice(&first.to_le_bytes());
-    data.push(REPAIR | count as u8);
-    data.push(0);
-    data.extend_from_slice(&repair.to_le_bytes());
-    data.extend_from_slice(symbol);
-    wrap(&data)
+    let mut bytes =
+        BytesMut::with_capacity(UDP_TUNNEL_HEADER_SIZE + REPAIR_HEADER_SIZE + symbol.len());
+    bytes.resize(UDP_TUNNEL_HEADER_SIZE, 0);
+    bytes.extend_from_slice(&first.to_le_bytes());
+    bytes.extend_from_slice(&[REPAIR | count as u8, 0]);
+    bytes.extend_from_slice(&repair.to_le_bytes());
+    bytes.extend_from_slice(symbol);
+    ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
 }
 
 pub(super) fn parse_source(packet: &ZCPacket, max_symbol_len: usize) -> Option<(u64, &[u8])> {

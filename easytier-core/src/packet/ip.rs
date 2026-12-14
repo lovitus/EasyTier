@@ -192,3 +192,15 @@ pub(crate) fn parse_transport_ports(
         Some(u16::from_be_bytes([payload[2], payload[3]])),
     ))
 }
+
+pub(crate) fn parse_icmp_echo_id(protocol: u8, payload: &[u8]) -> Option<u16> {
+    if payload.len() < 8 {
+        return None;
+    }
+    let is_echo = match protocol {
+        IP_PROTO_ICMP => matches!(payload[0], 8 | 0),
+        IP_PROTO_ICMPV6 => matches!(payload[0], 128 | 129),
+        _ => false,
+    };
+    is_echo.then(|| u16::from_be_bytes([payload[4], payload[5]]))
+}

@@ -7,7 +7,7 @@
 //! on top of them, and the packet encryption primitives (`encrypt`,
 //! `secure_datagram`) shared by tunnels and peer sessions.
 
-use std::{fmt::Debug, pin::Pin};
+use std::{fmt::Debug, pin::Pin, sync::Arc};
 
 use futures::{Sink, Stream};
 
@@ -85,10 +85,21 @@ impl<T> ZCPacketSink for T where T: Sink<SinkItem, Error = SinkError> + Send {}
 
 pub type SplitTunnel = (Pin<Box<dyn ZCPacketStream>>, Pin<Box<dyn ZCPacketSink>>);
 
+pub struct DatagramBypassSink {
+    pub sink: Pin<Box<dyn ZCPacketSink>>,
+    pub can_bypass: Arc<dyn Fn(&ZCPacket) -> bool + Send + Sync>,
+}
+
 #[auto_impl::auto_impl(Box, Arc)]
 pub trait Tunnel: Send {
     fn split(&self) -> SplitTunnel;
     fn info(&self) -> Option<TunnelInfo>;
+    fn control_flush_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+    fn datagram_bypass_sink(&self) -> Option<DatagramBypassSink> {
+        None
+    }
 }
 
 impl std::fmt::Debug for dyn Tunnel {

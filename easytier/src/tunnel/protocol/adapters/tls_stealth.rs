@@ -569,6 +569,11 @@ mod tests {
             .open(key_file.path())
             .and_then(|f| f.set_modified(bumped));
 
+        tokio::time::sleep(
+            crate::tunnel::stealth_tls::PEM_STAT_POLL_INTERVAL + Duration::from_millis(50),
+        )
+        .await;
+
         assert_eq!(
             fetch_leaf_der(&listener, addr, server_adapter, url).await,
             der_v2

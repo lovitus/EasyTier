@@ -10,9 +10,16 @@ test-threads = 32
 [test-groups.subnet-proxy]
 max-threads = 8
 
+[test-groups.high-bdp]
+max-threads = 4
+
 [[profile.default.overrides]]
 filter = 'test(tests::three_node::subnet_proxy_three_node_test)'
 test-group = 'subnet-proxy'
+
+[[profile.default.overrides]]
+filter = 'test(tests::high_bdp_netns::high_bdp_150ms_) | test(tests::high_bdp_netns::no_tun_) | test(tests::high_bdp_netns::multi_peer_)'
+test-group = 'high-bdp'
 
 # These tests modify or inspect host-wide interfaces, routes, or BPF state.
 # They must exclude all other tests, including the isolated network fixtures.
@@ -26,6 +33,6 @@ priority = 100
 # These assertions require a reply within 100 ms, on the first ping, or a
 # minimum measured throughput. Competing tests can delay packet processing.
 [[profile.default.overrides]]
-filter = 'test(tests::three_node::p2p_only_test) | test(tests::three_node::relay_peer_e2e_encryption) | test(tests::three_node::whitelist_test) | test(relay_bps_limit_test) | test(instance_recv_bps_limit_test) | test(hybrid_stream_and_l4_mux_recover_promptly_under_sub_64_packet_loss)'
+filter = 'test(tests::three_node::p2p_only_test) | test(tests::three_node::relay_peer_e2e_encryption) | test(tests::three_node::whitelist_test) | test(relay_bps_limit_test) | test(instance_recv_bps_limit_test) | test(hybrid_stream_and_l4_mux_recover_promptly_under_sub_64_packet_loss) | test(tests::high_bdp_netns::netns_20mbps_150ms_loaded_latency_bounded)'
 threads-required = 'num-test-threads'
 priority = 100

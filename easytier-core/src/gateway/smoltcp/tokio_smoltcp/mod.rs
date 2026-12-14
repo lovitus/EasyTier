@@ -20,7 +20,7 @@ use smoltcp::{
     wire::{IpAddress, IpCidr},
 };
 pub use socket::{TcpListener, TcpStream, UdpSocket};
-pub use socket_allocator::{BufferSize, DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE};
+pub use socket_allocator::BufferSize;
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 

@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::{
     collections::BTreeSet,
     io,
@@ -14,13 +16,14 @@ use crate::common::{
     netns::NetNS,
 };
 
+#[cfg(target_os = "windows")]
+use easytier_core::tunnel::framed::FramedWriter;
 use easytier_core::{
     host::packet::{HostPacket, HostPacketReceiver},
     instance::CorePacketPlane,
     packet::{TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
     tunnel::{
-        StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
-        framed::{FramedWriter, ZCPacketToBytes, reserve_buf},
+        StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream, framed::ZCPacketToBytes,
         wrapper::TunnelWrapper,
     },
 };
@@ -28,17 +31,27 @@ use easytier_core::{
 use byteorder::WriteBytesExt as _;
 use bytes::{Buf, BufMut, BytesMut};
 use cidr::{Ipv4Inet, Ipv6Inet};
-use futures::{SinkExt, Stream, StreamExt, lock::BiLock, ready};
+#[cfg(unix)]
+use futures::Sink;
+#[cfg(target_os = "windows")]
+use futures::lock::BiLock;
+use futures::{SinkExt, Stream, StreamExt, ready};
+#[cfg(target_os = "windows")]
 use pin_project_lite::pin_project;
+#[cfg(unix)]
+use tokio::io::unix::AsyncFd;
+#[cfg(target_os = "windows")]
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Mutex, Notify},
     task::JoinSet,
 };
 use tokio_util::bytes::Bytes;
 #[cfg(target_os = "windows")]
 use tokio_util::task::AbortOnDropHandle;
-use tun::{AbstractDevice, AsyncDevice, Configuration, Layer};
+#[cfg(target_os = "windows")]
+use tun::AsyncDevice;
+use tun::{AbstractDevice, Configuration, Layer};
 use zerocopy::{NativeEndian, NetworkEndian};
 
 #[cfg(target_os = "windows")]
@@ -111,18 +124,125 @@ pub(crate) fn ensure_tun_device_node_sync() {
     );
 }
 
+const DEFAULT_TUN_MAX_READ_LEN: usize = 4096;
+const TUN_READ_ALLOC_STEP: usize = 16 * 1024;
+#[cfg(unix)]
+const UNIX_TUN_SINK_BUFFER_CAP: usize = 64;
+const PEERS_TO_NIC_BATCH_LIMIT: usize = 64;
+
+fn max_tun_read_len_for_mtu(mtu: u32) -> usize {
+    (mtu as usize).max(DEFAULT_TUN_MAX_READ_LEN)
+}
+
+fn prepare_tun_read_buf(
+    cur_buf: &mut BytesMut,
+    payload_offset: usize,
+    max_read_len: usize,
+) -> usize {
+    if cur_buf.is_empty() {
+        let required = payload_offset + max_read_len + TAIL_RESERVED_SIZE;
+        let spare = cur_buf.capacity().saturating_sub(cur_buf.len());
+        if spare < required {
+            cur_buf.reserve(required.max(TUN_READ_ALLOC_STEP));
+        }
+        cur_buf.resize(payload_offset, 0);
+    } else {
+        let required_spare = max_read_len + TAIL_RESERVED_SIZE;
+        let spare = cur_buf.capacity().saturating_sub(cur_buf.len());
+        if spare < required_spare {
+            cur_buf.reserve(required_spare.max(TUN_READ_ALLOC_STEP));
+        }
+    }
+    cur_buf
+        .chunk_mut()
+        .len()
+        .saturating_sub(TAIL_RESERVED_SIZE)
+        .min(max_read_len)
+}
+
+#[cfg(unix)]
+pub struct TunStream {
+    dev: Arc<AsyncFd<tun::platform::Device>>,
+    cur_buf: BytesMut,
+    payload_offset: usize,
+    max_read_len: usize,
+}
+
+#[cfg(unix)]
+impl TunStream {
+    pub fn new_unix(
+        dev: Arc<AsyncFd<tun::platform::Device>>,
+        has_packet_info: bool,
+        max_read_len: usize,
+    ) -> Self {
+        let mut payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        if has_packet_info {
+            payload_offset -= 4;
+        }
+        Self {
+            dev,
+            cur_buf: BytesMut::new(),
+            payload_offset,
+            max_read_len: max_read_len.max(DEFAULT_TUN_MAX_READ_LEN),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Stream for TunStream {
+    type Item = StreamItem;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
+        let this = self.get_mut();
+        loop {
+            let mut guard = match ready!(this.dev.poll_read_ready(cx)) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    tracing::error!("tun stream readiness error: {:?}", err);
+                    return Poll::Ready(None);
+                }
+            };
+            let read_cap =
+                prepare_tun_read_buf(&mut this.cur_buf, this.payload_offset, this.max_read_len);
+            let buf_ptr = this.cur_buf.chunk_mut().as_mut_ptr();
+            let buf = unsafe { std::slice::from_raw_parts_mut(buf_ptr, read_cap) };
+            match guard.try_io(|inner| inner.get_ref().recv(buf)) {
+                Ok(Ok(0)) => return Poll::Ready(None),
+                Ok(Ok(len)) => {
+                    debug_assert!(len <= read_cap);
+                    unsafe { this.cur_buf.advance_mut(len + TAIL_RESERVED_SIZE) };
+                    let mut ret_buf = this.cur_buf.split();
+                    let cur_len = ret_buf.len();
+                    ret_buf.truncate(cur_len - TAIL_RESERVED_SIZE);
+                    return Poll::Ready(Some(Ok(ZCPacket::new_from_buf(
+                        ret_buf,
+                        ZCPacketType::NIC,
+                    ))));
+                }
+                Ok(Err(err)) => {
+                    tracing::error!("tun stream error: {:?}", err);
+                    return Poll::Ready(None);
+                }
+                Err(_would_block) => continue,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 pin_project! {
     pub struct TunStream {
         #[pin]
         l: BiLock<AsyncDevice>,
         cur_buf: BytesMut,
-        has_packet_info: bool,
         payload_offset: usize,
+        max_read_len: usize,
     }
 }
 
+#[cfg(target_os = "windows")]
 impl TunStream {
-    pub fn new(l: BiLock<AsyncDevice>, has_packet_info: bool) -> Self {
+    pub fn new_windows(l: BiLock<AsyncDevice>, has_packet_info: bool, max_read_len: usize) -> Self {
         let mut payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
         if has_packet_info {
             payload_offset -= 4;
@@ -130,27 +250,26 @@ impl TunStream {
         Self {
             l,
             cur_buf: BytesMut::new(),
-            has_packet_info,
             payload_offset,
+            max_read_len: max_read_len.max(DEFAULT_TUN_MAX_READ_LEN),
         }
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Stream for TunStream {
     type Item = StreamItem;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
         let self_mut = self.project();
         let mut g = ready!(self_mut.l.poll_lock(cx));
-        reserve_buf(self_mut.cur_buf, 2500, 4 * 1024);
-        if self_mut.cur_buf.is_empty() {
-            unsafe {
-                self_mut.cur_buf.set_len(*self_mut.payload_offset);
-            }
-        }
-        let buf = self_mut.cur_buf.chunk_mut().as_mut_ptr();
-        let buf = unsafe { std::slice::from_raw_parts_mut(buf, 2500) };
-        let mut buf = ReadBuf::new(buf);
+        let read_cap = prepare_tun_read_buf(
+            self_mut.cur_buf,
+            *self_mut.payload_offset,
+            *self_mut.max_read_len,
+        );
+        let spare = unsafe { self_mut.cur_buf.chunk_mut().as_uninit_slice_mut() };
+        let mut buf = ReadBuf::uninit(&mut spare[..read_cap]);
 
         let ret = ready!(g.as_pin_mut().poll_read(cx, &mut buf));
         let len = buf.filled().len();
@@ -210,12 +329,17 @@ impl PacketProtocol {
 }
 
 /// Infer the protocol based on the first nibble in the packet buffer.
-fn infer_proto(buf: &[u8]) -> PacketProtocol {
-    match buf[0] >> 4 {
+fn infer_proto(buf: &[u8]) -> Result<PacketProtocol, TunnelError> {
+    let Some(&first) = buf.first() else {
+        return Err(TunnelError::InvalidPacket(
+            "empty tun packet payload".to_owned(),
+        ));
+    };
+    Ok(match first >> 4 {
         4 => PacketProtocol::IPv4,
         6 => PacketProtocol::IPv6,
         _ => PacketProtocol::Other,
-    }
+    })
 }
 
 struct TunZCPacketToBytes {
@@ -246,14 +370,24 @@ impl ZCPacketToBytes for TunZCPacketToBytes {
         let mut inner = zc_packet.inner();
         // we have peer manager header, so payload offset must larger than 4
         assert!(payload_offset >= 4);
+        if inner.len() < payload_offset {
+            return Err(TunnelError::InvalidPacket(
+                "tun packet shorter than payload offset".to_owned(),
+            ));
+        }
 
         let ret = if self.has_packet_info {
             inner.advance(payload_offset - 4);
-            let proto = infer_proto(&inner[4..]);
+            let proto = infer_proto(&inner[4..])?;
             self.fill_packet_info(&mut inner[0..4], proto)?;
             inner
         } else {
             inner.advance(payload_offset);
+            if inner.is_empty() {
+                return Err(TunnelError::InvalidPacket(
+                    "empty tun packet payload".to_owned(),
+                ));
+            }
             inner
         };
 
@@ -263,6 +397,159 @@ impl ZCPacketToBytes for TunZCPacketToBytes {
     }
 }
 
+#[cfg(unix)]
+const UNIX_TUN_SINK_DROP_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(unix)]
+fn is_fatal_tun_send_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::NotFound
+    ) {
+        return true;
+    }
+    if let Some(code) = err.raw_os_error() {
+        use nix::errno::Errno;
+        return matches!(
+            Errno::from_raw(code),
+            Errno::EBADF | Errno::ENODEV | Errno::ENXIO | Errno::ESHUTDOWN
+        );
+    }
+    false
+}
+
+#[cfg(unix)]
+struct PendingTunWrites {
+    pending: VecDeque<Bytes>,
+    last_drop_warn: Option<std::time::Instant>,
+    dropped_packets: u64,
+}
+
+#[cfg(unix)]
+impl PendingTunWrites {
+    fn new() -> Self {
+        Self {
+            pending: VecDeque::with_capacity(UNIX_TUN_SINK_BUFFER_CAP),
+            last_drop_warn: None,
+            dropped_packets: 0,
+        }
+    }
+
+    fn record_non_fatal_drop(&mut self, err: &io::Error, pkt_len: usize) {
+        self.dropped_packets = self.dropped_packets.saturating_add(1);
+        let now = std::time::Instant::now();
+        let should_warn = self
+            .last_drop_warn
+            .is_none_or(|last| now.duration_since(last) >= UNIX_TUN_SINK_DROP_WARN_INTERVAL);
+        if should_warn {
+            self.last_drop_warn = Some(now);
+            tracing::warn!(
+                ?err,
+                pkt_len,
+                dropped_packets = self.dropped_packets,
+                "dropping rejected packet in unix tun sink"
+            );
+        } else {
+            tracing::debug!(
+                ?err,
+                pkt_len,
+                dropped_packets = self.dropped_packets,
+                "dropping rejected packet in unix tun sink"
+            );
+        }
+    }
+
+    fn flush_with_async_fd<T: std::os::fd::AsRawFd>(
+        &mut self,
+        cx: &mut Context<'_>,
+        dev: &AsyncFd<T>,
+        mut send_fn: impl FnMut(&T, &[u8]) -> io::Result<usize>,
+    ) -> Poll<Result<(), TunnelError>> {
+        while !self.pending.is_empty() {
+            let mut guard = match ready!(dev.poll_write_ready(cx)) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    self.pending.clear();
+                    return Poll::Ready(Err(err.into()));
+                }
+            };
+            while let Some(pkt) = self.pending.front() {
+                if pkt.is_empty() {
+                    self.pending.pop_front();
+                    continue;
+                }
+                match guard.try_io(|inner| send_fn(inner.get_ref(), pkt)) {
+                    Ok(Ok(_written)) => {
+                        self.pending.pop_front();
+                    }
+                    Ok(Err(err)) => {
+                        if is_fatal_tun_send_error(&err) {
+                            self.pending.clear();
+                            return Poll::Ready(Err(err.into()));
+                        }
+                        let pkt_len = pkt.len();
+                        self.pending.pop_front();
+                        self.record_non_fatal_drop(&err, pkt_len);
+                    }
+                    Err(_would_block) => break,
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(unix)]
+struct UnixTunSink {
+    dev: Arc<AsyncFd<tun::platform::Device>>,
+    writes: PendingTunWrites,
+    converter: TunZCPacketToBytes,
+}
+
+#[cfg(unix)]
+impl UnixTunSink {
+    fn new(dev: Arc<AsyncFd<tun::platform::Device>>, has_packet_info: bool) -> Self {
+        Self {
+            dev,
+            writes: PendingTunWrites::new(),
+            converter: TunZCPacketToBytes::new(has_packet_info),
+        }
+    }
+
+    fn flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TunnelError>> {
+        self.writes
+            .flush_with_async_fd(cx, &self.dev, |inner, pkt| inner.send(pkt))
+    }
+}
+
+#[cfg(unix)]
+impl Sink<ZCPacket> for UnixTunSink {
+    type Error = TunnelError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.writes.pending.len() >= UNIX_TUN_SINK_BUFFER_CAP {
+            self.flush_pending(cx)
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: ZCPacket) -> Result<(), Self::Error> {
+        let bytes = self.converter.zcpacket_into_bytes(item)?;
+        self.writes.pending.push_back(bytes);
+        Ok(())
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.flush_pending(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.flush_pending(cx)
+    }
+}
+
+#[cfg(target_os = "windows")]
 pin_project! {
     pub struct TunAsyncWrite {
         #[pin]
@@ -270,6 +557,7 @@ pin_project! {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl AsyncWrite for TunAsyncWrite {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -304,7 +592,7 @@ impl AsyncWrite for TunAsyncWrite {
     }
 
     fn is_write_vectored(&self) -> bool {
-        true
+        false
     }
 }
 
@@ -690,14 +978,12 @@ impl VirtualNic {
             all(target_os = "macos", feature = "macos-ne")
         ));
         let dev = tun::create(&config)?;
-        let dev = AsyncDevice::new(dev)?;
-        let (a, b) = BiLock::new(dev);
+        dev.set_nonblock()?;
+        let dev = Arc::new(AsyncFd::new(dev)?);
+        let max_read_len = max_tun_read_len_for_mtu(self.config.mtu);
         let ft = TunnelWrapper::new(
-            TunStream::new(a, has_packet_info),
-            FramedWriter::new_with_converter(
-                TunAsyncWrite { l: b },
-                TunZCPacketToBytes::new(has_packet_info),
-            ),
+            TunStream::new_unix(dev.clone(), has_packet_info, max_read_len),
+            UnixTunSink::new(dev, has_packet_info),
             None,
         );
 
@@ -753,36 +1039,60 @@ impl VirtualNic {
             }
         }
 
-        let dev = AsyncDevice::new(dev)?;
+        #[cfg(unix)]
+        let ft = {
+            dev.set_nonblock()?;
+            let dev = Arc::new(AsyncFd::new(dev)?);
 
-        {
-            // set mtu by ourselves, rust-tun does not handle it correctly on windows
-            let _g = self.config.net_ns.guard();
-            self.ifcfg.set_mtu(ifname.as_str(), self.config.mtu).await?;
-        }
+            {
+                // set mtu by ourselves, rust-tun does not handle it correctly on some platforms
+                let _g = self.config.net_ns.guard();
+                self.ifcfg.set_mtu(ifname.as_str(), self.config.mtu).await?;
+            }
 
-        #[cfg(any(
-            all(target_os = "macos", not(feature = "macos-ne")),
-            target_os = "freebsd"
-        ))]
-        {
-            // remove the 10.0.0.0/24 route (which is added by rust-tun by default)
-            let _ = self
-                .ifcfg
-                .remove_ipv4_route(&ifname, "10.0.0.0".parse().unwrap(), 24)
-                .await;
-        }
+            #[cfg(any(
+                all(target_os = "macos", not(feature = "macos-ne")),
+                target_os = "freebsd"
+            ))]
+            {
+                // remove the 10.0.0.0/24 route (which is added by rust-tun by default)
+                let _ = self
+                    .ifcfg
+                    .remove_ipv4_route(&ifname, "10.0.0.0".parse().unwrap(), 24)
+                    .await;
+            }
 
-        let has_packet_info = cfg!(all(target_os = "macos", not(feature = "macos-ne")));
-        let (a, b) = BiLock::new(dev);
-        let ft = TunnelWrapper::new(
-            TunStream::new(a, has_packet_info),
-            FramedWriter::new_with_converter(
-                TunAsyncWrite { l: b },
-                TunZCPacketToBytes::new(has_packet_info),
-            ),
-            None,
-        );
+            let has_packet_info = cfg!(all(target_os = "macos", not(feature = "macos-ne")));
+            let max_read_len = max_tun_read_len_for_mtu(self.config.mtu);
+            TunnelWrapper::new(
+                TunStream::new_unix(dev.clone(), has_packet_info, max_read_len),
+                UnixTunSink::new(dev, has_packet_info),
+                None,
+            )
+        };
+
+        #[cfg(target_os = "windows")]
+        let ft = {
+            let dev = AsyncDevice::new(dev)?;
+
+            {
+                // set mtu by ourselves, rust-tun does not handle it correctly on windows
+                let _g = self.config.net_ns.guard();
+                self.ifcfg.set_mtu(ifname.as_str(), self.config.mtu).await?;
+            }
+
+            let has_packet_info = false;
+            let max_read_len = max_tun_read_len_for_mtu(self.config.mtu);
+            let (a, b) = BiLock::new(dev);
+            TunnelWrapper::new(
+                TunStream::new_windows(a, has_packet_info, max_read_len),
+                FramedWriter::new_with_converter(
+                    TunAsyncWrite { l: b },
+                    TunZCPacketToBytes::new(has_packet_info),
+                ),
+                None,
+            )
+        };
 
         self.ifname = Some(ifname.to_owned());
 
@@ -1355,14 +1665,23 @@ impl NicCtx {
         self.tasks.spawn(async move {
             // unlock until coroutine finished
             let mut channel = channel.lock().await;
-            while let Some(packet) = channel.recv().await {
-                tracing::trace!(
-                    "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
-                    packet
-                );
-                let ret = sink.send(packet.into_tun_packet()).await;
-                if ret.is_err() {
-                    tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
+            let mut batch = Vec::with_capacity(PEERS_TO_NIC_BATCH_LIMIT);
+            while channel
+                .recv_many(&mut batch, PEERS_TO_NIC_BATCH_LIMIT)
+                .await
+                > 0
+            {
+                for packet in batch.drain(..) {
+                    tracing::trace!(
+                        "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
+                        packet
+                    );
+                    if let Err(ret) = sink.feed(packet.into_tun_packet()).await {
+                        tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
+                    }
+                }
+                if let Err(ret) = sink.flush().await {
+                    tracing::error!(?ret, "do_forward_tunnel_to_nic flush error");
                 }
             }
             close_notifier.notify_one();
@@ -2175,5 +2494,123 @@ mod tests {
         ))
         .expect_err("missing device node must fail probe");
         assert!(super::is_tun_unavailable_io_error(&missing_probe));
+    }
+
+    #[test]
+    fn tun_stream_prepare_read_buf_reserves_after_tail_boundary() {
+        use bytes::{BufMut, BytesMut};
+        use easytier_core::packet::{TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType};
+
+        let payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        // Simulate a prior BytesMut::split() that left exact 2500 B capacity.
+        let mut buf = BytesMut::with_capacity(2500);
+        assert_eq!(buf.capacity(), 2500);
+
+        let max_read_len = super::max_tun_read_len_for_mtu(1380);
+        let read_cap = super::prepare_tun_read_buf(&mut buf, payload_offset, max_read_len);
+        assert_eq!(buf.len(), payload_offset);
+        assert_eq!(read_cap, max_read_len);
+        assert!(buf.chunk_mut().len() >= read_cap + TAIL_RESERVED_SIZE);
+
+        // Simulate a max-sized read followed by advance_mut + split + truncate.
+        unsafe { buf.advance_mut(read_cap + TAIL_RESERVED_SIZE) };
+        let mut ret_buf = buf.split();
+        let cur_len = ret_buf.len();
+        ret_buf.truncate(cur_len - TAIL_RESERVED_SIZE);
+        assert_eq!(ret_buf.len(), payload_offset + read_cap);
+        assert!(ret_buf.capacity() - ret_buf.len() >= TAIL_RESERVED_SIZE);
+        let _pkt = ZCPacket::new_from_buf(ret_buf, ZCPacketType::NIC);
+
+        // Next turn keeps !cur_buf.is_empty() invariants when a previous poll was Pending.
+        buf.resize(payload_offset, 0);
+        let second_cap = super::prepare_tun_read_buf(&mut buf, payload_offset, 9000);
+        assert_eq!(second_cap, 9000);
+        assert!(buf.chunk_mut().len() >= second_cap + TAIL_RESERVED_SIZE);
+
+        // Regression check for spare=8248 (< required=9000+36+TAIL_RESERVED_SIZE):
+        // BytesMut::reserve takes total spare capacity needed, not delta above spare.
+        let mut jumbo_empty = BytesMut::with_capacity(8248);
+        assert_eq!(jumbo_empty.capacity(), 8248);
+        let jumbo_empty_cap = super::prepare_tun_read_buf(&mut jumbo_empty, 36, 9000);
+        assert_eq!(jumbo_empty_cap, 9000);
+        assert!(jumbo_empty.chunk_mut().len() >= 9000 + TAIL_RESERVED_SIZE);
+
+        let mut jumbo_nonempty = BytesMut::with_capacity(8248 + 36);
+        jumbo_nonempty.resize(36, 0);
+        assert_eq!(jumbo_nonempty.capacity() - jumbo_nonempty.len(), 8248);
+        let jumbo_nonempty_cap = super::prepare_tun_read_buf(&mut jumbo_nonempty, 36, 9000);
+        assert_eq!(jumbo_nonempty_cap, 9000);
+        assert!(jumbo_nonempty.chunk_mut().len() >= 9000 + TAIL_RESERVED_SIZE);
+    }
+
+    #[test]
+    fn tun_zcpacket_to_bytes_rejects_empty_payload_without_panicking() {
+        use super::TunZCPacketToBytes;
+        use easytier_core::{
+            packet::ZCPacket,
+            tunnel::{TunnelError, framed::ZCPacketToBytes},
+        };
+
+        let empty_pkt = ZCPacket::new_with_payload(&[]);
+        for has_packet_info in [true, false] {
+            let converter = TunZCPacketToBytes::new(has_packet_info);
+            let err = converter
+                .zcpacket_into_bytes(empty_pkt.clone())
+                .expect_err("empty tun payload must fail cleanly instead of panicking");
+            assert!(matches!(err, TunnelError::InvalidPacket(_)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_tun_sink_drops_rejected_packet_without_stalling_subsequent_packets() {
+        use std::{os::unix::net::UnixDatagram, sync::Arc};
+        use tokio::io::unix::AsyncFd;
+        use tokio_util::bytes::Bytes;
+
+        let (tx_sock, rx_sock) = UnixDatagram::pair().unwrap();
+        tx_sock.set_nonblocking(true).unwrap();
+        rx_sock.set_nonblocking(true).unwrap();
+        let tx_fd = Arc::new(AsyncFd::new(tx_sock).unwrap());
+
+        let mut writes = super::PendingTunWrites::new();
+        writes.pending.push_back(Bytes::from_static(b"bad-einval"));
+        writes.pending.push_back(Bytes::from_static(b"good-1"));
+        writes.pending.push_back(Bytes::from_static(b"good-2"));
+
+        futures::future::poll_fn(|cx| {
+            writes.flush_with_async_fd(cx, &tx_fd, |sock, pkt| {
+                if pkt == b"bad-einval" {
+                    return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
+                }
+                sock.send(pkt)
+            })
+        })
+        .await
+        .expect("non-fatal per-packet error must not stall or fail flush");
+
+        assert!(writes.pending.is_empty());
+        assert_eq!(writes.dropped_packets, 1);
+
+        let mut recv_buf = [0u8; 64];
+        let n1 = rx_sock.recv(&mut recv_buf).unwrap();
+        assert_eq!(&recv_buf[..n1], b"good-1");
+        let n2 = rx_sock.recv(&mut recv_buf).unwrap();
+        assert_eq!(&recv_buf[..n2], b"good-2");
+
+        // Fatal device errors (e.g. ENODEV) must return Err and clear queued packets.
+        writes.pending.push_back(Bytes::from_static(b"fatal-pkt"));
+        let err = futures::future::poll_fn(|cx| {
+            writes.flush_with_async_fd(cx, &tx_fd, |_sock, _pkt| {
+                Err(std::io::Error::from_raw_os_error(nix::libc::ENODEV))
+            })
+        })
+        .await
+        .expect_err("fatal device error must propagate");
+        assert!(matches!(
+            err,
+            easytier_core::tunnel::TunnelError::IOError(_)
+        ));
+        assert!(writes.pending.is_empty());
     }
 }

@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     fmt,
     io::{self, IoSliceMut},
     net::SocketAddr,
@@ -14,7 +15,6 @@ use atomic_shim::AtomicU64;
 
 use blake2::{Blake2b, Digest as _, digest::consts::U32};
 use easytier_core::tunnel::TunnelError;
-use parking_lot::Mutex;
 use quinn::{AsyncUdpSocket, UdpPoller, default_runtime};
 #[cfg(windows)]
 use quinn_udp::UdpSocketState;
@@ -27,6 +27,8 @@ use crate::{
     tunnel::common::{BindDev, DEFAULT_UDP_SOCKET_BUFFER_SIZE, bind},
 };
 
+use super::brutal::ENDPOINT_MAX_UDP_PAYLOAD;
+
 type Blake2b256 = Blake2b<U32>;
 
 pub const SALAMANDER_SALT_LEN: usize = 8;
@@ -34,6 +36,14 @@ pub const MAX_UDP_BATCH_BYTES: usize = 65_535;
 /// Keeps `42 * (1472 + 8) = 62,160 <= 65,535` inside a single stack/preallocated GSO transmit.
 pub const MAX_SALAMANDER_GSO_SEGMENTS: usize = 42;
 const STACK_SALAMANDER_BUF_LEN: usize = 2048;
+const RX_SCRATCH_SLOTS: usize = 64;
+
+thread_local! {
+    static SALAMANDER_TX_SCRATCH: RefCell<Box<[u8; 65_536]>> =
+        RefCell::new(Box::new([0u8; 65_536]));
+    static SALAMANDER_RX_SCRATCH: RefCell<Vec<[u8; STACK_SALAMANDER_BUF_LEN]>> =
+        RefCell::new(vec![[0u8; STACK_SALAMANDER_BUF_LEN]; RX_SCRATCH_SLOTS]);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StealthMode {
@@ -143,7 +153,10 @@ pub fn whiten_salamander_salt(seq: u64, key0: u64, key1: u64) -> [u8; SALAMANDER
 
 #[inline]
 pub fn is_gso_fallback_error(err: &io::Error) -> bool {
-    if matches!(err.kind(), io::ErrorKind::InvalidInput) {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) {
         return true;
     }
     let Some(code) = err.raw_os_error() else {
@@ -151,7 +164,11 @@ pub fn is_gso_fallback_error(err: &io::Error) -> bool {
     };
     #[cfg(unix)]
     {
-        code == nix::libc::EIO || code == nix::libc::EINVAL || code == nix::libc::EMSGSIZE
+        code == nix::libc::EIO
+            || code == nix::libc::EINVAL
+            || code == nix::libc::EMSGSIZE
+            || code == nix::libc::EOPNOTSUPP
+            || code == nix::libc::ENOPROTOOPT
     }
     #[cfg(windows)]
     {
@@ -285,7 +302,6 @@ pub struct SalamanderUdpSocket {
     salt_key1: u64,
     counter: AtomicU64,
     gso_disabled: AtomicBool,
-    tx_scratch: Mutex<Box<[u8; 65_536]>>,
 }
 
 impl fmt::Debug for SalamanderUdpSocket {
@@ -310,7 +326,6 @@ impl SalamanderUdpSocket {
             salt_key1,
             counter: AtomicU64::new(initial_seq),
             gso_disabled: AtomicBool::new(false),
-            tx_scratch: Mutex::new(Box::new([0u8; 65_536])),
         })
     }
 
@@ -460,16 +475,30 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                     };
                     self.inner.try_send(&out)
                 } else {
-                    let mut scratch = self.tx_scratch.lock();
-                    let written = self.mask_one_segment(&mut scratch[..wire_len], contents);
-                    let out = Transmit {
-                        destination: transmit.destination,
-                        ecn: transmit.ecn,
-                        contents: &scratch[..written],
-                        segment_size: None,
-                        src_ip: transmit.src_ip,
-                    };
-                    self.inner.try_send(&out)
+                    SALAMANDER_TX_SCRATCH.with(|cell| {
+                        if let Ok(mut scratch) = cell.try_borrow_mut() {
+                            let written = self.mask_one_segment(&mut scratch[..wire_len], contents);
+                            let out = Transmit {
+                                destination: transmit.destination,
+                                ecn: transmit.ecn,
+                                contents: &scratch[..written],
+                                segment_size: None,
+                                src_ip: transmit.src_ip,
+                            };
+                            self.inner.try_send(&out)
+                        } else {
+                            let mut heap_buf = vec![0u8; wire_len];
+                            let written = self.mask_one_segment(&mut heap_buf, contents);
+                            let out = Transmit {
+                                destination: transmit.destination,
+                                ecn: transmit.ecn,
+                                contents: &heap_buf[..written],
+                                segment_size: None,
+                                src_ip: transmit.src_ip,
+                            };
+                            self.inner.try_send(&out)
+                        }
+                    })
                 }
             }
             Some(0) => Err(io::Error::new(
@@ -491,46 +520,61 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 let max_segs_per_call = (MAX_UDP_BATCH_BYTES / wire_seg_size).max(1);
                 let max_plain_chunk = max_segs_per_call * seg_size;
 
-                let mut scratch = self.tx_scratch.lock();
-                for (batch_idx, batch_plain) in contents.chunks(max_plain_chunk).enumerate() {
-                    let mut write_pos = 0usize;
-                    let mut seg_count = 0usize;
-                    for seg in batch_plain.chunks(seg_size) {
-                        write_pos += self.mask_one_segment(
-                            &mut scratch[write_pos..write_pos + seg.len() + SALAMANDER_SALT_LEN],
-                            seg,
-                        );
-                        seg_count += 1;
+                let fallback_from_batch = SALAMANDER_TX_SCRATCH.with(|cell| {
+                    let mut scratch_guard = cell.try_borrow_mut().ok();
+                    let mut heap_fallback = scratch_guard
+                        .is_none()
+                        .then(|| vec![0u8; MAX_UDP_BATCH_BYTES + 1]);
+                    let scratch: &mut [u8] = match scratch_guard.as_deref_mut() {
+                        Some(buf) => buf.as_mut_slice(),
+                        None => heap_fallback.as_mut().unwrap().as_mut_slice(),
+                    };
+
+                    for (batch_idx, batch_plain) in contents.chunks(max_plain_chunk).enumerate() {
+                        let mut write_pos = 0usize;
+                        let mut seg_count = 0usize;
+                        for seg in batch_plain.chunks(seg_size) {
+                            write_pos += self.mask_one_segment(
+                                &mut scratch
+                                    [write_pos..write_pos + seg.len() + SALAMANDER_SALT_LEN],
+                                seg,
+                            );
+                            seg_count += 1;
+                        }
+                        let out_segment_size = (seg_count > 1).then_some(wire_seg_size);
+                        let out = Transmit {
+                            destination: transmit.destination,
+                            ecn: transmit.ecn,
+                            contents: &scratch[..write_pos],
+                            segment_size: out_segment_size,
+                            src_ip: transmit.src_ip,
+                        };
+                        if let Err(err) = self.inner.try_send(&out) {
+                            if out_segment_size.is_some() && is_gso_fallback_error(&err) {
+                                return Ok(Some((batch_idx, err)));
+                            }
+                            return Err(err);
+                        }
                     }
-                    let out_segment_size = (seg_count > 1).then_some(wire_seg_size);
-                    let out = Transmit {
+                    Ok(None)
+                })?;
+
+                if let Some((batch_idx, err)) = fallback_from_batch {
+                    if !self.gso_disabled.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            ?err,
+                            segment_size = wire_seg_size,
+                            "quic-hy2 Salamander UDP GSO send failed; latching GSO off and retrying unsegmented"
+                        );
+                    }
+                    let remaining = Transmit {
                         destination: transmit.destination,
                         ecn: transmit.ecn,
-                        contents: &scratch[..write_pos],
-                        segment_size: out_segment_size,
+                        contents: &contents[batch_idx * max_plain_chunk..],
+                        segment_size: None,
                         src_ip: transmit.src_ip,
                     };
-                    if let Err(err) = self.inner.try_send(&out) {
-                        if out_segment_size.is_some() && is_gso_fallback_error(&err) {
-                            drop(scratch);
-                            if !self.gso_disabled.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    ?err,
-                                    segment_size = wire_seg_size,
-                                    "quic-hy2 Salamander UDP GSO send failed; latching GSO off and retrying unsegmented"
-                                );
-                            }
-                            let remaining = Transmit {
-                                destination: transmit.destination,
-                                ecn: transmit.ecn,
-                                contents: &contents[batch_idx * max_plain_chunk..],
-                                segment_size: None,
-                                src_ip: transmit.src_ip,
-                            };
-                            return self.send_unsegmented_chunks(&remaining, seg_size);
-                        }
-                        return Err(err);
-                    }
+                    return self.send_unsegmented_chunks(&remaining, seg_size);
                 }
                 Ok(())
             }
@@ -543,28 +587,107 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        loop {
-            let count = match self.inner.poll_recv(cx, bufs, meta) {
-                Poll::Ready(Ok(n)) => n,
-                other => return other,
-            };
-            if count == 0 {
-                return Poll::Ready(Ok(0));
-            }
+        if bufs.is_empty() || meta.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
 
-            let mut any_valid = false;
-            for idx in 0..count {
-                let (new_len, new_stride) =
-                    self.unmask_gro_buffer_in_place(&mut bufs[idx], &meta[idx]);
-                meta[idx].len = new_len;
-                meta[idx].stride = new_stride;
-                if new_len > 0 {
-                    any_valid = true;
+        let needs_rx_expansion = bufs
+            .iter()
+            .take(meta.len())
+            .any(|b| b.len() < usize::from(ENDPOINT_MAX_UDP_PAYLOAD));
+
+        if !needs_rx_expansion {
+            loop {
+                let count = match self.inner.poll_recv(cx, bufs, meta) {
+                    Poll::Ready(Ok(n)) => n,
+                    other => return other,
+                };
+                if count == 0 {
+                    return Poll::Ready(Ok(0));
+                }
+
+                let mut valid_count = 0usize;
+                for idx in 0..count {
+                    let (new_len, new_stride) =
+                        self.unmask_gro_buffer_in_place(&mut bufs[idx], &meta[idx]);
+                    if new_len == 0 {
+                        continue;
+                    }
+                    if valid_count != idx {
+                        let (dst_slice, src_slice) = bufs.split_at_mut(idx);
+                        if dst_slice[valid_count].len() < new_len {
+                            continue;
+                        }
+                        dst_slice[valid_count][..new_len].copy_from_slice(&src_slice[0][..new_len]);
+                        meta[valid_count] = meta[idx];
+                    }
+                    meta[valid_count].len = new_len;
+                    meta[valid_count].stride = new_stride;
+                    valid_count += 1;
+                }
+
+                if valid_count > 0 {
+                    return Poll::Ready(Ok(valid_count));
                 }
             }
+        }
 
-            if any_valid {
-                return Poll::Ready(Ok(count));
+        loop {
+            let batch_cap = bufs.len().min(meta.len()).min(RX_SCRATCH_SLOTS);
+            enum ExpandedRecv {
+                Pending,
+                Err(io::Error),
+                InnerZero,
+                Count(usize),
+            }
+            let recv_res = SALAMANDER_RX_SCRATCH.with(|cell| {
+                let mut scratch_guard = cell.try_borrow_mut().ok();
+                let mut heap_scratch = scratch_guard
+                    .is_none()
+                    .then(|| vec![[0u8; STACK_SALAMANDER_BUF_LEN]; batch_cap]);
+                let scratch: &mut [[u8; STACK_SALAMANDER_BUF_LEN]] =
+                    match scratch_guard.as_deref_mut() {
+                        Some(v) => &mut v[..batch_cap],
+                        None => heap_scratch.as_mut().unwrap().as_mut_slice(),
+                    };
+
+                let mut scratch_slices: Vec<IoSliceMut<'_>> =
+                    scratch.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+                let count =
+                    match self
+                        .inner
+                        .poll_recv(cx, &mut scratch_slices, &mut meta[..batch_cap])
+                    {
+                        Poll::Ready(Ok(n)) => n,
+                        Poll::Ready(Err(err)) => return ExpandedRecv::Err(err),
+                        Poll::Pending => return ExpandedRecv::Pending,
+                    };
+                if count == 0 {
+                    return ExpandedRecv::InnerZero;
+                }
+
+                let mut valid_count = 0usize;
+                for idx in 0..count {
+                    let (new_len, new_stride) =
+                        self.unmask_gro_buffer_in_place(&mut scratch[idx], &meta[idx]);
+                    if new_len == 0 || bufs[valid_count].len() < new_len {
+                        continue;
+                    }
+                    bufs[valid_count][..new_len].copy_from_slice(&scratch[idx][..new_len]);
+                    meta[valid_count] = meta[idx];
+                    meta[valid_count].len = new_len;
+                    meta[valid_count].stride = new_stride;
+                    valid_count += 1;
+                }
+                ExpandedRecv::Count(valid_count)
+            });
+
+            match recv_res {
+                ExpandedRecv::Pending => return Poll::Pending,
+                ExpandedRecv::Err(err) => return Poll::Ready(Err(err)),
+                ExpandedRecv::InnerZero => return Poll::Ready(Ok(0)),
+                ExpandedRecv::Count(0) => continue,
+                ExpandedRecv::Count(valid_count) => return Poll::Ready(Ok(valid_count)),
             }
         }
     }
@@ -839,5 +962,143 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(nix::libc::EMSGSIZE));
         assert!(!h3_pmtu.is_gso_disabled());
+
+        // Unsupported / EOPNOTSUPP / ENOPROTOOPT must also trigger GSO fallback.
+        assert_gso_fallback_for_error(|| io::Error::from(io::ErrorKind::Unsupported));
+        assert_gso_fallback_for_error(|| io::Error::from_raw_os_error(nix::libc::EOPNOTSUPP));
+        assert_gso_fallback_for_error(|| io::Error::from_raw_os_error(nix::libc::ENOPROTOOPT));
+    }
+
+    #[test]
+    fn salamander_poll_recv_compacts_short_packets_and_handles_1472b_wire_on_1464b_rx_bufs() {
+        use std::collections::VecDeque;
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        #[derive(Debug)]
+        struct QueueMockUdpSocket {
+            addr: SocketAddr,
+            batches: parking_lot::Mutex<VecDeque<Vec<Vec<u8>>>>,
+        }
+
+        impl AsyncUdpSocket for QueueMockUdpSocket {
+            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+                Box::pin(ReadyPoller)
+            }
+
+            fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn poll_recv(
+                &self,
+                _cx: &mut Context<'_>,
+                bufs: &mut [IoSliceMut<'_>],
+                meta: &mut [RecvMeta],
+            ) -> Poll<io::Result<usize>> {
+                let Some(batch) = self.batches.lock().pop_front() else {
+                    return Poll::Pending;
+                };
+                let count = batch.len().min(bufs.len()).min(meta.len());
+                for (idx, pkt) in batch.into_iter().take(count).enumerate() {
+                    let n = pkt.len().min(bufs[idx].len());
+                    bufs[idx][..n].copy_from_slice(&pkt[..n]);
+                    meta[idx] = RecvMeta {
+                        addr: self.addr,
+                        len: n,
+                        stride: n,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                }
+                Poll::Ready(Ok(count))
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.addr)
+            }
+
+            fn max_receive_segments(&self) -> usize {
+                1
+            }
+        }
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(std::ptr::null(), &VTABLE)
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let psk = derive_salamander_psk("compaction-mesh", "compaction-secret");
+        let encoder = SalamanderUdpSocket::new(FailingGsoMockSocket::new(None), psk);
+
+        let make_wire = |plain: &[u8]| -> Vec<u8> {
+            let mut out = vec![0u8; plain.len() + SALAMANDER_SALT_LEN];
+            encoder.mask_one_segment(&mut out, plain);
+            out
+        };
+
+        let valid_small = b"hello-salamander".to_vec();
+        let valid_max_1464: Vec<u8> = (0..1464).map(|i| (i % 241) as u8).collect();
+        let wire_max_1472 = make_wire(&valid_max_1464);
+        assert_eq!(wire_max_1472.len(), 1472);
+
+        let mock = Arc::new(QueueMockUdpSocket {
+            addr: "198.51.100.20:11014".parse().unwrap(),
+            batches: parking_lot::Mutex::new(VecDeque::from([
+                // Batch 1: only <8B packets -> poll_recv MUST NOT return Ok(0), must continue to Batch 2.
+                vec![vec![1, 2, 3], vec![4, 5, 6, 7, 8]],
+                // Batch 2: <8B garbage, valid small, <8B garbage, 1472B wire packet -> compacts to 2.
+                vec![
+                    vec![0xAA; 4],
+                    make_wire(&valid_small),
+                    vec![0xBB; 8],
+                    wire_max_1472,
+                ],
+            ])),
+        });
+        let sal = SalamanderUdpSocket::new(mock, psk);
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut b0 = vec![0u8; 1464];
+        let mut b1 = vec![0u8; 1464];
+        let mut b2 = vec![0u8; 1464];
+        let mut b3 = vec![0u8; 1464];
+        let mut meta = [RecvMeta::default(); 4];
+
+        let count = {
+            let mut io_bufs = [
+                IoSliceMut::new(&mut b0),
+                IoSliceMut::new(&mut b1),
+                IoSliceMut::new(&mut b2),
+                IoSliceMut::new(&mut b3),
+            ];
+            match sal.poll_recv(&mut cx, &mut io_bufs, &mut meta) {
+                Poll::Ready(Ok(n)) => n,
+                other => panic!("expected Ready(Ok(2)), got {other:?}"),
+            }
+        };
+        assert_eq!(count, 2);
+        assert_eq!(meta[0].len, valid_small.len());
+        assert_eq!(&b0[..meta[0].len], valid_small.as_slice());
+        assert_eq!(meta[1].len, 1464);
+        assert_eq!(&b1[..meta[1].len], valid_max_1464.as_slice());
+
+        // Subsequent poll on empty queue returns Pending (not Ok(0)).
+        {
+            let mut io_bufs = [
+                IoSliceMut::new(&mut b0),
+                IoSliceMut::new(&mut b1),
+                IoSliceMut::new(&mut b2),
+                IoSliceMut::new(&mut b3),
+            ];
+            assert!(matches!(
+                sal.poll_recv(&mut cx, &mut io_bufs, &mut meta),
+                Poll::Pending
+            ));
+        }
     }
 }

@@ -10,7 +10,8 @@ use crate::{
     packet::ZCPacket,
     proto::common::TunnelInfo,
     tunnel::{
-        SinkError, SinkItem, StreamItem, Tunnel, ZCPacketSink, ZCPacketStream, stats::Throughput,
+        DatagramBypassSink, SinkError, SinkItem, StreamItem, Tunnel, ZCPacketSink, ZCPacketStream,
+        stats::Throughput,
     },
 };
 
@@ -204,6 +205,18 @@ where
 {
     fn info(&self) -> Option<TunnelInfo> {
         self.inner.info()
+    }
+
+    fn control_flush_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.inner.control_flush_notifier()
+    }
+
+    fn datagram_bypass_sink(&self) -> Option<DatagramBypassSink> {
+        let bypass = self.inner.datagram_bypass_sink()?;
+        Some(DatagramBypassSink {
+            sink: Box::pin(Self::wrap_sink(self.filter.clone(), bypass.sink)),
+            can_bypass: bypass.can_bypass,
+        })
     }
 
     fn split(

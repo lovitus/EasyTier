@@ -104,7 +104,13 @@ where
     H: VirtualUdpSocketFactory,
 {
     let socket = host.bind_udp(bind).await?;
-    let layer = Arc::new(UdpSessionLayer::new_with_stun_responder(socket, host));
+    let tier = host.memory_tier();
+    let layer = Arc::new(UdpSessionLayer::new_with_options_and_tier(
+        socket,
+        host,
+        crate::socket::udp::UdpSessionLayerOptions::default(),
+        tier,
+    ));
     let session = match mode {
         UdpSessionMode::EasyTierMux => layer.connect(remote_addr).await?,
         UdpSessionMode::Classified(protocol) => {

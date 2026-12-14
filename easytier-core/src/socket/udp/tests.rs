@@ -161,6 +161,7 @@ async fn lossy_udp_session_enqueue_preserves_reserved_capacity() {
             &rings.session_recv_tx,
             BytesMut::from("lossy"),
             UdpSessionEnqueuePolicy::Lossy,
+            None,
         ));
     }
     assert_eq!(
@@ -174,6 +175,7 @@ async fn lossy_udp_session_enqueue_preserves_reserved_capacity() {
             &rings.session_recv_tx,
             BytesMut::from("lossy"),
             UdpSessionEnqueuePolicy::Lossy,
+            None,
         ));
     }
     for _ in 0..RING_RESERVED_CAPACITY {
@@ -181,6 +183,7 @@ async fn lossy_udp_session_enqueue_preserves_reserved_capacity() {
             &rings.session_recv_tx,
             BytesMut::from("reliable"),
             UdpSessionEnqueuePolicy::Reliable,
+            None,
         ));
     }
     assert_eq!(
@@ -2576,4 +2579,72 @@ async fn stealth_layer_options_drop_stun_and_hole_punch_silently() {
     assert!(socket.sent.lock().unwrap().is_empty());
     assert!(stun_responder.sockets().is_empty());
     assert!(stun_responder.bind_options().is_empty());
+}
+
+#[tokio::test]
+async fn udp_session_layer_full_ring_increments_stats_manager_drop_counter() {
+    use crate::foundation::stats::{LabelSet, LabelType, MetricName, StatsManager};
+
+    struct AutoSackDropFactory {
+        drops: std::sync::OnceLock<crate::foundation::stats::CounterHandle>,
+    }
+
+    #[async_trait]
+    impl VirtualUdpSocketFactory for AutoSackDropFactory {
+        type Socket = AutoSackVirtualUdpSocket;
+
+        async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            Ok(Arc::new(AutoSackVirtualUdpSocket::new(SocketAddr::from((
+                [127, 0, 0, 1],
+                0,
+            )))))
+        }
+
+        fn udp_session_drops_counter(&self) -> Option<crate::foundation::stats::CounterHandle> {
+            self.drops.get().cloned()
+        }
+
+        fn attach_udp_session_drops_counter(
+            &self,
+            counter: crate::foundation::stats::CounterHandle,
+        ) {
+            let _ = self.drops.set(counter);
+        }
+    }
+
+    let stats = StatsManager::new();
+    let counter = stats.get_counter(
+        MetricName::UdpSessionDrops,
+        LabelSet::new().with_label_type(LabelType::NetworkName("udp-drop-test".to_owned())),
+    );
+    let factory = Arc::new(AutoSackDropFactory {
+        drops: std::sync::OnceLock::new(),
+    });
+    factory.attach_udp_session_drops_counter(counter.clone());
+
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 13010));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 13011));
+    let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
+    let layer = UdpSessionLayer::new_with_stun_responder(socket.clone(), factory);
+    let _session = layer
+        .open_classified_session(UdpSessionProtocol::WireGuard, peer_addr)
+        .unwrap();
+
+    let packet = wireguard_transport_packet(b"drop-on-full-ring");
+    {
+        let mut incoming = socket.incoming.lock().unwrap();
+        for _ in 0..(UDP_SESSION_QUEUE_CAPACITY + 3) {
+            incoming.push_back((packet.clone(), peer_addr));
+        }
+    }
+    socket.incoming_notify.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while counter.get() < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("StatsManager UdpSessionDrops counter must observe full-ring drops");
+    assert_eq!(counter.get(), 3);
 }

@@ -63,7 +63,7 @@ use crate::{
     gateway::dhcp::DhcpHost,
     host::{
         dns::{DnsRecordResolver, DnsResolver},
-        packet::{HostPacketReceiver, PacketSink, host_packet_channel},
+        packet::{HostPacketReceiver, PacketSink, host_packet_channel_with_capacity},
     },
     listener::{
         AcceptedSocketHandler, ExternalListenerFactory, ExternalListenerRequest,
@@ -523,10 +523,13 @@ where
         let instance_name = config.instance_name;
         #[cfg(feature = "vpn-portal")]
         let vpn_portal_config = config.vpn_portal.clone();
-        let (packet_tx, packet_rx) = host_packet_channel();
-        let runtime_config = CoreRuntimeConfigStore::new(
+        let (packet_tx, packet_rx) = host_packet_channel_with_capacity(
+            crate::config::memory_tier::host_packet_channel_capacity(host_config.memory_tier),
+        );
+        let runtime_config = CoreRuntimeConfigStore::new_with_memory_tier(
             config.connectivity.runtime.clone(),
             Arc::new(config.peer.snapshot.clone()),
+            host_config.memory_tier,
         );
         let events = adapters.events.clone();
         #[cfg(feature = "public-ipv6-provider")]
@@ -591,6 +594,18 @@ where
             adapters.credential_storage.take(),
             foreign_rpc_registrar,
         )?);
+        let udp_session_drops = peer_manager.stats_manager().get_counter(
+            crate::foundation::stats::MetricName::UdpSessionDrops,
+            crate::foundation::stats::LabelSet::new().with_label_type(
+                crate::foundation::stats::LabelType::NetworkName(
+                    peer_manager.network_name().to_owned(),
+                ),
+            ),
+        );
+        adapters
+            .host
+            .attach_udp_session_drops_counter(udp_session_drops);
+        adapters.host.attach_memory_tier(host_config.memory_tier);
         let config = config.connectivity;
         let configured_listeners = (connectivity_mode != CoreConnectivityMode::OutboundOnly)
             .then_some(config.listeners.as_ref())

@@ -10,39 +10,66 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::Mutex;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Notify, mpsc, oneshot},
 };
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::{sync::PollSender, task::AbortOnDropHandle};
 
 use crate::{
-    config::PeerId,
+    config::{
+        MemoryTier, PeerId,
+        memory_tier::{
+            l4_mux_initial_rx_window, l4_mux_stream_tx_cap, l4_mux_window_update_threshold,
+        },
+    },
     foundation::time::{self, Duration},
-    packet::ZCPacket,
+    packet::{PacketType, ZCPacket, ZCPacketType},
 };
 
 use super::codec::{
-    L4_MUX_MAX_DATA_CHUNK, L4_MUX_MAX_RX_DATA_CHUNK, L4MuxData, L4MuxErrorCode, L4MuxFin, L4MuxRst,
+    L4_MUX_FLAG_FROM_RESPONDER, L4_MUX_HEADER_LEN, L4_MUX_MAX_DATA_CHUNK, L4_MUX_MAX_RX_DATA_CHUNK,
+    L4_MUX_VERSION, L4MuxData, L4MuxErrorCode, L4MuxFin, L4MuxHeader, L4MuxMsgType, L4MuxRst,
     L4MuxTcpFrame, L4MuxWindowUpdate,
 };
 
-#[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
-pub const L4_MUX_INITIAL_RX_WINDOW: u32 = 1_048_576;
-#[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
-pub const L4_MUX_INITIAL_RX_WINDOW: u32 = 524_288;
+#[allow(dead_code)]
+pub const L4_MUX_INITIAL_RX_WINDOW: u32 = l4_mux_initial_rx_window(MemoryTier::default_const());
 
-#[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
-pub const L4_MUX_WINDOW_UPDATE_THRESHOLD: u32 = 262_144;
-#[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
-pub const L4_MUX_WINDOW_UPDATE_THRESHOLD: u32 = 131_072;
+#[allow(dead_code)]
+pub const L4_MUX_WINDOW_UPDATE_THRESHOLD: u32 =
+    l4_mux_window_update_threshold(MemoryTier::default_const());
 
 pub const L4_MUX_WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const L4_MUX_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
-const STREAM_TX_CHANNEL_CAPACITY: usize = 4;
+#[allow(dead_code)]
+const STREAM_TX_CHANNEL_CAPACITY: usize = l4_mux_stream_tx_cap(MemoryTier::default_const());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct L4MuxStreamConfig {
+    pub initial_rx_window: u32,
+    pub window_update_threshold: u32,
+    pub tx_channel_capacity: usize,
+}
+
+impl L4MuxStreamConfig {
+    pub(crate) const fn for_tier(tier: MemoryTier) -> Self {
+        Self {
+            initial_rx_window: l4_mux_initial_rx_window(tier),
+            window_update_threshold: l4_mux_window_update_threshold(tier),
+            tx_channel_capacity: l4_mux_stream_tx_cap(tier),
+        }
+    }
+}
+
+impl Default for L4MuxStreamConfig {
+    fn default() -> Self {
+        Self::for_tier(MemoryTier::default())
+    }
+}
 
 #[async_trait::async_trait]
 pub(crate) trait L4MuxTransport: Send + Sync + 'static {
@@ -108,6 +135,7 @@ pub(crate) struct L4MuxStreamInner {
     id: L4MuxStreamIdentity,
     transport: Arc<dyn L4MuxTransport>,
     lifecycle_sink: Arc<dyn L4MuxStreamLifecycleSink>,
+    window_update_threshold: u32,
     rx: Mutex<RxState>,
     tx: Mutex<TxState>,
     ctrl_notify: Notify,
@@ -361,37 +389,51 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 enum WritePollState {
     Idle,
-    WaitingCredit {
-        sleep: BoxFuture<()>,
-    },
-    ReservingData {
-        fut: BoxFuture<Result<mpsc::OwnedPermit<TxCommand>, mpsc::error::SendError<()>>>,
-    },
+    WaitingCredit { sleep: BoxFuture<()> },
     Flushing(BoxFuture<Result<(), oneshot::error::RecvError>>),
     ShuttingDown(BoxFuture<anyhow::Result<()>>),
 }
 
 pub struct L4MuxStream {
     inner: Arc<L4MuxStreamInner>,
+    tx_sender: PollSender<TxCommand>,
     tx_chan: Option<mpsc::Sender<TxCommand>>,
     _writer_task: AbortOnDropHandle<()>,
     write_state: std::sync::Mutex<WritePollState>,
 }
 
 impl L4MuxStream {
+    #[allow(dead_code)]
     pub(crate) fn new(
         id: L4MuxStreamIdentity,
         initial_tx_credit: u32,
         transport: Arc<dyn L4MuxTransport>,
         lifecycle_sink: Arc<dyn L4MuxStreamLifecycleSink>,
     ) -> (Self, L4MuxStreamHandle) {
+        Self::new_with_config(
+            id,
+            initial_tx_credit,
+            transport,
+            lifecycle_sink,
+            L4MuxStreamConfig::default(),
+        )
+    }
+
+    pub(crate) fn new_with_config(
+        id: L4MuxStreamIdentity,
+        initial_tx_credit: u32,
+        transport: Arc<dyn L4MuxTransport>,
+        lifecycle_sink: Arc<dyn L4MuxStreamLifecycleSink>,
+        config: L4MuxStreamConfig,
+    ) -> (Self, L4MuxStreamHandle) {
         let inner = Arc::new(L4MuxStreamInner {
             id,
             transport,
             lifecycle_sink,
+            window_update_threshold: config.window_update_threshold,
             rx: Mutex::new(RxState {
                 queue: VecDeque::new(),
-                rx_credit_remaining: L4_MUX_INITIAL_RX_WINDOW,
+                rx_credit_remaining: config.initial_rx_window,
                 unacked_consumed: 0,
                 pending_window_update: 0,
                 remote_fin: false,
@@ -411,7 +453,8 @@ impl L4MuxStream {
             drain_timer: Mutex::new(None),
         });
 
-        let (tx_chan, tx_rx) = mpsc::channel(STREAM_TX_CHANNEL_CAPACITY);
+        let (tx_chan, tx_rx) = mpsc::channel(config.tx_channel_capacity.max(1));
+        let tx_sender = PollSender::new(tx_chan.clone());
         let writer_inner = inner.clone();
         let writer_task = AbortOnDropHandle::new(tokio::spawn(async move {
             run_stream_writer(writer_inner, tx_rx).await;
@@ -422,6 +465,7 @@ impl L4MuxStream {
         };
         let stream = Self {
             inner,
+            tx_sender,
             tx_chan: Some(tx_chan),
             _writer_task: writer_task,
             write_state: std::sync::Mutex::new(WritePollState::Idle),
@@ -447,6 +491,8 @@ impl L4MuxStream {
 
 impl Drop for L4MuxStream {
     fn drop(&mut self) {
+        self.tx_sender.abort_send();
+        self.tx_sender.close();
         self.tx_chan.take();
         self.inner.on_stream_dropped();
     }
@@ -628,7 +674,7 @@ impl AsyncRead for L4MuxStream {
                     }
                 }
                 rx.unacked_consumed = rx.unacked_consumed.saturating_add(copied as u32);
-                let notify_wu = if rx.unacked_consumed >= L4_MUX_WINDOW_UPDATE_THRESHOLD
+                let notify_wu = if rx.unacked_consumed >= self.inner.window_update_threshold
                     && !rx.remote_fin
                     && rx.rst_error.is_none()
                     && !rx.closed_locally
@@ -668,31 +714,81 @@ impl AsyncRead for L4MuxStream {
     }
 }
 
-impl AsyncWrite for L4MuxStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
+fn encode_data_slices_to_zc_packet(
+    stream_id: u32,
+    from_responder: bool,
+    window_delta: u32,
+    bufs: &[io::IoSlice<'_>],
+    chunk_len: usize,
+) -> io::Result<ZCPacket> {
+    if chunk_len > L4_MUX_MAX_DATA_CHUNK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("L4Mux data chunk too large: {chunk_len}"),
+        ));
+    }
+    let payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+    let mut buf = BytesMut::with_capacity(payload_offset + L4_MUX_HEADER_LEN + chunk_len);
+    buf.resize(payload_offset, 0);
+    L4MuxHeader {
+        version: L4_MUX_VERSION,
+        msg_type: L4MuxMsgType::Data as u8,
+        flags: if from_responder {
+            L4_MUX_FLAG_FROM_RESPONDER
+        } else {
+            0
+        },
+        stream_id,
+        window_delta_or_err_or_epoch: window_delta,
+        payload_len: chunk_len as u16,
+        reserved_or_port: 0,
+    }
+    .encode_into(&mut buf);
+
+    let mut remaining = chunk_len;
+    for slice in bufs {
+        if remaining == 0 {
+            break;
+        }
+        let take = slice.len().min(remaining);
+        if take > 0 {
+            buf.extend_from_slice(&slice[..take]);
+            remaining -= take;
+        }
+    }
+
+    let mut packet = ZCPacket::new_from_buf(buf, ZCPacketType::NIC);
+    packet.fill_peer_manager_hdr(0, 0, PacketType::L4MuxTcp as u8);
+    Ok(packet)
+}
+
+impl L4MuxStream {
+    fn poll_write_slices(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if buf.is_empty() {
+        let total_len: usize = bufs.iter().map(|s| s.len()).sum();
+        if total_len == 0 {
             return Poll::Ready(Ok(0));
         }
 
-        let write_state = this
+        let write_state = self
             .write_state
             .get_mut()
             .unwrap_or_else(|e| e.into_inner());
 
         loop {
             {
-                let tx = this.inner.tx.lock();
+                let tx = self.inner.tx.lock();
                 if let Some(code) = tx.rst_error {
                     *write_state = WritePollState::Idle;
+                    self.tx_sender.abort_send();
                     return Poll::Ready(Err(error_code_to_io_error(code)));
                 }
                 if tx.tx_closed {
                     *write_state = WritePollState::Idle;
+                    self.tx_sender.abort_send();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "L4Mux write half is shut down",
@@ -703,7 +799,7 @@ impl AsyncWrite for L4MuxStream {
             match write_state {
                 WritePollState::Idle => {
                     let has_credit = {
-                        let mut tx = this.inner.tx.lock();
+                        let mut tx = self.inner.tx.lock();
                         if tx.tx_credit == 0 {
                             tx.waker = Some(cx.waker().clone());
                             false
@@ -716,18 +812,82 @@ impl AsyncWrite for L4MuxStream {
                         *write_state = WritePollState::WaitingCredit { sleep };
                         continue;
                     }
-                    let Some(tx_chan) = this.tx_chan.as_ref() else {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "L4Mux stream closed",
-                        )));
-                    };
-                    let fut = Box::pin(tx_chan.clone().reserve_owned());
-                    *write_state = WritePollState::ReservingData { fut };
+                    match self.tx_sender.poll_reserve(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(_)) => {
+                            let err = self
+                                .inner
+                                .tx
+                                .lock()
+                                .rst_error
+                                .map(error_code_to_io_error)
+                                .unwrap_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "L4Mux writer stopped",
+                                    )
+                                });
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Ready(Ok(())) => {
+                            let chunk_len = {
+                                let mut tx = self.inner.tx.lock();
+                                if let Some(code) = tx.rst_error {
+                                    self.tx_sender.abort_send();
+                                    return Poll::Ready(Err(error_code_to_io_error(code)));
+                                }
+                                if tx.tx_closed {
+                                    self.tx_sender.abort_send();
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "L4Mux write half is shut down",
+                                    )));
+                                }
+                                if tx.tx_credit == 0 {
+                                    tx.waker = Some(cx.waker().clone());
+                                    self.tx_sender.abort_send();
+                                    let sleep = Box::pin(time::sleep(L4_MUX_WRITE_IDLE_TIMEOUT));
+                                    *write_state = WritePollState::WaitingCredit { sleep };
+                                    continue;
+                                }
+                                let n = total_len
+                                    .min(L4_MUX_MAX_DATA_CHUNK)
+                                    .min(tx.tx_credit as usize);
+                                tx.tx_credit -= n as u32;
+                                n
+                            };
+                            let window_delta = self.inner.take_window_delta_for_piggyback();
+                            let mut pkt = if bufs.len() == 1 {
+                                L4MuxTcpFrame::encode_data_slice_to_zc_packet(
+                                    self.inner.id.stream_id,
+                                    !self.inner.id.is_initiator,
+                                    window_delta,
+                                    &bufs[0][..chunk_len],
+                                )
+                                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+                            } else {
+                                encode_data_slices_to_zc_packet(
+                                    self.inner.id.stream_id,
+                                    !self.inner.id.is_initiator,
+                                    window_delta,
+                                    bufs,
+                                    chunk_len,
+                                )?
+                            };
+                            pkt.set_l4_mux_shard_key(Some(self.inner.id.shard_key));
+                            if self.tx_sender.send_item(TxCommand::Data(pkt)).is_err() {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "L4Mux writer stopped",
+                                )));
+                            }
+                            return Poll::Ready(Ok(chunk_len));
+                        }
+                    }
                 }
                 WritePollState::WaitingCredit { sleep } => {
                     let has_credit = {
-                        let mut tx = this.inner.tx.lock();
+                        let mut tx = self.inner.tx.lock();
                         if tx.tx_credit > 0 {
                             true
                         } else {
@@ -741,75 +901,46 @@ impl AsyncWrite for L4MuxStream {
                     }
                     if sleep.as_mut().poll(cx).is_ready() {
                         *write_state = WritePollState::Idle;
-                        this.inner.abort_with_rst(L4MuxErrorCode::Timeout);
+                        self.inner.abort_with_rst(L4MuxErrorCode::Timeout);
                         return Poll::Ready(Err(error_code_to_io_error(L4MuxErrorCode::Timeout)));
                     }
                     return Poll::Pending;
                 }
-                WritePollState::ReservingData { fut } => match fut.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(_)) => {
-                        *write_state = WritePollState::Idle;
-                        let err = this
-                            .inner
-                            .tx
-                            .lock()
-                            .rst_error
-                            .map(error_code_to_io_error)
-                            .unwrap_or_else(|| {
-                                io::Error::new(io::ErrorKind::BrokenPipe, "L4Mux writer stopped")
-                            });
-                        return Poll::Ready(Err(err));
-                    }
-                    Poll::Ready(Ok(permit)) => {
-                        *write_state = WritePollState::Idle;
-                        let chunk_len = {
-                            let mut tx = this.inner.tx.lock();
-                            if let Some(code) = tx.rst_error {
-                                drop(permit);
-                                return Poll::Ready(Err(error_code_to_io_error(code)));
-                            }
-                            if tx.tx_closed {
-                                drop(permit);
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::BrokenPipe,
-                                    "L4Mux write half is shut down",
-                                )));
-                            }
-                            if tx.tx_credit == 0 {
-                                tx.waker = Some(cx.waker().clone());
-                                drop(permit);
-                                let sleep = Box::pin(time::sleep(L4_MUX_WRITE_IDLE_TIMEOUT));
-                                *write_state = WritePollState::WaitingCredit { sleep };
-                                continue;
-                            }
-                            let n = buf
-                                .len()
-                                .min(L4_MUX_MAX_DATA_CHUNK)
-                                .min(tx.tx_credit as usize);
-                            tx.tx_credit -= n as u32;
-                            n
-                        };
-                        let window_delta = this.inner.take_window_delta_for_piggyback();
-                        let mut pkt = L4MuxTcpFrame::encode_data_slice_to_zc_packet(
-                            this.inner.id.stream_id,
-                            !this.inner.id.is_initiator,
-                            window_delta,
-                            &buf[..chunk_len],
-                        )
-                        .map_err(|err| {
-                            io::Error::new(io::ErrorKind::InvalidInput, err.to_string())
-                        })?;
-                        pkt.set_l4_mux_shard_key(Some(this.inner.id.shard_key));
-                        permit.send(TxCommand::Data(pkt));
-                        return Poll::Ready(Ok(chunk_len));
-                    }
-                },
-                WritePollState::Flushing(_) | WritePollState::ShuttingDown(_) => {
+                WritePollState::Flushing(_) => {
                     *write_state = WritePollState::Idle;
+                }
+                WritePollState::ShuttingDown(_) => {
+                    self.tx_sender.abort_send();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "L4Mux stream is shutting down",
+                    )));
                 }
             }
         }
+    }
+}
+
+impl AsyncWrite for L4MuxStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let slice = [io::IoSlice::new(buf)];
+        self.get_mut().poll_write_slices(cx, &slice)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_write_slices(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -851,6 +982,20 @@ impl AsyncWrite for L4MuxStream {
                                 io::Error::new(io::ErrorKind::BrokenPipe, "L4Mux flush failed")
                             });
                         return Poll::Ready(Err(err));
+                    }
+                },
+                WritePollState::ShuttingDown(fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) => {
+                        *write_state = WritePollState::Idle;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(Err(err)) => {
+                        *write_state = WritePollState::Idle;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            err.to_string(),
+                        )));
                     }
                 },
                 _ => {
@@ -906,6 +1051,7 @@ impl AsyncWrite for L4MuxStream {
                     }
                 },
                 _ => {
+                    this.tx_sender.abort_send();
                     let Some(tx_chan) = this.tx_chan.clone() else {
                         return Poll::Ready(Ok(()));
                     };
@@ -1359,5 +1505,133 @@ mod tests {
             .await
             .unwrap();
         assert!(buf.iter().all(|b| *b == 0x5A));
+    }
+
+    #[tokio::test]
+    async fn test_l4_mux_window_scaling_and_vectored_write() {
+        let compact = L4MuxStreamConfig::for_tier(MemoryTier::Compact);
+        assert_eq!(compact.initial_rx_window, 1024 * 1024);
+        assert_eq!(compact.window_update_threshold, 256 * 1024);
+        assert_eq!(compact.tx_channel_capacity, 16);
+
+        let standard = L4MuxStreamConfig::for_tier(MemoryTier::Standard);
+        assert_eq!(standard.initial_rx_window, 4 * 1024 * 1024);
+        assert_eq!(standard.window_update_threshold, 1024 * 1024);
+        assert_eq!(standard.tx_channel_capacity, 32);
+
+        #[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
+        {
+            assert_eq!(L4_MUX_INITIAL_RX_WINDOW, 4 * 1024 * 1024);
+            assert_eq!(L4_MUX_WINDOW_UPDATE_THRESHOLD, 1024 * 1024);
+        }
+        #[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
+        {
+            assert_eq!(L4_MUX_INITIAL_RX_WINDOW, 1024 * 1024);
+            assert_eq!(L4_MUX_WINDOW_UPDATE_THRESHOLD, 256 * 1024);
+        }
+
+        let (mut stream, _handle, mut wire_rx, _lc) = make_test_stream(65_536);
+        assert!(stream.is_write_vectored());
+
+        let part1 = b"hello-";
+        let part2 = b"vectored-";
+        let part3 = b"l4mux";
+        let slices = [
+            io::IoSlice::new(part1),
+            io::IoSlice::new(part2),
+            io::IoSlice::new(part3),
+        ];
+        let written = stream.write_vectored(&slices).await.unwrap();
+        assert_eq!(written, part1.len() + part2.len() + part3.len());
+
+        let (_, _, reliable, pkt) = wire_rx.recv().await.unwrap();
+        assert!(reliable);
+        let L4MuxTcpFrame::Data(frame) = L4MuxTcpFrame::decode_slice(pkt.payload()).unwrap() else {
+            panic!("expected Data frame");
+        };
+        assert_eq!(frame.payload.as_ref(), b"hello-vectored-l4mux");
+    }
+
+    struct GatedMockTransport {
+        tx: mpsc::UnboundedSender<(PeerId, bool, bool, ZCPacket)>,
+        gate: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl L4MuxTransport for GatedMockTransport {
+        async fn send_l4_mux_packet(
+            &self,
+            dst_peer_id: PeerId,
+            is_exit_node: bool,
+            reliable: bool,
+            packet: ZCPacket,
+        ) -> anyhow::Result<()> {
+            self.gate.notified().await;
+            self.tx
+                .send((dst_peer_id, is_exit_node, reliable, packet))
+                .map_err(|_| anyhow::anyhow!("gated mock transport closed"))
+        }
+
+        fn try_send_l4_mux_packet(
+            &self,
+            dst_peer_id: PeerId,
+            is_exit_node: bool,
+            packet: ZCPacket,
+        ) -> anyhow::Result<()> {
+            self.tx
+                .send((dst_peer_id, is_exit_node, false, packet))
+                .map_err(|_| anyhow::anyhow!("gated mock transport closed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_l4_mux_poll_flush_and_write_do_not_cancel_pending_shutdown() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(Notify::new());
+        let transport = Arc::new(GatedMockTransport {
+            tx,
+            gate: gate.clone(),
+        });
+        let lifecycle = Arc::new(MockLifecycle::default());
+        let id = L4MuxStreamIdentity {
+            remote_peer_id: 2,
+            initiator_epoch: 0x1122_3344,
+            stream_id: 7,
+            is_initiator: true,
+            is_exit_node: false,
+            shard_key: 9,
+        };
+        let (mut stream, _handle) = L4MuxStream::new(id, 65_536, transport, lifecycle);
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        // Let the background writer task dequeue TxCommand::Fin and block on gate.notified().
+        tokio::task::yield_now().await;
+
+        let write_err = match Pin::new(&mut stream).poll_write(&mut cx, b"after-fin") {
+            Poll::Ready(Err(err)) => err,
+            other => {
+                panic!("poll_write during ShuttingDown must fail with BrokenPipe, got {other:?}")
+            }
+        };
+        assert_eq!(write_err.kind(), io::ErrorKind::BrokenPipe);
+
+        // poll_flush must continue polling the in-flight ShuttingDown future, not replace it.
+        assert!(Pin::new(&mut stream).poll_flush(&mut cx).is_pending());
+
+        gate.notify_waiters();
+        let (_, _, reliable, pkt) = time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("Fin must be delivered after gate opens")
+            .expect("transport open");
+        assert!(reliable);
+        assert!(matches!(
+            L4MuxTcpFrame::decode_slice(pkt.payload()).unwrap(),
+            L4MuxTcpFrame::Fin(_)
+        ));
+
+        Pin::new(&mut stream).flush().await.unwrap();
     }
 }

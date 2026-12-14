@@ -121,6 +121,10 @@ where
     ) -> io::Result<()> {
         Ok(())
     }
+
+    fn udp_session_drops_counter(&self) -> Option<crate::foundation::stats::CounterHandle> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -365,6 +369,18 @@ pub trait VirtualUdpSocketFactory: Send + Sync + 'static {
     type Socket: VirtualUdpSocket;
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>>;
+
+    fn udp_session_drops_counter(&self) -> Option<crate::foundation::stats::CounterHandle> {
+        None
+    }
+
+    fn attach_udp_session_drops_counter(&self, _counter: crate::foundation::stats::CounterHandle) {}
+
+    fn memory_tier(&self) -> crate::config::MemoryTier {
+        crate::config::MemoryTier::default()
+    }
+
+    fn attach_memory_tier(&self, _tier: crate::config::MemoryTier) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

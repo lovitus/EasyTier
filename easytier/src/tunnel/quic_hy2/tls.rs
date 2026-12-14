@@ -275,8 +275,10 @@ pub async fn client_authenticate_stream0(
     secret_key: &[u8; 32],
     local_rx_bps: u64,
 ) -> Result<(SendStream, AuthOutcome), TunnelError> {
+    let deadline = tokio::time::Instant::now() + CLIENT_AUTH_TIMEOUT;
     let ekm = export_session_ekm(conn)?;
-    let ctrl_send = open_h3_control_stream(conn, CLIENT_AUTH_TIMEOUT).await?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ctrl_send = open_h3_control_stream(conn, remaining).await?;
 
     let mut client_nonce = [0u8; NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut client_nonce);
@@ -290,7 +292,7 @@ pub async fn client_authenticate_stream0(
     preface.extend_from_slice(&local_rx_bps.to_be_bytes());
     append_random_h3_grease_frame(&mut preface);
 
-    tokio::time::timeout(CLIENT_AUTH_TIMEOUT, async {
+    tokio::time::timeout_at(deadline, async {
         send.write_all(&preface)
             .await
             .map_err(|e| TunnelError::ProtocolError(format!("quic-hy2 auth write failed: {e}")))?;
@@ -368,19 +370,32 @@ async fn read_client_preface_or_detect_probe(recv: &mut RecvStream) -> PrefaceRe
 
 /// Accepts Control Stream 0 on an incoming QUIC connection, eagerly opening the RFC 9114
 /// unidirectional HTTP/3 Control Stream (`0x00 || SETTINGS`), enforcing mutual TLS 1.3 EKM HMAC
-/// authentication within 3s, and serving an RFC 9114/9204 HTTP/3 `404` decoy to any unauthorized probe.
+/// authentication within a single cumulative 3s deadline, and serving an RFC 9114/9204 HTTP/3
+/// `404` decoy (outside any concurrency permit) to any unauthorized probe.
 pub async fn server_authenticate_connection(
     conn: &Connection,
     secret_key: &[u8; 32],
     server_rx_bps: u64,
 ) -> Result<(SendStream, RecvStream, SendStream, AuthOutcome), TunnelError> {
-    let ekm = export_session_ekm(conn)?;
-    let ctrl_send = open_h3_control_stream(conn, SERVER_AUTH_TIMEOUT).await?;
+    server_authenticate_connection_with_permit(conn, secret_key, server_rx_bps, None).await
+}
 
-    let accepted = tokio::time::timeout(SERVER_AUTH_TIMEOUT, conn.accept_bi()).await;
+pub async fn server_authenticate_connection_with_permit(
+    conn: &Connection,
+    secret_key: &[u8; 32],
+    server_rx_bps: u64,
+    mut permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<(SendStream, RecvStream, SendStream, AuthOutcome), TunnelError> {
+    let deadline = tokio::time::Instant::now() + SERVER_AUTH_TIMEOUT;
+    let ekm = export_session_ekm(conn)?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ctrl_send = open_h3_control_stream(conn, remaining).await?;
+
+    let accepted = tokio::time::timeout_at(deadline, conn.accept_bi()).await;
     let (mut send, mut recv) = match accepted {
         Ok(Ok(streams)) => streams,
         Ok(Err(err)) => {
+            drop(permit.take());
             conn.close(H3_NO_ERROR_CODE.into(), b"");
             return Err(TunnelError::ProtocolError(format!(
                 "quic-hy2 accept_bi failed: {err}"
@@ -389,6 +404,7 @@ pub async fn server_authenticate_connection(
         Err(_) => {
             // Prober opened TLS/QUIC session without opening a request stream: unidirectional
             // HTTP/3 control stream SETTINGS was already sent; close cleanly with H3_NO_ERROR.
+            drop(permit.take());
             conn.close(H3_NO_ERROR_CODE.into(), b"");
             drop(ctrl_send);
             return Err(TunnelError::InvalidPacket(
@@ -397,20 +413,19 @@ pub async fn server_authenticate_connection(
         }
     };
 
-    let preface = match tokio::time::timeout(
-        SERVER_AUTH_TIMEOUT,
-        read_client_preface_or_detect_probe(&mut recv),
-    )
-    .await
-    {
-        Ok(PrefaceReadResult::Complete(buf)) => buf,
-        Ok(PrefaceReadResult::InvalidOrProbe) | Err(_) => {
-            emit_h3_decoy_and_close(conn, send, ctrl_send).await;
-            return Err(TunnelError::InvalidPacket(
-                "quic-hy2 unauthorized probe served HTTP/3 404 decoy".to_owned(),
-            ));
-        }
-    };
+    let preface =
+        match tokio::time::timeout_at(deadline, read_client_preface_or_detect_probe(&mut recv))
+            .await
+        {
+            Ok(PrefaceReadResult::Complete(buf)) => buf,
+            Ok(PrefaceReadResult::InvalidOrProbe) | Err(_) => {
+                drop(permit.take());
+                emit_h3_decoy_and_close(conn, send, ctrl_send).await;
+                return Err(TunnelError::InvalidPacket(
+                    "quic-hy2 unauthorized probe served HTTP/3 404 decoy".to_owned(),
+                ));
+            }
+        };
 
     let body = &preface[CLIENT_PREFACE_HEADER.len()..];
     let mut client_nonce = [0u8; NONCE_LEN];
@@ -418,17 +433,19 @@ pub async fn server_authenticate_connection(
     let client_tag = &body[NONCE_LEN..NONCE_LEN + HMAC_LEN];
 
     if !verify_client_mac(secret_key, &ekm, &client_nonce, client_tag) {
+        drop(permit.take());
         emit_h3_decoy_and_close(conn, send, ctrl_send).await;
         return Err(TunnelError::InvalidPacket(
             "quic-hy2 wrong network secret served HTTP/3 404 decoy".to_owned(),
         ));
     }
 
-    if let Err(err) = tokio::time::timeout(SERVER_AUTH_TIMEOUT, consume_h3_grease_frame(&mut recv))
+    if let Err(err) = tokio::time::timeout_at(deadline, consume_h3_grease_frame(&mut recv))
         .await
         .map_err(TunnelError::Timeout)
         .and_then(|res| res)
     {
+        drop(permit.take());
         emit_h3_decoy_and_close(conn, send, ctrl_send).await;
         return Err(err);
     }
@@ -448,7 +465,7 @@ pub async fn server_authenticate_connection(
     reply.extend_from_slice(&server_rx_bps.to_be_bytes());
     append_random_h3_grease_frame(&mut reply);
 
-    tokio::time::timeout(SERVER_AUTH_TIMEOUT, send.write_all(&reply))
+    tokio::time::timeout_at(deadline, send.write_all(&reply))
         .await
         .map_err(TunnelError::Timeout)?
         .map_err(|e| {

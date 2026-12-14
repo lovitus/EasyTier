@@ -473,7 +473,10 @@ mod tests {
     async fn full_reply_queue_does_not_wait_or_create_delivery_tasks() {
         let (sender, mut receiver) = crate::peers::create_packet_recv_chan();
         let state = MagicDnsResolverState::new(sender.clone(), 42);
-        while sender.try_send(ZCPacket::new_with_payload(b"queued")) {}
+        let mut expected_queued = 0;
+        while sender.try_send(ZCPacket::new_with_payload(b"queued")) {
+            expected_queued += 1;
+        }
         let resolver = Arc::new(SlowResolver::default());
         let filter = magic_dns_packet_filter(
             "100.100.100.101".parse().unwrap(),
@@ -524,7 +527,7 @@ mod tests {
             assert_eq!(packet.payload(), b"queued");
             queued += 1;
         }
-        assert_eq!(queued, 128);
+        assert_eq!(queued, expected_queued);
     }
 
     #[tokio::test]

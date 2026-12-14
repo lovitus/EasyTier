@@ -23,6 +23,18 @@ mod stealth_auto_mesh;
 #[cfg(all(feature = "smoltcp", feature = "socks5", feature = "quic"))]
 mod l4_mux_e2e;
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "tun",
+    feature = "quic",
+    feature = "tls-stealth",
+    feature = "socks5",
+    feature = "smoltcp",
+    feature = "wireguard",
+    feature = "websocket"
+))]
+mod high_bdp_netns;
+
 use crate::instance::test_instance::TestInstance as Instance;
 use easytier_core::config::PeerId;
 

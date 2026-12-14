@@ -216,6 +216,13 @@ pub enum MetricName {
     CompressionBytesTxAfter,
 
     TcpProxyConnect,
+
+    /// Packets dropped because the host NIC packet channel was full
+    NicChannelDrops,
+    /// Packets dropped because MpscTunnel queue residence exceeded max_queue_delay_us
+    MpscExpiredDrops,
+    /// Packets dropped because the UDP session queue was full
+    UdpSessionDrops,
 }
 
 impl fmt::Display for MetricName {
@@ -326,6 +333,10 @@ impl fmt::Display for MetricName {
             MetricName::CompressionBytesTxAfter => write!(f, "compression_bytes_tx_after"),
 
             MetricName::TcpProxyConnect => write!(f, "tcp_proxy_connect"),
+
+            MetricName::NicChannelDrops => write!(f, "nic_channel_drops"),
+            MetricName::MpscExpiredDrops => write!(f, "mpsc_expired_drops"),
+            MetricName::UdpSessionDrops => write!(f, "udp_session_drops"),
         }
     }
 }

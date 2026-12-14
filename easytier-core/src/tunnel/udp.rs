@@ -127,7 +127,11 @@ impl Sink<SinkItem> for UdpTunnelSink {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Pin::new(&mut self.get_mut().session_send_tx)
+        let this = self.get_mut();
+        if *this.closed.borrow() {
+            return Poll::Ready(Err(TunnelError::Shutdown));
+        }
+        Pin::new(&mut this.session_send_tx)
             .poll_flush(cx)
             .map_err(ring_socket_error_to_tunnel)
     }

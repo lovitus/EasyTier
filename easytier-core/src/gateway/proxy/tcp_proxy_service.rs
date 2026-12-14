@@ -311,7 +311,12 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             .local_inet
             .map(|inet| inet.address())
             .unwrap_or(std::net::Ipv4Addr::new(192, 88, 99, 254));
-        let stack = SmolTcpStack::new(local_ip, self.mode.smoltcp_listener_port()).await?;
+        let stack = SmolTcpStack::new_with_tier(
+            local_ip,
+            self.mode.smoltcp_listener_port(),
+            self.runtime.memory_tier(),
+        )
+        .await?;
         self.engine.set_local_port(stack.local_port());
 
         let mut output_rx = stack.take_output_rx().await?;
@@ -431,7 +436,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         self: Arc<Self>,
         generation: u64,
         socket_addr: std::net::SocketAddr,
-        src_stream: Box<dyn TcpProxyStream>,
+        mut src_stream: Box<dyn TcpProxyStream>,
     ) {
         let snapshot = self.runtime.proxy_runtime_snapshot();
         let Some(entry) = self
@@ -442,6 +447,10 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                 ?socket_addr,
                 "tcp connection from unknown source, ignore it"
             );
+            spawn_tcp_proxy_task(&self.lifecycle, generation, &self.tasks, async move {
+                let _ = timeout(Duration::from_secs(2), src_stream.shutdown()).await;
+                drop(src_stream);
+            });
             return;
         };
         tracing::info!(
@@ -472,6 +481,9 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                 "nat dst port {} is in running listeners, ignore it",
                 entry.real_dst().port()
             );
+            entry.set_state(TcpNatEntryState::ClosingSrc);
+            let _ = timeout(Duration::from_secs(2), src_stream.shutdown()).await;
+            drop(src_stream);
             entry.set_state(TcpNatEntryState::Closed);
             service.engine.remove_entry(entry.id());
             return;
@@ -491,6 +503,9 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
 
         let Ok(dst_stream) = service.connector.connect(ctx.src, socket_dst).await else {
             tracing::error!("connect to dst failed: {:?}", entry);
+            entry.set_state(TcpNatEntryState::ClosingSrc);
+            let _ = timeout(Duration::from_secs(2), src_stream.shutdown()).await;
+            drop(src_stream);
             entry.set_state(TcpNatEntryState::Closed);
             service.engine.remove_entry(entry.id());
             return;

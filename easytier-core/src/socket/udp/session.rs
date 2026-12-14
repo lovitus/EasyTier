@@ -8,6 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use atomic_shim::AtomicU64;
 use bytes::BytesMut;
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
@@ -815,11 +816,15 @@ pub(super) struct UdpSessionRingParts {
     pub(super) close_rx: watch::Receiver<bool>,
 }
 
+#[allow(dead_code)]
 pub(super) fn create_udp_session_rings() -> UdpSessionRingParts {
-    let (session_recv_rx_socket, session_recv_tx_socket) =
-        RingSocket::pair(UDP_SESSION_QUEUE_CAPACITY);
-    let (session_send_rx_socket, session_send_tx_socket) =
-        RingSocket::pair(UDP_SESSION_QUEUE_CAPACITY);
+    create_udp_session_rings_with_capacity(UDP_SESSION_QUEUE_CAPACITY)
+}
+
+pub(super) fn create_udp_session_rings_with_capacity(queue_capacity: usize) -> UdpSessionRingParts {
+    let queue_capacity = queue_capacity.max(1);
+    let (session_recv_rx_socket, session_recv_tx_socket) = RingSocket::pair(queue_capacity);
+    let (session_send_rx_socket, session_send_tx_socket) = RingSocket::pair(queue_capacity);
     let (session_recv_rx, _unused_session_recv_tx) = session_recv_rx_socket.split();
     let (_unused_session_recv_peer_rx, session_recv_tx) = session_recv_tx_socket.split();
     let (session_send_rx, _unused_session_send_peer_tx) = session_send_rx_socket.split();
@@ -900,6 +905,44 @@ pub(super) enum UdpSessionEnqueuePolicy {
     Reliable,
 }
 
+#[derive(Default)]
+pub(super) struct UdpSessionDropStats {
+    counter: Option<crate::foundation::stats::CounterHandle>,
+    logged_drops: AtomicU64,
+}
+
+impl std::fmt::Debug for UdpSessionDropStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpSessionDropStats")
+            .field("has_counter", &self.counter.is_some())
+            .field("logged_drops", &self.logged_drops.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl UdpSessionDropStats {
+    pub(super) fn new(counter: Option<crate::foundation::stats::CounterHandle>) -> Self {
+        Self {
+            counter,
+            logged_drops: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn record_drop(&self, policy: UdpSessionEnqueuePolicy) {
+        if let Some(counter) = &self.counter {
+            counter.inc();
+        }
+        let drops = self.logged_drops.fetch_add(1, Ordering::Relaxed) + 1;
+        if drops == 1 || drops.is_power_of_two() {
+            tracing::debug!(
+                ?policy,
+                drops,
+                "udp session data queue full; dropped packet"
+            );
+        }
+    }
+}
+
 async fn forward_udp_session_to_socket<S>(
     socket: Arc<S>,
     peer_addr: SocketAddr,
@@ -909,65 +952,81 @@ async fn forward_udp_session_to_socket<S>(
 ) where
     S: VirtualUdpSocket,
 {
-    loop {
-        let Some(outbound) = outgoing.next().await else {
+    let mut batch = Vec::with_capacity(32);
+    'outer: loop {
+        let Some(first) = outgoing.next().await else {
             break;
         };
-        let outbound = match outbound {
-            Ok(outbound) => outbound,
-            Err(err) => {
-                tracing::debug!(?err, ?peer_addr, "udp session outgoing ring closed");
-                close.close();
-                break;
+        batch.push(first);
+        while batch.len() < 32 {
+            match futures::poll!(outgoing.next()) {
+                std::task::Poll::Ready(Some(next)) => batch.push(next),
+                std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
             }
-        };
-        let (datagram, completion) = match outbound {
-            UdpSessionOutbound::Datagram {
-                payload,
-                completion,
-            } => {
-                let payload_len = payload.len();
-                let datagram = match codec.encode(&payload) {
-                    Ok(datagram) => datagram.freeze(),
-                    Err(err) => {
-                        tracing::debug!(
-                            ?err,
-                            ?peer_addr,
-                            ?codec,
-                            "udp session datagram encode error"
-                        );
+        }
+
+        for outbound in batch.drain(..) {
+            let outbound = match outbound {
+                Ok(outbound) => outbound,
+                Err(err) => {
+                    tracing::debug!(?err, ?peer_addr, "udp session outgoing ring closed");
+                    close.close();
+                    break 'outer;
+                }
+            };
+            let (datagram, completion) = match outbound {
+                UdpSessionOutbound::Datagram {
+                    payload,
+                    completion,
+                } => {
+                    let payload_len = payload.len();
+                    let datagram = match codec.encode(&payload) {
+                        Ok(datagram) => datagram.freeze(),
+                        Err(err) => {
+                            tracing::debug!(
+                                ?err,
+                                ?peer_addr,
+                                ?codec,
+                                "udp session datagram encode error"
+                            );
+                            let _ = completion.send(Err(err));
+                            close.close();
+                            break 'outer;
+                        }
+                    };
+                    (datagram, Some((completion, payload_len)))
+                }
+                UdpSessionOutbound::TunnelPacket(packet) => {
+                    let datagram = match codec.encode_tunnel_packet(packet) {
+                        Ok(datagram) => datagram,
+                        Err(err) => {
+                            tracing::debug!(
+                                ?err,
+                                ?peer_addr,
+                                ?codec,
+                                "udp tunnel packet encode error"
+                            );
+                            close.close();
+                            break 'outer;
+                        }
+                    };
+                    (datagram, None)
+                }
+            };
+            match socket.send_to(&datagram, peer_addr).await {
+                Ok(_) => {
+                    if let Some((completion, payload_len)) = completion {
+                        let _ = completion.send(Ok(payload_len));
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(?err, ?peer_addr, "udp session send error");
+                    if let Some((completion, _)) = completion {
                         let _ = completion.send(Err(err));
-                        close.close();
-                        break;
                     }
-                };
-                (datagram, Some((completion, payload_len)))
-            }
-            UdpSessionOutbound::TunnelPacket(packet) => {
-                let datagram = match codec.encode_tunnel_packet(packet) {
-                    Ok(datagram) => datagram,
-                    Err(err) => {
-                        tracing::debug!(?err, ?peer_addr, ?codec, "udp tunnel packet encode error");
-                        close.close();
-                        break;
-                    }
-                };
-                (datagram, None)
-            }
-        };
-        match socket.send_to(&datagram, peer_addr).await {
-            Ok(_) => {
-                if let Some((completion, payload_len)) = completion {
-                    let _ = completion.send(Ok(payload_len));
+                    close.close();
+                    break 'outer;
                 }
-            }
-            Err(err) => {
-                tracing::debug!(?err, ?peer_addr, "udp session send error");
-                if let Some((completion, _)) = completion {
-                    let _ = completion.send(Err(err));
-                }
-                close.close();
-                break;
             }
         }
     }
@@ -1003,6 +1062,7 @@ pub(super) fn dispatch_payload_to_session(
     incoming: &Arc<StdMutex<RingSocketSender<UdpSessionDatagram>>>,
     payload: impl Into<UdpSessionDatagram>,
     policy: UdpSessionEnqueuePolicy,
+    drop_stats: Option<&UdpSessionDropStats>,
 ) -> bool {
     let payload = payload.into();
     let result = {
@@ -1015,7 +1075,9 @@ pub(super) fn dispatch_payload_to_session(
     match result {
         Ok(()) => true,
         Err(RingSocketSendError::Full(_)) => {
-            tracing::trace!(?policy, "udp session data queue full");
+            if let Some(drop_stats) = drop_stats {
+                drop_stats.record_drop(policy);
+            }
             true
         }
         Err(RingSocketSendError::Closed(_)) => false,
@@ -1130,6 +1192,7 @@ mod tests {
                         &incoming,
                         BytesMut::from(&buf[..len]),
                         UdpSessionEnqueuePolicy::Reliable,
+                        None,
                     ) {
                         close.close();
                         break;

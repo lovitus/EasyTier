@@ -94,12 +94,12 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         if let (Some(IpAddr::V6(src)), Some(ifindex), SocketAddr::V6(dst)) =
             (meta.src_ip, meta.src_ifindex, addr)
         {
-            return udp_src::send_to_with_src_ipv6(&self.socket, src, ifindex, dst, data);
+            return udp_src::send_to_with_src_ipv6(&self.socket, src, ifindex, dst, data).await;
         }
         if let Some(src_ip) = meta.src_ip {
             return udp_src::send_to_with_src_ip(&self.socket, src_ip, addr, data).await;
         }
-        self.socket.try_send_to(data, addr)
+        self.socket.send_to(data, addr).await
     }
 
     async fn recv_from_with_meta(

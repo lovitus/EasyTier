@@ -124,16 +124,34 @@ impl PacketRecvChan {
     }
 }
 
+const PACKET_RECV_CHAN_CAPACITY: usize = crate::config::memory_tier::packet_recv_chan_capacity(
+    crate::config::MemoryTier::default_const(),
+);
+
 pub struct PacketRecvChanReceiver(tokio::sync::mpsc::Receiver<PeerPacketEnvelope>);
 
 impl PacketRecvChanReceiver {
     pub async fn recv(&mut self) -> Option<ZCPacket> {
         self.0.recv().await.map(|envelope| envelope.packet)
     }
+
+    pub(crate) async fn recv_batch(
+        &mut self,
+        buffer: &mut Vec<PeerPacketEnvelope>,
+        limit: usize,
+    ) -> usize {
+        self.0.recv_many(buffer, limit).await
+    }
 }
 
 pub fn create_packet_recv_chan() -> (PacketRecvChan, PacketRecvChanReceiver) {
-    let (sender, receiver) = tokio::sync::mpsc::channel(128);
+    create_packet_recv_chan_with_capacity(PACKET_RECV_CHAN_CAPACITY)
+}
+
+pub fn create_packet_recv_chan_with_capacity(
+    capacity: usize,
+) -> (PacketRecvChan, PacketRecvChanReceiver) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(capacity.max(1));
     (PacketRecvChan(sender), PacketRecvChanReceiver(receiver))
 }
 
@@ -196,6 +214,13 @@ impl From<Option<ZCPacket>> for PeerPacketFilterResult {
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub trait PeerPacketFilter {
+    fn try_process_packet_from_peer_sync(
+        &self,
+        zc_packet: ZCPacket,
+    ) -> Result<PeerPacketFilterResult, ZCPacket> {
+        Err(zc_packet)
+    }
+
     async fn try_process_packet_from_peer(&self, zc_packet: ZCPacket) -> PeerPacketFilterResult {
         PeerPacketFilterResult::Pass(zc_packet)
     }

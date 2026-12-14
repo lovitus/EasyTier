@@ -273,7 +273,7 @@ pub(crate) async fn send_to_with_src_ip(
         (IpAddr::V6(src), SocketAddr::V6(dst)) => {
             socket
                 .async_io(tokio::io::Interest::WRITABLE, || {
-                    send_to_with_src_ipv6(socket, src, 0, dst, buf)
+                    send_to_with_src_ipv6_raw(socket, src, 0, dst, buf)
                 })
                 .await
         }
@@ -339,7 +339,9 @@ fn send_to_with_src_ip_raw(
             };
             send_to_with_src_ipv4(socket, src, SocketAddrV4::new(mapped_dst, dst.port()), buf)
         }
-        (IpAddr::V6(src), SocketAddr::V6(dst)) => send_to_with_src_ipv6(socket, src, 0, dst, buf),
+        (IpAddr::V6(src), SocketAddr::V6(dst)) => {
+            send_to_with_src_ipv6_raw(socket, src, 0, dst, buf)
+        }
         (src, dst) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("source address {src} does not match destination {dst} family"),
@@ -506,7 +508,21 @@ fn send_to_with_src_ipv4(
     socket.try_send_to(buf, SocketAddr::V4(dst_addr))
 }
 
-pub(crate) fn send_to_with_src_ipv6(
+pub(crate) async fn send_to_with_src_ipv6(
+    socket: &UdpSocket,
+    src_ip: Ipv6Addr,
+    src_ifindex: u32,
+    dst_addr: SocketAddrV6,
+    buf: &[u8],
+) -> io::Result<usize> {
+    socket
+        .async_io(tokio::io::Interest::WRITABLE, || {
+            send_to_with_src_ipv6_raw(socket, src_ip, src_ifindex, dst_addr, buf)
+        })
+        .await
+}
+
+fn send_to_with_src_ipv6_raw(
     socket: &UdpSocket,
     src_ip: Ipv6Addr,
     src_ifindex: u32,
@@ -597,7 +613,7 @@ pub(crate) fn send_to_with_src_ipv6(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn send_to_with_src_ipv6(
+pub(crate) async fn send_to_with_src_ipv6(
     _socket: &UdpSocket,
     _src_ip: Ipv6Addr,
     _src_ifindex: u32,

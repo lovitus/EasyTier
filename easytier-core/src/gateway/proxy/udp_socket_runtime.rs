@@ -360,6 +360,10 @@ where
     fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool {
         self.policy.is_ip_local_virtual_ip(ip)
     }
+
+    fn memory_tier(&self) -> crate::config::MemoryTier {
+        self.policy.memory_tier()
+    }
 }
 
 #[async_trait::async_trait]

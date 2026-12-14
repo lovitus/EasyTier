@@ -38,12 +38,16 @@ use super::{
     SharedVirtualNicMemberId, SharedVirtualNicMemberRegistrationId,
 };
 
-const MEMBER_TUNNEL_BUFFER_SIZE: usize = 1024;
+#[allow(dead_code)]
+const MEMBER_TUNNEL_BUFFER_SIZE: usize = crate::common::memory_tier::member_tunnel_buffer_size(
+    easytier_core::config::MemoryTier::default_const(),
+);
 const FLOW_OWNER_LIMIT: usize = 4096;
 // Match the core UDP proxy's idle lifetime; reclaim lazily under table pressure.
 const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const DISPATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-const DISPATCHER_TUN_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const DISPATCHER_TUN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const DISPATCHER_BATCH_LIMIT: usize = 32;
 
 #[cfg(any(mobile, all(test, unix)))]
 struct SharedVirtualNicMobileTunUpdate {
@@ -103,7 +107,10 @@ impl SharedVirtualNicMemberTunnelTable {
         let control_sender = self
             .control_sender()
             .ok_or_else(|| anyhow::anyhow!("shared virtual nic dispatcher is not running"))?;
-        let (member_socket, dispatcher_socket) = create_ring_socket_pair(MEMBER_TUNNEL_BUFFER_SIZE);
+        let (member_socket, dispatcher_socket) =
+            create_ring_socket_pair(crate::common::memory_tier::member_tunnel_buffer_size(
+                crate::common::memory_tier::host_memory_tier(),
+            ));
         let (stream, sink) = split_ring_socket(dispatcher_socket);
         let entry = SharedVirtualNicMemberTunnelEntry {
             registration_id,
@@ -700,22 +707,57 @@ impl SharedVirtualNicDispatcherTask {
                     }
                 }
                 (member_id, packet) = self.state.next_member_packet() => {
-                    let Some(packet) = packet else {
+                    let mut pending_batch = Vec::with_capacity(DISPATCHER_BATCH_LIMIT);
+                    let mut processed = 1usize;
+                    if let Some(packet) = packet {
+                        if let Some(prepared) = self.state.prepare_member_packet_to_tun(member_id, packet) {
+                            pending_batch.push(prepared);
+                        }
+                    } else {
                         self.state.close_member(member_id);
-                        continue;
-                    };
-                    let Some(packet) = self.state.prepare_member_packet_to_tun(member_id, packet) else {
-                        continue;
-                    };
-                    let Some(sink) = self.tun_sink.as_mut() else {
-                        break;
-                    };
-                    if let Err(err) = async {
-                        tokio::time::timeout(DISPATCHER_TUN_WRITE_TIMEOUT, sink.send(packet)).await??;
-                        Ok::<(), Error>(())
-                    }.await {
-                        tracing::error!(?err, "shared virtual nic write to tun failed");
-                        break;
+                    }
+                    while processed < DISPATCHER_BATCH_LIMIT {
+                        let Some((next_member_id, next_packet)) = self.state.try_next_member_packet() else {
+                            break;
+                        };
+                        processed += 1;
+                        if let Some(next_packet) = next_packet {
+                            if let Some(prepared) = self
+                                .state
+                                .prepare_member_packet_to_tun(next_member_id, next_packet)
+                            {
+                                pending_batch.push(prepared);
+                            }
+                        } else {
+                            self.state.close_member(next_member_id);
+                        }
+                    }
+                    if !pending_batch.is_empty() {
+                        let Some(sink) = self.tun_sink.as_mut() else {
+                            break;
+                        };
+                        match tokio::time::timeout(DISPATCHER_TUN_WRITE_TIMEOUT, async {
+                            for pkt in pending_batch {
+                                sink.feed(pkt).await?;
+                            }
+                            sink.flush().await?;
+                            Ok::<(), Error>(())
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                tracing::error!(?err, "shared virtual nic write to tun failed");
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::error!(?err, "shared virtual nic write to tun timed out");
+                                break;
+                            }
+                        }
+                    }
+                    for _ in 1..processed {
+                        tokio::task::consume_budget().await;
                     }
                 }
                 packet = async {
@@ -724,13 +766,51 @@ impl SharedVirtualNicDispatcherTask {
                         None => std::future::pending().await,
                     }
                 } => {
+                    let mut processed = 0usize;
+                    let mut stream_closed_or_err = false;
                     match packet {
-                        Some(Ok(packet)) => self.state.forward_tun_packet_to_member(packet),
+                        Some(Ok(packet)) => {
+                            self.state.forward_tun_packet_to_member(packet);
+                            processed += 1;
+                            while processed < DISPATCHER_BATCH_LIMIT {
+                                let Some(stream) = self.tun_stream.as_mut() else {
+                                    stream_closed_or_err = true;
+                                    break;
+                                };
+                                match Pin::new(stream)
+                                    .poll_next(&mut Context::from_waker(noop_waker_ref()))
+                                {
+                                    Poll::Ready(Some(Ok(next_pkt))) => {
+                                        self.state.forward_tun_packet_to_member(next_pkt);
+                                        processed += 1;
+                                    }
+                                    Poll::Ready(Some(Err(err))) => {
+                                        tracing::error!(
+                                            ?err,
+                                            "shared virtual nic read from tun failed"
+                                        );
+                                        stream_closed_or_err = true;
+                                        break;
+                                    }
+                                    Poll::Ready(None) => {
+                                        stream_closed_or_err = true;
+                                        break;
+                                    }
+                                    Poll::Pending => break,
+                                }
+                            }
+                        }
                         Some(Err(err)) => {
                             tracing::error!(?err, "shared virtual nic read from tun failed");
                             break;
                         }
                         None => break,
+                    }
+                    if stream_closed_or_err {
+                        break;
+                    }
+                    for _ in 1..processed {
+                        tokio::task::consume_budget().await;
                     }
                 }
 
@@ -829,6 +909,8 @@ struct SharedVirtualNicDispatcherState {
     source_table: SharedVirtualNicSourceTable,
     // Mobile VPNs can supply synthetic sources, unlike desktop subnet forwarding.
     translate_unknown_sources: bool,
+    member_ring_drops: u64,
+    last_ring_drop_warn: Option<Instant>,
 }
 
 impl SharedVirtualNicDispatcherState {
@@ -903,25 +985,52 @@ impl SharedVirtualNicDispatcherState {
         }
     }
 
+    fn poll_next_member_packet(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<(SharedVirtualNicMemberId, Option<ZCPacket>)> {
+        // Resume after the last ready member, wrapping once to keep busy members fair.
+        let last = self.last_polled_member;
+        for (member_id, entry) in self.members.range_mut((Excluded(last), Unbounded)) {
+            if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(cx) {
+                self.last_polled_member = *member_id;
+                return Poll::Ready((*member_id, packet.and_then(Result::ok)));
+            }
+        }
+        for (member_id, entry) in self.members.range_mut((Unbounded, Included(last))) {
+            if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(cx) {
+                self.last_polled_member = *member_id;
+                return Poll::Ready((*member_id, packet.and_then(Result::ok)));
+            }
+        }
+        Poll::Pending
+    }
+
     async fn next_member_packet(&mut self) -> (SharedVirtualNicMemberId, Option<ZCPacket>) {
-        poll_fn(|cx| {
-            // Resume after the last ready member, wrapping once to keep busy members fair.
-            let last = self.last_polled_member;
-            for (member_id, entry) in self.members.range_mut((Excluded(last), Unbounded)) {
-                if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(cx) {
-                    self.last_polled_member = *member_id;
-                    return Poll::Ready((*member_id, packet.and_then(Result::ok)));
-                }
-            }
-            for (member_id, entry) in self.members.range_mut((Unbounded, Included(last))) {
-                if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(cx) {
-                    self.last_polled_member = *member_id;
-                    return Poll::Ready((*member_id, packet.and_then(Result::ok)));
-                }
-            }
-            Poll::Pending
-        })
-        .await
+        poll_fn(|cx| self.poll_next_member_packet(cx)).await
+    }
+
+    fn try_next_member_packet(&mut self) -> Option<(SharedVirtualNicMemberId, Option<ZCPacket>)> {
+        match self.poll_next_member_packet(&mut Context::from_waker(noop_waker_ref())) {
+            Poll::Ready(item) => Some(item),
+            Poll::Pending => None,
+        }
+    }
+
+    fn record_member_ring_drop(&mut self, member_id: SharedVirtualNicMemberId) {
+        self.member_ring_drops = self.member_ring_drops.saturating_add(1);
+        let now = Instant::now();
+        let should_warn = self
+            .last_ring_drop_warn
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5));
+        if should_warn {
+            self.last_ring_drop_warn = Some(now);
+            tracing::warn!(
+                %member_id,
+                drops = self.member_ring_drops,
+                "dropping packet because shared virtual nic member ring buffer is full"
+            );
+        }
     }
 
     fn close_all(&mut self) {
@@ -1025,7 +1134,10 @@ impl SharedVirtualNicDispatcherState {
         };
         // Check queue capacity before allocating a flow, and never await a slow member.
         match Pin::new(&mut entry.sink).poll_ready(&mut Context::from_waker(noop_waker_ref())) {
-            Poll::Pending => return false,
+            Poll::Pending => {
+                self.record_member_ring_drop(member_id);
+                return false;
+            }
             Poll::Ready(Err(_)) => {
                 self.close_member(member_id);
                 return false;
@@ -3854,5 +3966,32 @@ mod tests {
                 source
             );
         }
+    }
+
+    #[test]
+    fn full_member_ring_increments_drop_counter_instead_of_blocking() {
+        let member_id = uuid::Uuid::from_u128(99);
+        let local = Ipv4Addr::new(198, 51, 100, 1);
+        let remote = Ipv4Addr::new(198, 51, 100, 2);
+        let (entry, _member) = member_channel(2);
+        let mut state = SharedVirtualNicDispatcherState::default();
+        state.register(member_id, entry);
+        state
+            .source_table
+            .update_member_sources(member_id, address_sources(local.into()));
+
+        let mut accepted = 0usize;
+        for _ in 0..16 {
+            let pkt = transport_packet(remote, local, IpProtocol::Udp, 5678, 9000);
+            if !state.send_packet(pkt) {
+                break;
+            }
+            accepted += 1;
+        }
+        assert!(
+            accepted > 0,
+            "expected member ring to admit packets before saturation"
+        );
+        assert_eq!(state.member_ring_drops, 1);
     }
 }

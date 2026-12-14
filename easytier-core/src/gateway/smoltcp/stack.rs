@@ -4,11 +4,15 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
 
-use crate::packet::{PAYLOAD_OFFSET_FOR_NIC_PACKET, ZCPacket};
-
-use super::tokio_smoltcp::{
-    BufferSize, DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE, Net, NetConfig, TcpListener, channel_device,
+use crate::{
+    config::{
+        MemoryTier,
+        memory_tier::{dataplane_channel_cap, smoltcp_max_tcp_sockets, smoltcp_tcp_buffer_size},
+    },
+    packet::{PAYLOAD_OFFSET_FOR_NIC_PACKET, ZCPacket},
 };
+
+use super::tokio_smoltcp::{BufferSize, Net, NetConfig, TcpListener, channel_device};
 use crate::gateway::proxy::traits::TcpProxyStream;
 
 pub const DEFAULT_SMOLTCP_MTU: usize = 1380;
@@ -36,24 +40,44 @@ pub struct SmolTcpStack {
 }
 
 impl SmolTcpStack {
+    #[allow(dead_code)]
     pub async fn new(local_ip: Ipv4Addr, local_port: u16) -> anyhow::Result<Arc<Self>> {
-        Self::new_with_mtu(local_ip, local_port, DEFAULT_SMOLTCP_MTU).await
+        Self::new_with_tier(local_ip, local_port, MemoryTier::default()).await
     }
 
+    pub async fn new_with_tier(
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        tier: MemoryTier,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_mtu_and_tier(local_ip, local_port, DEFAULT_SMOLTCP_MTU, tier).await
+    }
+
+    #[allow(dead_code)]
     pub async fn new_with_mtu(
         local_ip: Ipv4Addr,
         local_port: u16,
         mtu: usize,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_mtu_and_tier(local_ip, local_port, mtu, MemoryTier::default()).await
+    }
+
+    pub async fn new_with_mtu_and_tier(
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        mtu: usize,
+        tier: MemoryTier,
     ) -> anyhow::Result<Arc<Self>> {
         let mtu = clamp_smoltcp_mtu(mtu);
         let tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
         let mut cap = smoltcp::phy::DeviceCapabilities::default();
         cap.max_transmission_unit = mtu;
         cap.medium = smoltcp::phy::Medium::Ip;
-        let (dev, stack_sink, stack_stream) = channel_device::ChannelDevice::new(cap);
+        let channel_cap = dataplane_channel_cap(tier);
+        let (dev, stack_sink, stack_stream) =
+            channel_device::ChannelDevice::new_with_capacity(cap, channel_cap);
 
-        let (ingress_tx, mut ingress_rx) =
-            mpsc::channel::<ZCPacket>(channel_device::DEFAULT_CHANNEL_CAPACITY);
+        let (ingress_tx, mut ingress_rx) = mpsc::channel::<ZCPacket>(channel_cap);
         tasks.lock().unwrap().spawn(async move {
             let mut batch = Vec::with_capacity(64);
             while ingress_rx.recv_many(&mut batch, 64).await > 0 {
@@ -78,6 +102,7 @@ impl SmolTcpStack {
             );
         });
 
+        let tcp_buf_size = smoltcp_tcp_buffer_size(tier);
         let interface_config = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
         let net = Net::new(
             dev,
@@ -86,8 +111,9 @@ impl SmolTcpStack {
                 format!("{local_ip}/24").parse().unwrap(),
                 vec![format!("{local_ip}").parse().unwrap()],
                 Some(BufferSize {
-                    tcp_rx_size: DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE,
-                    tcp_tx_size: DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE,
+                    tcp_rx_size: tcp_buf_size,
+                    tcp_tx_size: tcp_buf_size,
+                    max_tcp_sockets: smoltcp_max_tcp_sockets(tier),
                     ..Default::default()
                 }),
             )
@@ -117,7 +143,12 @@ impl SmolTcpStack {
 
     #[cfg(test)]
     pub const fn stream_buffer_size() -> usize {
-        DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE
+        smoltcp_tcp_buffer_size(MemoryTier::default_const())
+    }
+
+    #[cfg(test)]
+    pub const fn stream_buffer_size_for_tier(tier: MemoryTier) -> usize {
+        smoltcp_tcp_buffer_size(tier)
     }
 
     pub fn local_port(&self) -> u16 {
@@ -236,9 +267,19 @@ mod tests {
 
     #[test]
     fn stream_buffer_size_meets_high_bdp_minimum() {
-        assert!(SmolTcpStack::stream_buffer_size() >= 512 * 1024);
+        assert_eq!(
+            SmolTcpStack::stream_buffer_size_for_tier(crate::config::MemoryTier::Compact),
+            256 * 1024
+        );
+        assert_eq!(
+            SmolTcpStack::stream_buffer_size_for_tier(crate::config::MemoryTier::Standard),
+            1024 * 1024
+        );
+        assert!(SmolTcpStack::stream_buffer_size() >= 256 * 1024);
         #[cfg(all(target_pointer_width = "64", not(target_family = "wasm")))]
         assert_eq!(SmolTcpStack::stream_buffer_size(), 1024 * 1024);
+        #[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
+        assert_eq!(SmolTcpStack::stream_buffer_size(), 256 * 1024);
     }
 
     #[tokio::test]

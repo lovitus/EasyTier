@@ -115,6 +115,8 @@ where
     environment: Arc<HostConnectorEnvironmentSnapshot>,
     environment_io: Arc<E>,
     external_tunnel_connector: Option<Arc<dyn ExternalTunnelConnector>>,
+    udp_session_drops: std::sync::OnceLock<crate::foundation::stats::CounterHandle>,
+    memory_tier: std::sync::OnceLock<crate::config::MemoryTier>,
 }
 
 impl<B, E> HostConnectorRuntime<B, E>
@@ -135,6 +137,8 @@ where
             environment: Arc::new(environment),
             environment_io,
             external_tunnel_connector: None,
+            udp_session_drops: std::sync::OnceLock::new(),
+            memory_tier: std::sync::OnceLock::new(),
         }
     }
 
@@ -170,6 +174,25 @@ where
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
         self.sockets.bind_udp(options).await
+    }
+
+    fn udp_session_drops_counter(&self) -> Option<crate::foundation::stats::CounterHandle> {
+        self.udp_session_drops.get().cloned()
+    }
+
+    fn attach_udp_session_drops_counter(&self, counter: crate::foundation::stats::CounterHandle) {
+        let _ = self.udp_session_drops.set(counter);
+    }
+
+    fn memory_tier(&self) -> crate::config::MemoryTier {
+        self.memory_tier
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.sockets.memory_tier())
+    }
+
+    fn attach_memory_tier(&self, tier: crate::config::MemoryTier) {
+        let _ = self.memory_tier.set(tier);
     }
 }
 

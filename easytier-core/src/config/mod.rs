@@ -14,6 +14,7 @@ mod dhcp;
 pub mod dns;
 mod encryption;
 pub mod gateway;
+pub mod memory_tier;
 pub mod peers;
 pub mod runtime;
 pub mod toml;
@@ -21,6 +22,7 @@ pub mod toml;
 pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use encryption::EncryptionAlgorithm;
+pub use memory_tier::MemoryTier;
 
 pub(crate) const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[
     "txt:stun.easytier.cn",
