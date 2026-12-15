@@ -2,8 +2,6 @@
 
 use std::collections::BTreeSet;
 
-pub use crate::config::MemoryTier;
-
 use crate::{
     config::{
         EncryptionAlgorithm, IpPrefix, NodeConfig, ProxyNetworkConfig, RouteConfig,
@@ -64,7 +62,7 @@ pub struct CoreInstanceHostConfig {
     pub connectivity: CoreConnectivityMode,
     pub easytier_version: String,
     pub endpoint_protocols: Vec<String>,
-    pub memory_tier: MemoryTier,
+    pub low_memory_smoltcp: bool,
 }
 
 impl Default for CoreInstanceHostConfig {
@@ -92,7 +90,7 @@ impl Default for CoreInstanceHostConfig {
             connectivity: CoreConnectivityMode::Full,
             easytier_version: env!("CARGO_PKG_VERSION").to_owned(),
             endpoint_protocols: ManualEndpointDiscoveryConfig::default().srv_protocols,
-            memory_tier: MemoryTier::default(),
+            low_memory_smoltcp: cfg!(any(target_arch = "wasm32", target_pointer_width = "32")),
         }
     }
 }

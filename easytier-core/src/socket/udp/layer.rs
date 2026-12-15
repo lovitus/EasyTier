@@ -15,10 +15,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{
-    config::{MemoryTier, memory_tier::udp_session_queue_capacity},
-    packet::{ZCPacket, new_hole_punch_packet},
-};
+use crate::packet::{ZCPacket, new_hole_punch_packet};
 
 use super::{
     UDP_SESSION_CONNECT_TIMEOUT, UDP_SESSION_QUEUE_CAPACITY, UDP_SESSION_RESEND_INTERVAL,
@@ -96,15 +93,6 @@ where
     pub fn new(socket: Arc<S>) -> Self {
         Self::new_with_stun_responder(socket, Arc::new(NoopUdpSessionStunResponder))
     }
-
-    pub fn new_with_tier(socket: Arc<S>, tier: MemoryTier) -> Self {
-        Self::new_with_options_and_tier(
-            socket,
-            Arc::new(NoopUdpSessionStunResponder),
-            UdpSessionLayerOptions::default(),
-            tier,
-        )
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,35 +146,12 @@ where
         )
     }
 
-    pub fn new_with_options_and_tier(
-        socket: Arc<S>,
-        stun_responder: Arc<R>,
-        options: UdpSessionLayerOptions,
-        tier: MemoryTier,
-    ) -> Self {
-        Self::new_with_gates_and_tier(
-            socket,
-            stun_responder,
-            UdpSessionLayerGates::from_options(options),
-            tier,
-        )
-    }
-
     pub(crate) fn new_with_gates(
         socket: Arc<S>,
         stun_responder: Arc<R>,
         gates: UdpSessionLayerGates,
     ) -> Self {
-        Self::new_with_gates_and_tier(socket, stun_responder, gates, MemoryTier::default())
-    }
-
-    pub(crate) fn new_with_gates_and_tier(
-        socket: Arc<S>,
-        stun_responder: Arc<R>,
-        gates: UdpSessionLayerGates,
-        tier: MemoryTier,
-    ) -> Self {
-        let queue_capacity = udp_session_queue_capacity(tier).max(1);
+        let queue_capacity = UDP_SESSION_QUEUE_CAPACITY.max(1);
         let sessions = Arc::new(DashMap::new());
         let classified_sessions = Arc::new(DashMap::new());
         let classified_accepts =
@@ -1457,11 +1422,10 @@ where
         request: UdpSessionConnectRequest,
     ) -> anyhow::Result<Self::Session> {
         let socket = self.factory.bind_udp(request.bind).await?;
-        let layer = Arc::new(UdpSessionLayer::new_with_options_and_tier(
+        let layer = Arc::new(UdpSessionLayer::new_with_options(
             socket,
             self.factory.clone(),
             UdpSessionLayerOptions::default(),
-            self.factory.memory_tier(),
         ));
         let mut session = layer.open_classified_session(request.protocol, request.remote_addr)?;
         session.keep_layer_alive(layer);

@@ -15,7 +15,6 @@ use tokio::{
 
 use super::*;
 use crate::{
-    config::memory_tier::mpsc_network_queue_slots,
     foundation::stats::{LabelSet, MetricName, StatsManager},
     tunnel::wrapper::TunnelWrapper,
 };
@@ -406,9 +405,9 @@ async fn mpsc_fq_codel_sustained_overload_bounds_sojourn_and_preserves_control_a
         wrapper,
         Duration::from_secs(30),
         MpscTunnelConfig {
-            memory_tier: MemoryTier::Standard,
             aqm_enabled: true,
             expired_drops: Some(drop_counter.clone()),
+            ..MpscTunnelConfig::default()
         },
     );
     let mut sender = tunnel.get_sink();
@@ -594,9 +593,9 @@ async fn mpsc_fq_codel_transient_150ms_bbr_startup_burst_suffers_zero_drops() {
         wrapper,
         Duration::from_secs(30),
         MpscTunnelConfig {
-            memory_tier: MemoryTier::Standard,
             aqm_enabled: true,
             expired_drops: Some(drop_counter.clone()),
+            ..MpscTunnelConfig::default()
         },
     );
     let mut sender = tunnel.get_sink();
@@ -653,15 +652,13 @@ async fn mpsc_fq_codel_foreign_network_data_and_l4mux_isolation() {
     let stats = StatsManager::new();
     let drop_counter = stats.get_counter(MetricName::MpscExpiredDrops, LabelSet::new());
 
-    let network_slots = Arc::new(Semaphore::new(mpsc_network_queue_slots(
-        MemoryTier::Standard,
-    )));
+    let network_slots = Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS));
     let (mut sender, mut receiver) = MpscTunnelReceiver::channel_with_config(
         true,
         MpscTunnelConfig {
-            memory_tier: MemoryTier::Standard,
             aqm_enabled: true,
             expired_drops: Some(drop_counter.clone()),
+            ..MpscTunnelConfig::default()
         },
     );
     sender.set_network_slots(network_slots.clone());
@@ -784,23 +781,18 @@ async fn mpsc_fq_codel_foreign_network_data_and_l4mux_isolation() {
     );
     assert_eq!(sender.queued_items_count(), 0);
     assert_eq!(sender.network_slots_used_count(), 0);
-    assert_eq!(
-        network_slots.available_permits(),
-        mpsc_network_queue_slots(MemoryTier::Standard)
-    );
+    assert_eq!(network_slots.available_permits(), NETWORK_QUEUE_SLOTS);
 }
 
 #[tokio::test(start_paused = true)]
 async fn mpsc_fq_codel_close_and_disconnect_drain_release_slots_and_queued_items() {
-    let total_network_slots = mpsc_network_queue_slots(MemoryTier::Standard);
-    let ordinary_cap = crate::config::memory_tier::mpsc_ordinary_capacity(MemoryTier::Standard);
+    let total_network_slots = NETWORK_QUEUE_SLOTS;
+    let ordinary_cap = ORDINARY_QUEUE_CAPACITY;
 
     // Part A: Channel disconnect drains control_queue + FqCodelScheduler buckets cleanly before None.
     let network_slots = Arc::new(Semaphore::new(total_network_slots));
-    let (mut sender, mut receiver) = MpscTunnelReceiver::channel_with_config(
-        true,
-        MpscTunnelConfig::for_tier(MemoryTier::Standard),
-    );
+    let (mut sender, mut receiver) =
+        MpscTunnelReceiver::channel_with_config(true, MpscTunnelConfig::default());
     sender.set_network_slots(network_slots.clone());
 
     let queued_items_ref = sender.queued_items.clone();
@@ -846,10 +838,8 @@ async fn mpsc_fq_codel_close_and_disconnect_drain_release_slots_and_queued_items
     assert_eq!(network_slots.available_permits(), total_network_slots);
 
     // Part B: MpscTunnelReceiver::close() drops all queued items & permits immediately.
-    let (mut sender2, mut receiver2) = MpscTunnelReceiver::channel_with_config(
-        true,
-        MpscTunnelConfig::for_tier(MemoryTier::Standard),
-    );
+    let (mut sender2, mut receiver2) =
+        MpscTunnelReceiver::channel_with_config(true, MpscTunnelConfig::default());
     sender2.set_network_slots(network_slots.clone());
     let queued_items_ref2 = sender2.queued_items.clone();
     let network_slots_used_ref2 = sender2.network_slots_used.as_ref().unwrap().clone();
@@ -888,15 +878,13 @@ async fn mpsc_fq_codel_transit_encrypted_foreign_packet_routes_to_l4mux_without_
     let stats = StatsManager::new();
     let drop_counter = stats.get_counter(MetricName::MpscExpiredDrops, LabelSet::new());
 
-    let network_slots = Arc::new(Semaphore::new(mpsc_network_queue_slots(
-        MemoryTier::Standard,
-    )));
+    let network_slots = Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS));
     let (mut sender, mut receiver) = MpscTunnelReceiver::channel_with_config(
         true,
         MpscTunnelConfig {
-            memory_tier: MemoryTier::Standard,
             aqm_enabled: true,
             expired_drops: Some(drop_counter.clone()),
+            ..MpscTunnelConfig::default()
         },
     );
     sender.set_network_slots(network_slots);
@@ -986,15 +974,13 @@ async fn mpsc_fq_codel_origin_encrypted_foreign_data_enters_l3_and_codel_drops_w
     let stats = StatsManager::new();
     let drop_counter = stats.get_counter(MetricName::MpscExpiredDrops, LabelSet::new());
 
-    let network_slots = Arc::new(Semaphore::new(mpsc_network_queue_slots(
-        MemoryTier::Standard,
-    )));
+    let network_slots = Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS));
     let (mut sender, mut receiver) = MpscTunnelReceiver::channel_with_config(
         true,
         MpscTunnelConfig {
-            memory_tier: MemoryTier::Standard,
             aqm_enabled: true,
             expired_drops: Some(drop_counter.clone()),
+            ..MpscTunnelConfig::default()
         },
     );
     sender.set_network_slots(network_slots);
@@ -1054,16 +1040,15 @@ async fn mpsc_fq_codel_origin_encrypted_foreign_data_enters_l3_and_codel_drops_w
 
 #[tokio::test(start_paused = true)]
 async fn mpsc_fq_codel_transit_encrypted_l4mux_tcp_consumes_data_slots_and_spares_ctrl_slots() {
-    let compact_l4mux_data_cap =
-        crate::config::memory_tier::mpsc_l4_mux_data_slots(MemoryTier::Compact);
-    assert_eq!(compact_l4mux_data_cap, 32);
+    let compact_l4mux_data_cap = 32usize;
 
-    let network_slots = Arc::new(Semaphore::new(mpsc_network_queue_slots(
-        MemoryTier::Compact,
-    )));
+    let network_slots = Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS));
     let (mut sender, mut receiver) = MpscTunnelReceiver::channel_with_config(
         true,
-        MpscTunnelConfig::for_tier(MemoryTier::Compact),
+        MpscTunnelConfig {
+            l4_mux_data_slots: compact_l4mux_data_cap,
+            ..MpscTunnelConfig::default()
+        },
     );
     sender.set_network_slots(network_slots);
 
@@ -1124,16 +1109,15 @@ async fn mpsc_fq_codel_transit_encrypted_l4mux_tcp_consumes_data_slots_and_spare
 
 #[tokio::test(start_paused = true)]
 async fn mpsc_fq_codel_l4mux_fin_never_overtakes_data_and_window_update_preempts() {
-    let compact_l4mux_data_cap =
-        crate::config::memory_tier::mpsc_l4_mux_data_slots(MemoryTier::Compact);
-    assert_eq!(compact_l4mux_data_cap, 32);
+    let compact_l4mux_data_cap = 32usize;
 
-    let network_slots = Arc::new(Semaphore::new(mpsc_network_queue_slots(
-        MemoryTier::Compact,
-    )));
+    let network_slots = Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS));
     let (mut sender, mut receiver) = MpscTunnelReceiver::channel_with_config(
         true,
-        MpscTunnelConfig::for_tier(MemoryTier::Compact),
+        MpscTunnelConfig {
+            l4_mux_data_slots: compact_l4mux_data_cap,
+            ..MpscTunnelConfig::default()
+        },
     );
     sender.set_network_slots(network_slots);
 

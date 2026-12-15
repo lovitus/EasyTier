@@ -177,10 +177,6 @@ impl VirtualUdpSocketFactory for NativeHostRuntime {
         crate::arch::windows::disable_connection_reset(socket.socket().as_ref())?;
         Ok(socket)
     }
-
-    fn memory_tier(&self) -> easytier_core::config::MemoryTier {
-        crate::common::memory_tier::host_memory_tier()
-    }
 }
 
 #[async_trait]

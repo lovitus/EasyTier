@@ -262,7 +262,6 @@ pin_project! {
         #[pin]
         writer: W,
         sending_bufs: SendBufs,
-        max_buffer_bytes: usize,
         _associate_data: Option<Box<dyn Any + Send + 'static>>,
         converter: C,
     }
@@ -271,11 +270,6 @@ pin_project! {
 impl<W, C> FramedWriter<W, C> {
     fn max_buffer_count(&self) -> usize {
         64
-    }
-
-    pub fn with_max_buffer_bytes(mut self, max_buffer_bytes: usize) -> Self {
-        self.max_buffer_bytes = max_buffer_bytes.max(1);
-        self
     }
 }
 
@@ -291,7 +285,6 @@ impl<W> FramedWriter<W, TcpZCPacketToBytes> {
         Self {
             writer,
             sending_bufs: SendBufs::new(),
-            max_buffer_bytes: usize::MAX,
             _associate_data: associate_data,
             converter: TcpZCPacketToBytes,
         }
@@ -311,7 +304,6 @@ impl<W, C: ZCPacketToBytes + Send + 'static> FramedWriter<W, C> {
         Self {
             writer,
             sending_bufs: SendBufs::new(),
-            max_buffer_bytes: usize::MAX,
             _associate_data: associate_data,
             converter,
         }
@@ -330,17 +322,10 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
         let max_buffer_count = self.max_buffer_count();
-        if self.sending_bufs.len() >= max_buffer_count
-            || self.sending_bufs.remaining() >= self.max_buffer_bytes
-        {
+        if self.sending_bufs.len() >= max_buffer_count {
             match self.as_mut().poll_flush(cx) {
                 Poll::Ready(res) => Poll::Ready(res),
-                Poll::Pending
-                    if self.sending_bufs.len() < max_buffer_count
-                        && self.sending_bufs.remaining() < self.max_buffer_bytes =>
-                {
-                    Poll::Ready(Ok(()))
-                }
+                Poll::Pending if self.sending_bufs.len() < max_buffer_count => Poll::Ready(Ok(())),
                 Poll::Pending => Poll::Pending,
             }
         } else {

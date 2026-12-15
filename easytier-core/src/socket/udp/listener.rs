@@ -149,11 +149,10 @@ where
                     ))
                 }),
         };
-        let layer = Arc::new(UdpSessionLayer::new_with_gates_and_tier(
+        let layer = Arc::new(UdpSessionLayer::new_with_gates(
             socket.clone(),
             self.factory.clone(),
             gates,
-            self.factory.memory_tier(),
         ));
         if let UdpSessionAcceptKind::Classified(protocol) = self.accept_kind {
             layer.enable_classified_accept(protocol)?;

@@ -372,31 +372,33 @@ fn prepare_connected_tcp_socket(stream: &TcpStream, purpose: TcpSocketPurpose) -
 }
 
 pub(crate) fn prepare_tunnel_tcp_socket(stream: &TcpStream) {
-    prepare_tunnel_tcp_socket_with_tier(stream, crate::common::memory_tier::host_memory_tier());
-}
-
-pub(crate) fn prepare_tunnel_tcp_socket_with_tier(
-    stream: &TcpStream,
-    tier: easytier_core::config::MemoryTier,
-) {
     const TUNNEL_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
     const TUNNEL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+    // Standard 128 KiB TCP_NOTSENT_LOWAT (2 x 64 KiB max TSO segments): places zero cap on
+    // in-flight cwnd / high-BDP WAN windows while preventing multi-megabyte unsent sk_write_queue
+    // FIFO bloat downstream of MpscTunnel's sparse-flow DRR scheduler.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    const TUNNEL_TCP_NOTSENT_LOWAT_BYTES: u32 = 128 * 1024;
 
     let keepalive = TcpKeepalive::new()
         .with_time(TUNNEL_KEEPALIVE_IDLE)
         .with_interval(TUNNEL_KEEPALIVE_INTERVAL);
     let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
 
-    let lowat = easytier_core::config::memory_tier::not_sent_lowat_bytes(tier) as u32;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        if let Err(err) = SockRef::from(stream).set_tcp_notsent_lowat(lowat)
+        if let Err(err) =
+            SockRef::from(stream).set_tcp_notsent_lowat(TUNNEL_TCP_NOTSENT_LOWAT_BYTES)
             && !matches!(
                 err.raw_os_error(),
                 Some(nix::libc::ENOPROTOOPT) | Some(nix::libc::EOPNOTSUPP)
             )
         {
-            tracing::debug!(?err, lowat, "set_tcp_notsent_lowat failed");
+            tracing::debug!(
+                ?err,
+                lowat = TUNNEL_TCP_NOTSENT_LOWAT_BYTES,
+                "set_tcp_notsent_lowat failed"
+            );
         }
     }
     #[cfg(target_os = "macos")]
@@ -405,8 +407,8 @@ pub(crate) fn prepare_tunnel_tcp_socket_with_tier(
 
         // Darwin <netinet/tcp.h>: #define TCP_NOTSENT_LOWAT 0x201
         const MACOS_TCP_NOTSENT_LOWAT: nix::libc::c_int = 0x201;
-        let lowat_val: nix::libc::c_int = lowat as nix::libc::c_int;
-        let ret = unsafe {
+        let lowat_val: nix::libc::c_int = TUNNEL_TCP_NOTSENT_LOWAT_BYTES as nix::libc::c_int;
+        let _ = unsafe {
             nix::libc::setsockopt(
                 stream.as_raw_fd(),
                 nix::libc::IPPROTO_TCP,
@@ -415,18 +417,7 @@ pub(crate) fn prepare_tunnel_tcp_socket_with_tier(
                 std::mem::size_of::<nix::libc::c_int>() as nix::libc::socklen_t,
             )
         };
-        if ret != 0 {
-            let err = io::Error::last_os_error();
-            if !matches!(
-                err.raw_os_error(),
-                Some(nix::libc::ENOPROTOOPT) | Some(nix::libc::EOPNOTSUPP)
-            ) {
-                tracing::debug!(?err, lowat, "setsockopt(TCP_NOTSENT_LOWAT) failed");
-            }
-        }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    let _ = lowat;
 
     #[cfg(target_os = "linux")]
     {

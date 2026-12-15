@@ -373,6 +373,9 @@ pub struct PeerConn {
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
     loss_counter: Arc<AtomicU32>,
+    consecutive_pongs: Arc<AtomicU32>,
+    #[cfg(test)]
+    stats_frozen_for_test: Arc<AtomicBool>,
     liveness: PeerConnLiveness,
     fec: Option<Arc<PeerConnFec>>,
     established_at: TimeInstant,
@@ -444,11 +447,10 @@ impl PeerConn {
             .as_ref()
             .is_some_and(|info| info.tunnel_type == "udp")
             .then(|| Arc::new(PeerConnFec::new(&flags, context.udp_fec_metrics())));
-        let memory_tier = context.memory_tier();
         let mpsc_config = MpscTunnelConfig {
-            memory_tier,
-            aqm_enabled: true,
+            aqm_enabled: false,
             expired_drops: context.mpsc_expired_drops_counter(),
+            ..MpscTunnelConfig::default()
         };
         let (recv, sink, tunnel_owner): (_, _, Box<dyn Any + Send>) = if let Some(fec) = &fec {
             let mut io =
@@ -516,6 +518,9 @@ impl PeerConn {
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
             loss_counter: Arc::new(AtomicU32::new(0)),
+            consecutive_pongs: Arc::new(AtomicU32::new(0)),
+            #[cfg(test)]
+            stats_frozen_for_test: Arc::new(AtomicBool::new(false)),
             liveness,
             fec,
             established_at: TimeInstant::now(),
@@ -1646,6 +1651,11 @@ impl PeerConn {
             self.max_ping_interval(),
         );
         pingpong.fast_ping = self.fast_ping.clone();
+        pingpong.consecutive_pongs = self.consecutive_pongs.clone();
+        #[cfg(test)]
+        {
+            pingpong.stats_frozen_for_test = self.stats_frozen_for_test.clone();
+        }
 
         let close_event_notifier = self.close_event_notifier.clone();
         let conn_id = self.conn_id;
@@ -1781,6 +1791,10 @@ impl PeerConn {
         self.loss_counter.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn consecutive_pongs(&self) -> u32 {
+        self.consecutive_pongs.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub(super) fn record_latency_for_test(&self, latency_us: u32) {
         self.latency_stats.record_latency(latency_us);
@@ -1788,10 +1802,27 @@ impl PeerConn {
 
     #[cfg(test)]
     pub(super) fn record_loss_for_test(&self, loss_rate_percent: u32, consecutive_losses: u32) {
+        self.record_loss_and_pongs_for_test(
+            loss_rate_percent,
+            consecutive_losses,
+            if consecutive_losses == 0 { 2 } else { 0 },
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_loss_and_pongs_for_test(
+        &self,
+        loss_rate_percent: u32,
+        consecutive_losses: u32,
+        consecutive_pongs: u32,
+    ) {
+        self.stats_frozen_for_test.store(true, Ordering::Release);
         self.loss_rate_stats
             .store(loss_rate_percent, Ordering::Relaxed);
         self.loss_counter
             .store(consecutive_losses, Ordering::Relaxed);
+        self.consecutive_pongs
+            .store(consecutive_pongs, Ordering::Relaxed);
     }
 
     pub fn get_stats(&self) -> PeerConnStats {

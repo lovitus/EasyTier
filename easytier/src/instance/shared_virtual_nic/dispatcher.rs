@@ -38,10 +38,7 @@ use super::{
     SharedVirtualNicMemberId, SharedVirtualNicMemberRegistrationId,
 };
 
-#[allow(dead_code)]
-const MEMBER_TUNNEL_BUFFER_SIZE: usize = crate::common::memory_tier::member_tunnel_buffer_size(
-    easytier_core::config::MemoryTier::default_const(),
-);
+const MEMBER_TUNNEL_BUFFER_SIZE: usize = 1024;
 const FLOW_OWNER_LIMIT: usize = 4096;
 // Match the core UDP proxy's idle lifetime; reclaim lazily under table pressure.
 const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -107,10 +104,7 @@ impl SharedVirtualNicMemberTunnelTable {
         let control_sender = self
             .control_sender()
             .ok_or_else(|| anyhow::anyhow!("shared virtual nic dispatcher is not running"))?;
-        let (member_socket, dispatcher_socket) =
-            create_ring_socket_pair(crate::common::memory_tier::member_tunnel_buffer_size(
-                crate::common::memory_tier::host_memory_tier(),
-            ));
+        let (member_socket, dispatcher_socket) = create_ring_socket_pair(MEMBER_TUNNEL_BUFFER_SIZE);
         let (stream, sink) = split_ring_socket(dispatcher_socket);
         let entry = SharedVirtualNicMemberTunnelEntry {
             registration_id,

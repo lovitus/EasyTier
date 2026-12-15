@@ -124,9 +124,7 @@ impl PacketRecvChan {
     }
 }
 
-const PACKET_RECV_CHAN_CAPACITY: usize = crate::config::memory_tier::packet_recv_chan_capacity(
-    crate::config::MemoryTier::default_const(),
-);
+const PACKET_RECV_CHAN_CAPACITY: usize = 1024;
 
 pub struct PacketRecvChanReceiver(tokio::sync::mpsc::Receiver<PeerPacketEnvelope>);
 

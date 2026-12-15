@@ -172,6 +172,9 @@ impl PingIntervalController {
 
 pub struct PeerConnPinger {
     pub(super) fast_ping: Arc<AtomicBool>,
+    pub(super) consecutive_pongs: Arc<AtomicU32>,
+    #[cfg(test)]
+    pub(super) stats_frozen_for_test: Arc<AtomicBool>,
     my_peer_id: PeerId,
     peer_id: PeerId,
     sink: MpscTunnelSender,
@@ -214,6 +217,9 @@ impl PeerConnPinger {
         Self {
             my_peer_id,
             fast_ping: Arc::new(AtomicBool::new(false)),
+            consecutive_pongs: Arc::new(AtomicU32::new(0)),
+            #[cfg(test)]
+            stats_frozen_for_test: Arc::new(AtomicBool::new(false)),
             peer_id,
             sink,
             latency_stats,
@@ -293,10 +299,18 @@ impl PeerConnPinger {
     pub async fn pingpong(&mut self) {
         let my_node_id = self.my_peer_id;
 
-        // one with 1% precision
-        let loss_rate_stats_1 = WindowLatency::new(100);
+        // Responsive 20-sample window (5% step) so transient blackouts clear within seconds
+        // once pongs resume rather than lingering for 15-30 minutes in a 100-sample window.
+        let loss_rate_stats_1 = WindowLatency::new(20);
         // disconnect the connection if lost 5 pingpong consecutively
-        self.loss_counter.store(0, Ordering::Relaxed);
+        #[cfg(test)]
+        let frozen_init = self.stats_frozen_for_test.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        let frozen_init = false;
+        if !frozen_init {
+            self.loss_counter.store(0, Ordering::Relaxed);
+            self.consecutive_pongs.store(0, Ordering::Relaxed);
+        }
         let loss_counter = self.loss_counter.clone();
 
         let (trigger_sender, mut trigger_receiver) = tokio::sync::mpsc::channel(1);
@@ -345,10 +359,17 @@ impl PeerConnPinger {
                 .await;
             req_seq = req_seq.wrapping_add(1);
 
+            #[cfg(test)]
+            let stats_frozen = self.stats_frozen_for_test.load(Ordering::Acquire);
+            #[cfg(not(test))]
+            let stats_frozen = false;
+
             match &ret {
                 Ok(PingResponse::Pong(lat)) => {
                     let rtt_us = *lat as u32;
-                    self.latency_stats.record_latency(rtt_us);
+                    if !stats_frozen {
+                        self.latency_stats.record_latency(rtt_us);
+                    }
                     let (baseline_us, _max_delay_us) =
                         queue_delay_estimate.record(Instant::now(), rtt_us);
                     self.sink.set_baseline_rtt_us(baseline_us);
@@ -356,7 +377,10 @@ impl PeerConnPinger {
                         self.liveness.finish_probe(token);
                     }
                     loss_rate_stats_1.record_latency(0);
-                    loss_counter.store(0, Ordering::Relaxed);
+                    if !stats_frozen {
+                        loss_counter.store(0, Ordering::Relaxed);
+                        self.consecutive_pongs.fetch_add(1, Ordering::Relaxed);
+                    }
                     dead_loss_counter = 0;
                 }
                 Ok(PingResponse::LivenessEcho) => {
@@ -368,11 +392,17 @@ impl PeerConnPinger {
                     }
                     dead_loss_counter = 0;
                     loss_rate_stats_1.record_latency(1);
-                    loss_counter.fetch_add(1, Ordering::Relaxed);
+                    if !stats_frozen {
+                        loss_counter.fetch_add(1, Ordering::Relaxed);
+                        self.consecutive_pongs.store(0, Ordering::Relaxed);
+                    }
                 }
                 Err(_) => {
                     loss_rate_stats_1.record_latency(1);
-                    loss_counter.fetch_add(1, Ordering::Relaxed);
+                    if !stats_frozen {
+                        loss_counter.fetch_add(1, Ordering::Relaxed);
+                        self.consecutive_pongs.store(0, Ordering::Relaxed);
+                    }
                     dead_loss_counter = dead_loss_counter.saturating_add(1);
                 }
             }
@@ -394,8 +424,10 @@ impl PeerConnPinger {
                 my_node_id
             );
 
-            self.loss_rate_stats
-                .store((loss_rate_1 * 100.0).round() as u32, Ordering::Relaxed);
+            if !stats_frozen {
+                self.loss_rate_stats
+                    .store((loss_rate_1 * 100.0).round() as u32, Ordering::Relaxed);
+            }
 
             if dead_loss_counter >= 5 {
                 tracing::warn!(

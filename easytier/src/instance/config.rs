@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "management")]
 use crate::common::credential_manager::runtime_credential_storage;
@@ -9,10 +9,79 @@ use crate::{
     tunnel::supported_endpoint_schemes,
 };
 use easytier_core::{
-    config::{MemoryTier, peers::HostRoutingPolicy},
+    config::peers::HostRoutingPolicy,
     instance::{CoreConnectivityMode, CoreInstanceHostConfig},
     peers::credential_manager::CredentialStorage,
 };
+
+/// Only constrain user-space `--no-tun` `smoltcp` ring buffers (`256 KiB` + `64` sockets) on
+/// genuinely RAM-starved embedded routers (`< 512 MiB` physical RAM) or 32-bit / WASM targets.
+/// All `>= 512 MiB` 64-bit hosts (including 1 GB VPSes with ~970 MiB visible RAM) use full windows.
+const LOW_MEMORY_SMOLTCP_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_proc_meminfo_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let value = parts.next()?.parse::<u64>().ok()?;
+        if value == 0 {
+            return None;
+        }
+        let multiplier: u64 = match parts.next().unwrap_or("kB") {
+            "B" | "b" => 1,
+            "kB" | "KB" | "KiB" => 1024,
+            "mB" | "MB" | "MiB" => 1024 * 1024,
+            "gB" | "GB" | "GiB" => 1024 * 1024 * 1024,
+            _ => return None,
+        };
+        return value.checked_mul(multiplier);
+    }
+    None
+}
+
+fn classify_low_memory_smoltcp(total_bytes: Option<u64>, is_32bit_or_wasm: bool) -> bool {
+    if is_32bit_or_wasm {
+        return true;
+    }
+    matches!(total_bytes, Some(bytes) if bytes < LOW_MEMORY_SMOLTCP_THRESHOLD_BYTES)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn detect_physical_memory_bytes() -> Option<u64> {
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+        && let Some(bytes) = parse_proc_meminfo_bytes(&meminfo)
+    {
+        return Some(bytes);
+    }
+    let pages = unsafe { nix::libc::sysconf(nix::libc::_SC_PHYS_PAGES) };
+    let page_size = unsafe { nix::libc::sysconf(nix::libc::_SC_PAGESIZE) };
+    if pages > 0 && page_size > 0 {
+        u64::try_from(pages)
+            .ok()
+            .and_then(|p| u64::try_from(page_size).ok().and_then(|s| p.checked_mul(s)))
+            .filter(|&b| b > 0)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn detect_physical_memory_bytes() -> Option<u64> {
+    None
+}
+
+fn detect_low_memory_smoltcp() -> bool {
+    static LOW_MEM: OnceLock<bool> = OnceLock::new();
+    *LOW_MEM.get_or_init(|| {
+        classify_low_memory_smoltcp(
+            detect_physical_memory_bytes(),
+            cfg!(any(target_arch = "wasm32", target_pointer_width = "32")),
+        )
+    })
+}
 
 fn parse_l4_mux_env_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     let Some(value) = value else {
@@ -70,7 +139,7 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
         connectivity: CoreConnectivityMode::Full,
         easytier_version: EASYTIER_VERSION.to_owned(),
         endpoint_protocols: supported_endpoint_schemes(),
-        memory_tier: crate::common::memory_tier::host_memory_tier(),
+        low_memory_smoltcp: detect_low_memory_smoltcp(),
     }
 }
 
@@ -91,7 +160,7 @@ pub(crate) fn compact_runtime_core_host_config() -> CoreInstanceHostConfig {
     config.tcp_hole_punching_enabled = false;
     config.l4_mux_enabled = false;
     config.ignore_unsupported_config = true;
-    config.memory_tier = MemoryTier::Compact;
+    config.low_memory_smoltcp = true;
     let mut protocols = Vec::new();
     if cfg!(feature = "quic") {
         protocols.push("quic-hy2".to_owned());
@@ -250,6 +319,27 @@ mod tests {
         assert!(matches!(
             events.recv().await.unwrap(),
             GlobalCtxEvent::CredentialChanged
+        ));
+    }
+
+    #[test]
+    fn low_memory_smoltcp_only_triggers_below_512m_or_32bit() {
+        assert!(classify_low_memory_smoltcp(
+            parse_proc_meminfo_bytes("MemTotal:       262144 kB\n"),
+            false,
+        ));
+        assert!(!classify_low_memory_smoltcp(
+            parse_proc_meminfo_bytes("MemTotal:       524288 kB\n"),
+            false,
+        ));
+        assert!(!classify_low_memory_smoltcp(
+            parse_proc_meminfo_bytes("MemTotal:       995328 kB\n"),
+            false,
+        ));
+        assert!(!classify_low_memory_smoltcp(None, false));
+        assert!(classify_low_memory_smoltcp(
+            Some(4 * 1024 * 1024 * 1024),
+            true,
         ));
     }
 }

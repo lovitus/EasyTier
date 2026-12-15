@@ -19,7 +19,9 @@ pub(super) const TCP_LISTENER_TIMEOUT: Duration = Duration::from_secs(5);
 /// `256 KiB` on 32-bit / WASI targets).
 #[allow(dead_code)]
 pub const DEFAULT_SMOLTCP_STREAM_BUFFER_SIZE: usize =
-    crate::config::memory_tier::smoltcp_tcp_buffer_size(crate::config::MemoryTier::default_const());
+    crate::gateway::smoltcp::smoltcp_tcp_buffer_size(
+        crate::gateway::smoltcp::default_low_memory_smoltcp(),
+    );
 
 /// `BufferSize` is used to configure the size of the socket buffer.
 #[derive(Debug, Clone, Copy)]
@@ -187,17 +189,14 @@ impl DerefMut for SocketHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
-        MemoryTier,
-        memory_tier::{smoltcp_max_tcp_sockets, smoltcp_tcp_buffer_size},
-    };
+    use crate::gateway::smoltcp::{smoltcp_max_tcp_sockets, smoltcp_tcp_buffer_size};
     use smoltcp::wire::IpAddress;
 
     #[test]
     fn compact_64_socket_cap_enforced_and_cycling_is_leak_free() {
-        let tcp_buf_size = smoltcp_tcp_buffer_size(MemoryTier::Compact);
+        let tcp_buf_size = smoltcp_tcp_buffer_size(true);
         assert_eq!(tcp_buf_size, 256 * 1024);
-        let max_sockets = smoltcp_max_tcp_sockets(MemoryTier::Compact).unwrap();
+        let max_sockets = smoltcp_max_tcp_sockets(true).unwrap();
         assert_eq!(max_sockets, 64);
 
         let allocator = SocketAlloctor::new(BufferSize {
@@ -291,12 +290,12 @@ mod tests {
 
     #[test]
     fn standard_tier_does_not_retain_closing_tcp_handles() {
-        let tcp_buf_size = smoltcp_tcp_buffer_size(MemoryTier::Standard);
-        assert_eq!(smoltcp_max_tcp_sockets(MemoryTier::Standard), None);
+        let tcp_buf_size = smoltcp_tcp_buffer_size(false);
+        assert_eq!(smoltcp_max_tcp_sockets(false), None);
         let allocator = SocketAlloctor::new(BufferSize {
             tcp_rx_size: tcp_buf_size,
             tcp_tx_size: tcp_buf_size,
-            max_tcp_sockets: smoltcp_max_tcp_sockets(MemoryTier::Standard),
+            max_tcp_sockets: smoltcp_max_tcp_sockets(false),
             ..Default::default()
         });
         let handle = allocator.try_new_tcp_socket().unwrap();

@@ -158,8 +158,8 @@ where
         self.peer_manager.is_local_virtual_ip(ip)
     }
 
-    fn memory_tier(&self) -> crate::config::MemoryTier {
-        self.config.memory_tier()
+    fn low_memory_smoltcp(&self) -> bool {
+        self.config.low_memory_smoltcp()
     }
 }
 
@@ -237,8 +237,8 @@ where
         ProxyRuntimeInfo::is_ip_local_virtual_ip(self.policy.as_ref(), ip)
     }
 
-    fn memory_tier(&self) -> crate::config::MemoryTier {
-        self.policy.memory_tier()
+    fn low_memory_smoltcp(&self) -> bool {
+        self.policy.low_memory_smoltcp()
     }
 }
 
@@ -342,12 +342,11 @@ where
             udp_proxy_bind_options(udp_socket_context),
             UDP_PROXY_SOCKET_IDLE_TIMEOUT,
         ));
-        let udp = UdpProxyService::new_with_tier(
+        let udp = UdpProxyService::new(
             peer_manager,
             udp_runtime.clone(),
             cidr_table.clone(),
             PROXY_FRAGMENT_TIMEOUT,
-            runtime.memory_tier(),
         );
 
         Arc::new(Self {

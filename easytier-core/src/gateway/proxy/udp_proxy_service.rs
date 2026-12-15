@@ -9,7 +9,6 @@ use bytes::Bytes;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinSet;
 
-use crate::config::{MemoryTier, memory_tier::udp_proxy_response_channel_cap};
 use crate::packet::ZCPacket;
 use crate::peers::peer_manager::{PeerManagerCore, PipelineRegistrationGuard};
 use crate::peers::{PeerPacketFilter, PeerPacketFilterResult};
@@ -30,31 +29,16 @@ pub struct UdpProxyService<R: UdpProxyRuntime + 'static> {
     started: AtomicBool,
 }
 
+const UDP_PROXY_RESPONSE_CHANNEL_CAP: usize = 512;
+
 impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
-    #[allow(dead_code)]
     pub fn new(
         peer_manager: Arc<PeerManagerCore>,
         runtime: Arc<R>,
         cidr_table: Arc<ProxyCidrTable>,
         fragment_timeout: Duration,
     ) -> Arc<Self> {
-        Self::new_with_tier(
-            peer_manager,
-            runtime,
-            cidr_table,
-            fragment_timeout,
-            MemoryTier::default(),
-        )
-    }
-
-    pub fn new_with_tier(
-        peer_manager: Arc<PeerManagerCore>,
-        runtime: Arc<R>,
-        cidr_table: Arc<ProxyCidrTable>,
-        fragment_timeout: Duration,
-        tier: MemoryTier,
-    ) -> Arc<Self> {
-        let (response_tx, response_rx) = mpsc::channel(udp_proxy_response_channel_cap(tier));
+        let (response_tx, response_rx) = mpsc::channel(UDP_PROXY_RESPONSE_CHANNEL_CAP);
         Arc::new(Self {
             peer_manager,
             runtime,

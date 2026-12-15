@@ -27,8 +27,8 @@ use crate::peers::{
 use crate::{
     config::PeerId,
     connectivity::transport_priority::{
-        SUPERSEDED_DIRECT_CONN_PRUNE_AGE, TransportPriority, is_conn_health_degraded,
-        is_conn_loss_degraded,
+        SUPERSEDED_DIRECT_CONN_PRUNE_AGE, TransportPriority, is_conn_health_degraded_for_scheme,
+        is_conn_loss_degraded_for_scheme,
     },
     foundation::small_map_shard_amount,
     foundation::time::Instant as TimeInstant,
@@ -84,12 +84,21 @@ fn load_cached_priority(
 }
 
 fn is_conn_degraded(conn: &PeerConn, min_positive_latency_us: u64) -> bool {
-    is_conn_health_degraded(
+    is_conn_health_degraded_for_scheme(
+        conn.tunnel_scheme(),
         conn.get_stats().latency_us,
         min_positive_latency_us,
         conn.loss_rate_percent(),
         conn.consecutive_ping_losses(),
     )
+}
+
+fn is_ready_for_priority_failback(conn: &PeerConn, min_positive_latency_us: u64) -> bool {
+    let latency_us = conn.get_stats().latency_us;
+    if conn.is_closed() || latency_us == 0 || is_conn_degraded(conn, min_positive_latency_us) {
+        return false;
+    }
+    conn.consecutive_pongs() >= 2
 }
 
 fn conn_selection_key(
@@ -317,9 +326,15 @@ impl Peer {
                     }
                 }
                 let active = data_active_copy.swap(false, Ordering::Relaxed);
-                let fast_ping = conns_copy.len() > 1 && active;
+                let multi = conns_copy.len() > 1;
                 for conn in conns_copy.iter() {
-                    conn.fast_ping.store(fast_ping, Ordering::Relaxed);
+                    let needs_recovery_probe = multi
+                        && (active
+                            || conn.loss_rate_percent() > 0
+                            || conn.consecutive_ping_losses() > 0
+                            || conn.consecutive_pongs() < 2);
+                    conn.fast_ping
+                        .store(needs_recovery_probe, Ordering::Relaxed);
                 }
             }
         }));
@@ -385,6 +400,9 @@ impl Peer {
             self.conns.insert(conn.get_conn_id(), Arc::new(conn));
             if self.conns.len() > 1 {
                 self.default_conn.store(None);
+                for entry in self.conns.iter() {
+                    entry.value().fast_ping.store(true, Ordering::Relaxed);
+                }
             }
         }
 
@@ -404,6 +422,24 @@ impl Peer {
         Ok(())
     }
 
+    fn has_higher_priority_failback_conn(
+        &self,
+        priority: &TransportPriority,
+        bound_rank: usize,
+        min_positive_latency_us: u64,
+        require_reliable: bool,
+    ) -> bool {
+        if bound_rank == 0 || priority.ordered_ranks().is_empty() || self.conns.len() <= 1 {
+            return false;
+        }
+        self.conns.iter().any(|entry| {
+            let candidate = entry.value();
+            (!require_reliable || candidate.is_reliable_scheme())
+                && priority.effective_rank(candidate.tunnel_scheme()) < bound_rank
+                && is_ready_for_priority_failback(candidate, min_positive_latency_us)
+        })
+    }
+
     fn select_conn(&self) -> Option<ArcPeerConn> {
         let _update_guard = self.default_conn_update_lock.lock();
         let priority = load_cached_priority(&self.cached_priority, &self.context);
@@ -417,7 +453,13 @@ impl Peer {
             && !conn.is_closed()
             && (self.conns.len() <= 1
                 || priority.ordered_ranks().is_empty()
-                || !is_conn_degraded(&conn, min_latency_us))
+                || (!is_conn_degraded(&conn, min_latency_us)
+                    && !self.has_higher_priority_failback_conn(
+                        &priority,
+                        priority.effective_rank(conn.tunnel_scheme()),
+                        min_latency_us,
+                        false,
+                    )))
         {
             return Some(conn);
         }
@@ -451,7 +493,13 @@ impl Peer {
             && conn.is_reliable_scheme()
             && (self.conns.len() <= 1
                 || priority.ordered_ranks().is_empty()
-                || !is_conn_degraded(&conn, min_latency_us))
+                || (!is_conn_degraded(&conn, min_latency_us)
+                    && !self.has_higher_priority_failback_conn(
+                        &priority,
+                        priority.effective_rank(conn.tunnel_scheme()),
+                        min_latency_us,
+                        true,
+                    )))
         {
             return Some(conn);
         }
@@ -476,15 +524,29 @@ impl Peer {
                     .get(&binding.conn_id)
                     .map(|conn| conn.value().clone());
                 if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
-                    // Preserve active 5-tuple flow affinity on slow-but-lossless links to avoid
-                    // packet reordering under bufferbloat, while immediately migrating off
-                    // tunnels suffering severe ping loss or consecutive missed pongs.
-                    let degraded = self.conns.len() > 1
-                        && is_conn_loss_degraded(
+                    // Preserve active 5-tuple flow affinity on equal-rank multipath links to avoid
+                    // packet reordering, while immediately migrating off genuinely broken tunnels
+                    // AND promptly failing back (`fallover`) whenever a higher-priority transport
+                    // (`quic-hy2` over `tls-stealth` / `tcp`) recovers healthy pongs.
+                    let multi_conn = self.conns.len() > 1;
+                    let degraded = multi_conn
+                        && is_conn_loss_degraded_for_scheme(
+                            conn.tunnel_scheme(),
                             conn.loss_rate_percent(),
                             conn.consecutive_ping_losses(),
                         );
-                    if !degraded {
+                    let should_failback = multi_conn && !degraded && {
+                        let priority = load_cached_priority(&self.cached_priority, &self.context);
+                        let bound_rank = priority.effective_rank(conn.tunnel_scheme());
+                        bound_rank > 0
+                            && self.has_higher_priority_failback_conn(
+                                &priority,
+                                bound_rank,
+                                min_measured_latency_us(&self.conns),
+                                false,
+                            )
+                    };
+                    if !degraded && !should_failback {
                         binding.last_active = now;
                         return Some(conn);
                     }
@@ -564,7 +626,7 @@ impl Peer {
             let cached = self
                 .default_conn
                 .load_full()
-                .filter(|conn| !conn.is_closed());
+                .filter(|conn| !conn.is_closed() && self.conns.len() <= 1);
             cached.or_else(|| self.select_conn())
         };
         let Some(conn) = selected_conn else {
@@ -1237,9 +1299,13 @@ mod tests {
         let priority = TransportPriority::parse("quic-hy2,tls-stealth").unwrap();
         let hy2_established = peer.conns.get(&hy2_id).unwrap().established_at();
 
-        // Low-RTT quic-hy2 (25ms) suffering 10% ping loss must NOT prune healthy tls-stealth
-        // (40ms) and select_conn() must immediately fail over to tls-stealth.
+        // Moderate UDP QoS loss (10%) keeps quic-hy2 primary; real UDP collapse (>= 70% loss)
+        // or blackout (>= 4 consecutive missed pongs) stops pruning tls-stealth and fails over.
         peer.conns.get(&hy2_id).unwrap().record_loss_for_test(10, 0);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), hy2_id);
+
+        peer.default_conn.store(None);
+        peer.conns.get(&hy2_id).unwrap().record_loss_for_test(75, 0);
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), tls_id);
         assert!(
             collect_superseded_direct_conns(
@@ -1250,11 +1316,11 @@ mod tests {
             .is_empty()
         );
 
-        // Consecutive ping losses >= 2 (even with 0% historical rate) also trigger failover
+        // Consecutive ping losses >= 4 (even with low historical rate) also trigger failover
         // and stop pruning.
         peer.default_conn
             .store(Some(peer.conns.get(&hy2_id).unwrap().value().clone()));
-        peer.conns.get(&hy2_id).unwrap().record_loss_for_test(0, 2);
+        peer.conns.get(&hy2_id).unwrap().record_loss_for_test(0, 4);
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), tls_id);
         assert!(
             collect_superseded_direct_conns(
@@ -1331,9 +1397,9 @@ mod tests {
             hy2_id
         );
 
-        // 2. When quic-hy2 degrades (loss >= 5% / consecutive ping losses >= 2) without closing,
+        // 2. When quic-hy2 suffers a real UDP blackout (consecutive ping losses >= 4) without closing,
         // the active 5-tuple flow immediately migrates and rebinds to healthy tls-stealth.
-        peer.conns.get(&hy2_id).unwrap().record_loss_for_test(20, 2);
+        peer.conns.get(&hy2_id).unwrap().record_loss_for_test(20, 4);
         assert!(!peer.conns.get(&hy2_id).unwrap().is_closed());
 
         let mut pkt2 = ZCPacket::new_with_payload(b"flow-pkt-2");
@@ -1356,6 +1422,238 @@ mod tests {
         assert_eq!(
             peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
             tls_id
+        );
+    }
+
+    #[tokio::test]
+    async fn quic_hy2_outage_failback_keeps_quic_hy2_under_moderate_qos_loss() {
+        let flags = easytier_proto::common::Flags {
+            transport_priority: "quic-hy2,tls-stealth".to_owned(),
+            ..Default::default()
+        };
+        let ctx = Arc::new(NoopPeerContext::default().with_flags(flags));
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender.clone(), ctx.clone());
+
+        let (_tls_id, _tls_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender.clone(),
+            "tls-stealth",
+            "tls-stealth://203.0.113.9:11014",
+            PeerConnectionOrigin::Manual,
+            136_000,
+        )
+        .await;
+        let (hy2_id, _hy2_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender,
+            "quic-hy2",
+            "quic-hy2://203.0.113.9:11014",
+            PeerConnectionOrigin::Manual,
+            136_000,
+        )
+        .await;
+
+        let flow_key = FlowKey {
+            src: "10.144.0.14:52345".parse().unwrap(),
+            dst: "10.144.0.13:1111".parse().unwrap(),
+            protocol: 6,
+        };
+
+        for (loss_pct, consecutive) in [(10, 0), (25, 1), (35, 2), (45, 3)] {
+            peer.default_conn.store(None);
+            peer.conns
+                .get(&hy2_id)
+                .unwrap()
+                .record_loss_and_pongs_for_test(loss_pct, consecutive, 0);
+            assert_eq!(
+                peer.select_conn().unwrap().get_conn_id(),
+                hy2_id,
+                "quic-hy2 at loss={loss_pct}% consecutive={consecutive} must stay primary"
+            );
+            assert_eq!(
+                peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
+                hy2_id,
+                "active flow on quic-hy2 at loss={loss_pct}% consecutive={consecutive} must not fall back"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_hy2_outage_failback_migrates_active_five_tuple_flow_back_on_recovery() {
+        let flags = easytier_proto::common::Flags {
+            transport_priority: "quic-hy2,tls-stealth".to_owned(),
+            ..Default::default()
+        };
+        let identity = crate::config::NetworkIdentity::new(
+            "default".to_owned(),
+            "hy2-qos-failback-secret".to_owned(),
+        );
+        let ctx = Arc::new(NoopPeerContext::new(identity).with_flags(flags));
+        let (sender, mut receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender.clone(), ctx.clone());
+
+        let (tls_id, tls_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender.clone(),
+            "tls-stealth",
+            "tls-stealth://203.0.113.9:11014",
+            PeerConnectionOrigin::Manual,
+            136_000,
+        )
+        .await;
+        let (hy2_id, hy2_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender.clone(),
+            "quic-hy2",
+            "quic-hy2://203.0.113.9:11014",
+            PeerConnectionOrigin::Manual,
+            136_000,
+        )
+        .await;
+
+        let flow_key = FlowKey {
+            src: "10.144.0.14:52345".parse().unwrap(),
+            dst: "10.144.0.13:1111".parse().unwrap(),
+            protocol: 6,
+        };
+
+        assert_eq!(
+            peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
+            hy2_id
+        );
+
+        // 1. Real UDP blackout (4 consecutive missed pings) fails over both default_conn and
+        // active non-idle 5-tuple flow onto tls-stealth.
+        peer.conns
+            .get(&hy2_id)
+            .unwrap()
+            .record_loss_and_pongs_for_test(20, 4, 0);
+        let mut fallback_pkt = ZCPacket::new_with_payload(b"during-udp-outage");
+        fallback_pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        fallback_pkt.set_flow_key(Some(flow_key));
+        peer.send_msg(fallback_pkt).await.unwrap();
+        let (_, fallback_ingress) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert_eq!(
+            fallback_ingress.peer_connection().unwrap().1,
+            tls_server.get_conn_id()
+        );
+        assert_eq!(
+            peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
+            tls_id
+        );
+
+        // 2. Anti-flap: 1 single Pong after an outage (loss=20%, consecutive=0, pongs=1) keeps
+        // the active flow on tls-stealth until a 2nd consecutive Pong confirms stability.
+        peer.conns
+            .get(&hy2_id)
+            .unwrap()
+            .record_loss_and_pongs_for_test(20, 0, 1);
+        assert_eq!(
+            peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
+            tls_id,
+            "single stray Pong after outage must wait for 2nd consecutive Pong before failing back"
+        );
+
+        // 3. Prompt Failback (in-place recovery): 2nd consecutive Pong (pongs=2, loss=18% < 50%)
+        // immediately migrates the active non-idle 5-tuple flow back to quic-hy2 WITHOUT waiting
+        // for FlowBindings::IDLE_TIMEOUT (120s) or default_conn_clear_task (5s)!
+        peer.conns
+            .get(&hy2_id)
+            .unwrap()
+            .record_loss_and_pongs_for_test(18, 0, 2);
+        let mut failback_pkt = ZCPacket::new_with_payload(b"after-udp-recovery");
+        failback_pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        failback_pkt.set_flow_key(Some(flow_key));
+        peer.send_msg(failback_pkt).await.unwrap();
+        let (_, failback_ingress) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert_eq!(
+            failback_ingress.peer_connection().unwrap().1,
+            hy2_server.get_conn_id(),
+            "active non-idle flow must promptly fail back (fallover) to recovered quic-hy2"
+        );
+        assert_eq!(
+            peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
+            hy2_id
+        );
+
+        // 4. Prompt Failback (reconnected fresh quic-hy2 after full teardown):
+        peer.close_peer_conn(&hy2_id).await.unwrap();
+        drop(hy2_server);
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            while peer.conns.contains_key(&hy2_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
+            tls_id
+        );
+
+        let (new_hy2_id, new_hy2_server) = add_typed_connection(
+            &peer,
+            ctx.clone(),
+            ctx.clone(),
+            sender,
+            "quic-hy2",
+            "quic-hy2://203.0.113.9:11014",
+            PeerConnectionOrigin::Manual,
+            136_000,
+        )
+        .await;
+        peer.conns
+            .get(&new_hy2_id)
+            .unwrap()
+            .record_loss_and_pongs_for_test(0, 0, 1);
+        assert_eq!(
+            peer.select_flow_conn(flow_key).unwrap().get_conn_id(),
+            tls_id,
+            "freshly reconnected quic-hy2 waits for 2nd consecutive Pong (~1s fast_ping) before moving active flow"
+        );
+        peer.conns
+            .get(&new_hy2_id)
+            .unwrap()
+            .record_loss_and_pongs_for_test(0, 0, 2);
+        let mut reconnect_pkt = ZCPacket::new_with_payload(b"after-hy2-reconnect");
+        reconnect_pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        reconnect_pkt.set_flow_key(Some(flow_key));
+        peer.send_msg(reconnect_pkt).await.unwrap();
+        let (_, reconnect_ingress) = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        assert_eq!(
+            reconnect_ingress.peer_connection().unwrap().1,
+            new_hy2_server.get_conn_id(),
+            "active flow must promptly fail back to freshly reconnected quic-hy2"
         );
     }
 

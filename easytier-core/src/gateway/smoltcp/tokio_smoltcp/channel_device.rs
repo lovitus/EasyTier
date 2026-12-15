@@ -13,8 +13,7 @@ use tokio_util::sync::{PollSendError, PollSender};
 use super::device::{AsyncDevice, Packet};
 
 #[allow(dead_code)]
-pub const DEFAULT_CHANNEL_CAPACITY: usize =
-    crate::config::memory_tier::dataplane_channel_cap(crate::config::MemoryTier::default_const());
+pub const DEFAULT_CHANNEL_CAPACITY: usize = crate::gateway::smoltcp::DATAPLANE_CHANNEL_CAP;
 
 /// A device that send and receive packets using a channel.
 pub struct ChannelDevice {

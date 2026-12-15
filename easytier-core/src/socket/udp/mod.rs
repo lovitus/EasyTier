@@ -9,9 +9,7 @@ mod tests;
 
 const UDP_SESSION_RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 const UDP_SESSION_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-const UDP_SESSION_QUEUE_CAPACITY: usize = crate::config::memory_tier::udp_session_queue_capacity(
-    crate::config::MemoryTier::default_const(),
-);
+const UDP_SESSION_QUEUE_CAPACITY: usize = 512;
 
 pub use layer::{UdpSessionDialer, UdpSessionLayer, UdpSessionLayerOptions};
 pub use listener::{UdpSessionAcceptKind, UdpSessionSocketListener, accept_udp_session};

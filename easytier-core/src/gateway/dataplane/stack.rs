@@ -12,15 +12,13 @@ use tokio::{
 };
 
 use crate::{
-    config::{
-        MemoryTier, PeerId,
-        memory_tier::{
-            dataplane_channel_cap, smoltcp_max_tcp_sockets, smoltcp_tcp_buffer_size,
-            smoltcp_udp_buffer_size, smoltcp_udp_meta_size,
-        },
-    },
+    config::PeerId,
     foundation::task::reap_joinset_background,
-    gateway::smoltcp::{BufferSize, Net, NetConfig, channel_device},
+    gateway::smoltcp::{
+        BufferSize, DATAPLANE_CHANNEL_CAP, Net, NetConfig, channel_device,
+        default_low_memory_smoltcp, smoltcp_max_tcp_sockets, smoltcp_tcp_buffer_size,
+        smoltcp_udp_buffer_size, smoltcp_udp_meta_size,
+    },
     packet::{PAYLOAD_OFFSET_FOR_NIC_PACKET, PacketType, ZCPacket, ZCPacketType},
     peers::peer_manager::PeerManagerCore,
 };
@@ -58,21 +56,26 @@ impl SmoltcpPlane {
         peer_manager: Weak<PeerManagerCore>,
         packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
     ) -> Self {
-        Self::new_with_tier(ipv4_addr, peer_manager, packet_recv, MemoryTier::default())
+        Self::new_with_low_memory(
+            ipv4_addr,
+            peer_manager,
+            packet_recv,
+            default_low_memory_smoltcp(),
+        )
     }
 
-    pub(super) fn new_with_tier(
+    pub(super) fn new_with_low_memory(
         ipv4_addr: cidr::Ipv4Inet,
         peer_manager: Weak<PeerManagerCore>,
         packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
-        tier: MemoryTier,
+        low_memory: bool,
     ) -> Self {
-        Self::new_with_mtu_and_tier(
+        Self::new_with_mtu_and_low_memory(
             ipv4_addr,
             peer_manager,
             packet_recv,
             DEFAULT_DATAPLANE_MTU,
-            tier,
+            low_memory,
         )
     }
 
@@ -83,21 +86,21 @@ impl SmoltcpPlane {
         packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
         mtu: usize,
     ) -> Self {
-        Self::new_with_mtu_and_tier(
+        Self::new_with_mtu_and_low_memory(
             ipv4_addr,
             peer_manager,
             packet_recv,
             mtu,
-            MemoryTier::default(),
+            default_low_memory_smoltcp(),
         )
     }
 
-    pub(super) fn new_with_mtu_and_tier(
+    pub(super) fn new_with_mtu_and_low_memory(
         ipv4_addr: cidr::Ipv4Inet,
         peer_manager: Weak<PeerManagerCore>,
         packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
         mtu: usize,
-        tier: MemoryTier,
+        low_memory: bool,
     ) -> Self {
         let mtu = clamp_dataplane_mtu(mtu);
         let mut forward_tasks = JoinSet::new();
@@ -105,10 +108,7 @@ impl SmoltcpPlane {
         capabilities.max_transmission_unit = mtu;
         capabilities.medium = smoltcp::phy::Medium::Ip;
         let (device, stack_sink, mut stack_stream) =
-            channel_device::ChannelDevice::new_with_capacity(
-                capabilities,
-                dataplane_channel_cap(tier),
-            );
+            channel_device::ChannelDevice::new_with_capacity(capabilities, DATAPLANE_CHANNEL_CAP);
 
         forward_tasks.spawn(async move {
             let mut packet_recv = packet_recv.lock().await;
@@ -240,9 +240,9 @@ impl SmoltcpPlane {
         // A fixed seed replays IP IDs after the last consumer closes and the
         // stack is recreated, potentially reusing a remote shallow-cache route.
         let interface_config = Self::interface_config(rand::random());
-        let tcp_buf_size = smoltcp_tcp_buffer_size(tier);
-        let udp_buf_size = smoltcp_udp_buffer_size(tier);
-        let udp_meta_size = smoltcp_udp_meta_size(tier);
+        let tcp_buf_size = smoltcp_tcp_buffer_size(low_memory);
+        let udp_buf_size = smoltcp_udp_buffer_size(low_memory);
+        let udp_meta_size = smoltcp_udp_meta_size(low_memory);
         let net = Net::new(
             device,
             NetConfig::new(
@@ -260,7 +260,7 @@ impl SmoltcpPlane {
                 Some(BufferSize {
                     tcp_rx_size: tcp_buf_size,
                     tcp_tx_size: tcp_buf_size,
-                    max_tcp_sockets: smoltcp_max_tcp_sockets(tier),
+                    max_tcp_sockets: smoltcp_max_tcp_sockets(low_memory),
                     udp_rx_size: udp_buf_size,
                     udp_tx_size: udp_buf_size,
                     udp_rx_meta_size: udp_meta_size,

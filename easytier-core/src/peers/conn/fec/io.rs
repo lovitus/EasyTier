@@ -8,7 +8,6 @@ use futures::{SinkExt, Stream, StreamExt};
 use tokio::task::JoinHandle;
 
 use crate::{
-    config::MemoryTier,
     foundation::time::{Duration, Instant, sleep_until, timeout},
     packet::ZCPacket,
     tunnel::{
@@ -43,12 +42,7 @@ impl PeerConnFecIo {
         filter: impl TunnelFilter + 'static,
         fec: Arc<PeerConnFec>,
     ) -> Self {
-        Self::new_with_options(
-            tunnel,
-            filter,
-            fec,
-            MpscTunnelConfig::for_tier(MemoryTier::default()),
-        )
+        Self::new_with_options(tunnel, filter, fec, MpscTunnelConfig::default())
     }
 
     pub(crate) fn new_with_options(

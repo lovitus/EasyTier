@@ -19,12 +19,7 @@ use tokio::{
 use tokio_util::{sync::PollSender, task::AbortOnDropHandle};
 
 use crate::{
-    config::{
-        MemoryTier, PeerId,
-        memory_tier::{
-            l4_mux_initial_rx_window, l4_mux_stream_tx_cap, l4_mux_window_update_threshold,
-        },
-    },
+    config::PeerId,
     foundation::time::{self, Duration},
     packet::{PacketType, ZCPacket, ZCPacketType},
 };
@@ -35,18 +30,11 @@ use super::codec::{
     L4MuxTcpFrame, L4MuxWindowUpdate,
 };
 
-#[allow(dead_code)]
-pub const L4_MUX_INITIAL_RX_WINDOW: u32 = l4_mux_initial_rx_window(MemoryTier::default_const());
-
-#[allow(dead_code)]
-pub const L4_MUX_WINDOW_UPDATE_THRESHOLD: u32 =
-    l4_mux_window_update_threshold(MemoryTier::default_const());
-
+pub const L4_MUX_INITIAL_RX_WINDOW: u32 = 4 * 1024 * 1024;
+pub const L4_MUX_WINDOW_UPDATE_THRESHOLD: u32 = 1024 * 1024;
 pub const L4_MUX_WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const L4_MUX_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
-
-#[allow(dead_code)]
-const STREAM_TX_CHANNEL_CAPACITY: usize = l4_mux_stream_tx_cap(MemoryTier::default_const());
+const STREAM_TX_CHANNEL_CAPACITY: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct L4MuxStreamConfig {
@@ -55,19 +43,13 @@ pub(crate) struct L4MuxStreamConfig {
     pub tx_channel_capacity: usize,
 }
 
-impl L4MuxStreamConfig {
-    pub(crate) const fn for_tier(tier: MemoryTier) -> Self {
-        Self {
-            initial_rx_window: l4_mux_initial_rx_window(tier),
-            window_update_threshold: l4_mux_window_update_threshold(tier),
-            tx_channel_capacity: l4_mux_stream_tx_cap(tier),
-        }
-    }
-}
-
 impl Default for L4MuxStreamConfig {
     fn default() -> Self {
-        Self::for_tier(MemoryTier::default())
+        Self {
+            initial_rx_window: L4_MUX_INITIAL_RX_WINDOW,
+            window_update_threshold: L4_MUX_WINDOW_UPDATE_THRESHOLD,
+            tx_channel_capacity: STREAM_TX_CHANNEL_CAPACITY,
+        }
     }
 }
 
@@ -1509,26 +1491,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_l4_mux_window_scaling_and_vectored_write() {
-        let compact = L4MuxStreamConfig::for_tier(MemoryTier::Compact);
-        assert_eq!(compact.initial_rx_window, 1024 * 1024);
-        assert_eq!(compact.window_update_threshold, 256 * 1024);
-        assert_eq!(compact.tx_channel_capacity, 16);
-
-        let standard = L4MuxStreamConfig::for_tier(MemoryTier::Standard);
-        assert_eq!(standard.initial_rx_window, 4 * 1024 * 1024);
-        assert_eq!(standard.window_update_threshold, 1024 * 1024);
-        assert_eq!(standard.tx_channel_capacity, 32);
-
-        #[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
-        {
-            assert_eq!(L4_MUX_INITIAL_RX_WINDOW, 4 * 1024 * 1024);
-            assert_eq!(L4_MUX_WINDOW_UPDATE_THRESHOLD, 1024 * 1024);
-        }
-        #[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
-        {
-            assert_eq!(L4_MUX_INITIAL_RX_WINDOW, 1024 * 1024);
-            assert_eq!(L4_MUX_WINDOW_UPDATE_THRESHOLD, 256 * 1024);
-        }
+        let cfg = L4MuxStreamConfig::default();
+        assert_eq!(cfg.initial_rx_window, 4 * 1024 * 1024);
+        assert_eq!(cfg.window_update_threshold, 1024 * 1024);
+        assert_eq!(cfg.tx_channel_capacity, 32);
+        assert_eq!(L4_MUX_INITIAL_RX_WINDOW, 4 * 1024 * 1024);
+        assert_eq!(L4_MUX_WINDOW_UPDATE_THRESHOLD, 1024 * 1024);
 
         let (mut stream, _handle, mut wire_rx, _lc) = make_test_stream(65_536);
         assert!(stream.is_write_vectored());

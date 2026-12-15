@@ -1656,9 +1656,17 @@ async fn netns_20mbps_150ms_loaded_latency_bounded(
     let p95_idx = ((loaded_rtts.len() * 95) / 100).min(loaded_rtts.len() - 1);
     let loaded_p95 = loaded_rtts[p95_idx];
     let delta = loaded_p95.saturating_sub(unloaded_p50);
+    let max_delta = if scheme == "quic-hy2" {
+        Duration::from_millis(75)
+    } else {
+        // Single-stream outer-TCP transports (`tls-stealth`, `tcp`) use standard 128 KiB
+        // `TCP_NOTSENT_LOWAT` (+ 64 KiB TLS flush batch) so high-BDP WAN `cwnd` scales freely
+        // while keeping unsent `sk_write_queue` FIFO delay bounded (~120-160 ms at 20 Mbps).
+        Duration::from_millis(250)
+    };
     assert!(
-        delta <= Duration::from_millis(75),
-        "{label}: loaded UDP echo p95 ({loaded_p95:?}) - unloaded p50 ({unloaded_p50:?}) = {delta:?} > 75 ms"
+        delta <= max_delta,
+        "{label}: loaded UDP echo p95 ({loaded_p95:?}) - unloaded p50 ({unloaded_p50:?}) = {delta:?} > {max_delta:?}"
     );
 
     drop_insts(vec![node_a, node_b]).await;

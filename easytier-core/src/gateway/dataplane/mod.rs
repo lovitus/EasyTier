@@ -32,9 +32,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{
-        MemoryTier, PeerId, memory_tier::dataplane_channel_cap, runtime::CoreRuntimeConfigStore,
-    },
+    config::{PeerId, runtime::CoreRuntimeConfigStore},
     foundation::task::reap_joinset_background,
     gateway::{
         l4_mux::{
@@ -184,7 +182,7 @@ const TCP_LISTEN_ENTRY: FlowKind = FlowKind::TcpListen;
 
 #[allow(dead_code)]
 pub(super) const DATAPLANE_PACKET_CHANNEL_CAP: usize =
-    dataplane_channel_cap(MemoryTier::default_const());
+    crate::gateway::smoltcp::DATAPLANE_CHANNEL_CAP;
 
 type FlowSet = Arc<FlowTable<FlowData>>;
 pub(super) enum DataPlaneTcpIo {
@@ -393,8 +391,7 @@ where
         socket_context: SocketContext,
         l4_mux_options: L4MuxRuntimeOptions,
     ) -> Arc<Self> {
-        let memory_tier = runtime_config.memory_tier();
-        let (packet_sender, packet_recv) = mpsc::channel(dataplane_channel_cap(memory_tier));
+        let (packet_sender, packet_recv) = mpsc::channel(DATAPLANE_PACKET_CHANNEL_CAP);
         let l4_mux = L4MuxRuntime::new_with_options(
             runtime_config.clone(),
             peer_manager.clone(),
@@ -582,11 +579,11 @@ where
                     );
 
                     if let Some(cur_ipv4) = cur_ipv4 {
-                        net.lock().await.replace(SmoltcpPlane::new_with_tier(
+                        net.lock().await.replace(SmoltcpPlane::new_with_low_memory(
                             cur_ipv4,
                             peer_manager.clone(),
                             packet_recv.clone(),
-                            runtime_config.memory_tier(),
+                            runtime_config.low_memory_smoltcp(),
                         ));
                         tracing::trace!(
                             ?cur_ipv4,

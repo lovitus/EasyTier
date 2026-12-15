@@ -311,10 +311,10 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             .local_inet
             .map(|inet| inet.address())
             .unwrap_or(std::net::Ipv4Addr::new(192, 88, 99, 254));
-        let stack = SmolTcpStack::new_with_tier(
+        let stack = SmolTcpStack::new_with_low_memory(
             local_ip,
             self.mode.smoltcp_listener_port(),
-            self.runtime.memory_tier(),
+            self.runtime.low_memory_smoltcp(),
         )
         .await?;
         self.engine.set_local_port(stack.local_port());

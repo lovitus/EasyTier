@@ -8,7 +8,6 @@ use std::{
 };
 
 use easytier_core::{
-    config::MemoryTier,
     connectivity::transport::ConnectedUdpSession,
     socket::udp::{UdpSession, UdpSessionSocket},
 };
@@ -20,9 +19,9 @@ use quinn::{
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
-#[allow(dead_code)]
-const DATAGRAM_QUEUE_CAPACITY: usize =
-    crate::common::memory_tier::quic_session_queue_capacity(MemoryTier::default_const());
+const DATAGRAM_QUEUE_CAPACITY: usize = 256;
+const MAX_POOLED_BUFS: usize = 256;
+const MAX_POOLED_BATCHES: usize = 128;
 const MAX_POOLED_BUF_CAP: usize = 64 * 1024;
 
 struct ReceivedDatagram {
@@ -146,40 +145,16 @@ impl fmt::Debug for QuicUdpSessionSocket {
 }
 
 impl QuicUdpSessionSocket {
-    #[allow(dead_code)]
     pub(crate) fn new(connected: ConnectedUdpSession) -> io::Result<Self> {
-        Self::new_with_tier(connected, crate::common::memory_tier::host_memory_tier())
-    }
-
-    pub(crate) fn new_with_tier(
-        connected: ConnectedUdpSession,
-        tier: MemoryTier,
-    ) -> io::Result<Self> {
         let (session, session_guard) = connected.into_parts();
-        Self::from_session_with_tier(Arc::new(session), session_guard, tier)
+        Self::from_session_inner(Arc::new(session), session_guard)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn from_accepted<T>(session: UdpSession, session_guard: T) -> io::Result<Self>
     where
         T: Send + Sync + 'static,
     {
-        Self::from_accepted_with_tier(
-            session,
-            session_guard,
-            crate::common::memory_tier::host_memory_tier(),
-        )
-    }
-
-    pub(crate) fn from_accepted_with_tier<T>(
-        session: UdpSession,
-        session_guard: T,
-        tier: MemoryTier,
-    ) -> io::Result<Self>
-    where
-        T: Send + Sync + 'static,
-    {
-        Self::from_session_with_tier(Arc::new(session), Box::new(session_guard), tier)
+        Self::from_session_inner(Arc::new(session), Box::new(session_guard))
     }
 
     #[cfg(test)]
@@ -187,17 +162,16 @@ impl QuicUdpSessionSocket {
         session: Arc<dyn UdpSessionSocket>,
         session_guard: Box<dyn Send + Sync>,
     ) -> io::Result<Self> {
-        Self::from_session_with_tier(session, session_guard, MemoryTier::default())
+        Self::from_session_inner(session, session_guard)
     }
 
-    fn from_session_with_tier(
+    fn from_session_inner(
         session: Arc<dyn UdpSessionSocket>,
         session_guard: Box<dyn Send + Sync>,
-        tier: MemoryTier,
     ) -> io::Result<Self> {
-        let (max_pooled_bufs, max_pooled_batches) =
-            crate::common::memory_tier::quic_session_pool_limits(tier);
-        let queue_capacity = crate::common::memory_tier::quic_session_queue_capacity(tier);
+        let max_pooled_bufs = MAX_POOLED_BUFS;
+        let max_pooled_batches = MAX_POOLED_BATCHES;
+        let queue_capacity = DATAGRAM_QUEUE_CAPACITY;
         let local_addr = session.local_addr()?;
         let peer_addr = session.peer_addr()?;
         let rx = SharedRxState::new(queue_capacity);

@@ -375,12 +375,6 @@ pub trait VirtualUdpSocketFactory: Send + Sync + 'static {
     }
 
     fn attach_udp_session_drops_counter(&self, _counter: crate::foundation::stats::CounterHandle) {}
-
-    fn memory_tier(&self) -> crate::config::MemoryTier {
-        crate::config::MemoryTier::default()
-    }
-
-    fn attach_memory_tier(&self, _tier: crate::config::MemoryTier) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,7 +9,7 @@ use std::{
 };
 
 use atomic_shim::AtomicU64;
-use easytier_core::{config::MemoryTier, tunnel::TunnelError};
+use easytier_core::tunnel::TunnelError;
 use parking_lot::RwLock;
 use quinn::{
     AckFrequencyConfig, EndpointConfig, MtuDiscoveryConfig, TransportConfig, VarInt,
@@ -25,16 +25,12 @@ pub const IPV4_PMTU_UPPER_BOUND: u16 = 1444;
 pub const IPV6_PMTU_UPPER_BOUND: u16 = 1424;
 pub const ENDPOINT_MAX_UDP_PAYLOAD: u16 = 1472;
 
-pub const SEND_WINDOW_BYTES: u64 =
-    crate::common::memory_tier::quic_hy2_send_window_bounds(MemoryTier::default_const()).2;
-pub const STREAM_RECEIVE_WINDOW_BYTES: u32 =
-    crate::common::memory_tier::quic_hy2_stream_receive_window(MemoryTier::default_const());
-pub const CONN_RECEIVE_WINDOW_BYTES: u32 =
-    crate::common::memory_tier::quic_hy2_conn_receive_window(MemoryTier::default_const());
-pub const DATAGRAM_RECV_BUFFER_BYTES: usize =
-    crate::common::memory_tier::quic_hy2_datagram_recv_buffer(MemoryTier::default_const());
-pub const DATAGRAM_SEND_BUFFER_BYTES: usize =
-    crate::common::memory_tier::quic_hy2_datagram_send_buffer(MemoryTier::default_const());
+pub const SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+pub const STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+pub const CONN_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+pub const DATAGRAM_RECV_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+pub const SEND_WINDOW_BOUNDS: (u64, u64, u64) = (512 * 1024, 64 * 1024, SEND_WINDOW_BYTES);
 pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1132,31 +1128,12 @@ impl Controller for Hy2BbrController {
     }
 }
 
-/// Builds a tuned `quinn::TransportConfig` for `quic-hy2` according to [`QuicHy2Profile`]
-/// using the detected host [`MemoryTier`].
+/// Builds a tuned `quinn::TransportConfig` for `quic-hy2` according to [`QuicHy2Profile`].
 pub fn build_hy2_transport_config(
     is_ipv6: bool,
     brutal_state: Option<Arc<BrutalSharedState>>,
     stealth_mode: StealthMode,
     profile: QuicHy2Profile,
-) -> Arc<TransportConfig> {
-    build_hy2_transport_config_with_tier(
-        is_ipv6,
-        brutal_state,
-        stealth_mode,
-        profile,
-        crate::common::memory_tier::host_memory_tier(),
-    )
-}
-
-/// Builds a tuned `quinn::TransportConfig` for `quic-hy2` according to [`QuicHy2Profile`]
-/// and an explicit [`MemoryTier`].
-pub fn build_hy2_transport_config_with_tier(
-    is_ipv6: bool,
-    brutal_state: Option<Arc<BrutalSharedState>>,
-    stealth_mode: StealthMode,
-    profile: QuicHy2Profile,
-    tier: MemoryTier,
 ) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
 
@@ -1169,22 +1146,13 @@ pub fn build_hy2_transport_config_with_tier(
     let mut mtud = MtuDiscoveryConfig::default();
     mtud.upper_bound(upper_bound);
 
-    let (_, _, max_send_window) = crate::common::memory_tier::quic_hy2_send_window_bounds(tier);
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(32))
         .max_concurrent_uni_streams(VarInt::from_u32(32))
-        .send_window(max_send_window)
-        .stream_receive_window(VarInt::from_u32(
-            crate::common::memory_tier::quic_hy2_stream_receive_window(tier),
-        ))
-        .receive_window(VarInt::from_u32(
-            crate::common::memory_tier::quic_hy2_conn_receive_window(tier),
-        ))
-        .datagram_receive_buffer_size(Some(
-            crate::common::memory_tier::quic_hy2_datagram_recv_buffer(tier),
-        ))
-        .datagram_send_buffer_size(crate::common::memory_tier::quic_hy2_datagram_send_buffer(
-            tier,
-        ))
+        .send_window(SEND_WINDOW_BYTES)
+        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(CONN_RECEIVE_WINDOW_BYTES))
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_BYTES))
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
         .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
         .max_idle_timeout(Some(
             MAX_IDLE_TIMEOUT

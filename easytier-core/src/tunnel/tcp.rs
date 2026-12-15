@@ -37,11 +37,7 @@ where
         let (reader, writer) = socket.into_split();
         (
             Box::pin(FramedReader::new(reader, self.max_packet_size)),
-            Box::pin(FramedWriter::new(writer).with_max_buffer_bytes(
-                crate::config::memory_tier::framed_max_buffer_bytes(
-                    crate::config::MemoryTier::default_const(),
-                ),
-            )),
+            Box::pin(FramedWriter::new(writer)),
         )
     }
 

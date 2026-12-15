@@ -361,8 +361,8 @@ where
         self.policy.is_ip_local_virtual_ip(ip)
     }
 
-    fn memory_tier(&self) -> crate::config::MemoryTier {
-        self.policy.memory_tier()
+    fn low_memory_smoltcp(&self) -> bool {
+        self.policy.low_memory_smoltcp()
     }
 }
 

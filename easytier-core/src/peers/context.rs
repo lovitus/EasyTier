@@ -22,7 +22,6 @@ use tokio::sync::Semaphore;
 
 pub use crate::config::{NetworkIdentity, NetworkSecretDigest};
 use crate::{
-    config::memory_tier::{MemoryTier, mpsc_network_queue_slots},
     config::peers::{HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig, PeerRuntimeSnapshot},
     config::runtime::CoreRuntimeConfigStore,
     config::{
@@ -316,9 +315,7 @@ impl CorePeerContext {
                 .credential_storage
                 .map_or_else(CredentialManager::new, CredentialManager::from_storage),
         );
-        let send_queue_slots = Arc::new(Semaphore::new(mpsc_network_queue_slots(
-            config.memory_tier(),
-        )));
+        let send_queue_slots = Arc::new(Semaphore::new(crate::tunnel::mpsc::NETWORK_QUEUE_SLOTS));
         Self {
             config,
             avoid_relay_data_preference,
@@ -559,10 +556,6 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
-    fn memory_tier(&self) -> MemoryTier {
-        MemoryTier::default()
-    }
-
     fn network_name(&self) -> String {
         self.network_identity().network_name
     }
@@ -771,10 +764,6 @@ impl PeerContext for CorePeerContext {
 
     fn send_queue_slots(&self) -> Option<Arc<Semaphore>> {
         Some(self.send_queue_slots.clone())
-    }
-
-    fn memory_tier(&self) -> MemoryTier {
-        self.config.memory_tier()
     }
 
     fn flags(&self) -> Flags {

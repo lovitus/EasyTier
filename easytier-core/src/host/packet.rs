@@ -27,10 +27,7 @@ pub struct HostPacketReceiver {
     receiver: mpsc::Receiver<HostPacket>,
 }
 
-const HOST_PACKET_CHANNEL_CAPACITY: usize =
-    crate::config::memory_tier::host_packet_channel_capacity(
-        crate::config::MemoryTier::default_const(),
-    );
+const HOST_PACKET_CHANNEL_CAPACITY: usize = 4096;
 
 impl HostPacketReceiver {
     /// Wraps a Host-owned bounded packet channel.

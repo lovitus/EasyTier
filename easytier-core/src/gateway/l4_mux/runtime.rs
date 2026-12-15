@@ -20,11 +20,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{
-        MemoryTier, PeerId,
-        memory_tier::{l4_mux_initial_rx_window, l4_mux_udp_ingress_cap},
-        runtime::CoreRuntimeConfigStore,
-    },
+    config::{PeerId, runtime::CoreRuntimeConfigStore},
     connectivity::protocol::protocol_uses_udp,
     foundation::{
         task::reap_joinset_background,
@@ -52,8 +48,8 @@ use super::{
         L4MuxSyn, L4MuxSynAck, L4MuxTargetAddr, L4MuxTcpFrame, L4MuxUdpFrame,
     },
     stream::{
-        L4MuxStream, L4MuxStreamConfig, L4MuxStreamHandle, L4MuxStreamIdentity,
-        L4MuxStreamLifecycleSink, L4MuxTransport,
+        L4_MUX_INITIAL_RX_WINDOW, L4MuxStream, L4MuxStreamConfig, L4MuxStreamHandle,
+        L4MuxStreamIdentity, L4MuxStreamLifecycleSink, L4MuxTransport,
     },
     udp::{
         L4_MUX_UDP_SOCKET_CHANNEL_CAP, L4MuxUdpBackend, L4MuxUdpFragReassembler, L4MuxUdpNatKey,
@@ -67,7 +63,7 @@ pub const L4_MUX_RESPONDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const L4_MUX_FAST_FALLBACK_BUDGET: Duration = Duration::from_millis(1_500);
 pub const L4_MUX_FALLBACK_BACKOFF_TTL: Duration = Duration::from_secs(30);
 #[allow(dead_code)]
-pub const L4_MUX_UDP_INGRESS_QUEUE_CAP: usize = l4_mux_udp_ingress_cap(MemoryTier::default_const());
+pub const L4_MUX_UDP_INGRESS_QUEUE_CAP: usize = 512;
 const L4_MUX_UNKNOWN_RST_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -835,9 +831,7 @@ where
             "L4Mux runtime",
         ));
 
-        let (udp_tx, mut udp_rx) = mpsc::channel::<QueuedUdpPacket>(l4_mux_udp_ingress_cap(
-            self.runtime_config.memory_tier(),
-        ));
+        let (udp_tx, mut udp_rx) = mpsc::channel::<QueuedUdpPacket>(L4_MUX_UDP_INGRESS_QUEUE_CAP);
         *self.udp_ingress_tx.lock() = Some(udp_tx);
         let udp_rt = Arc::downgrade(self);
         self.tasks.lock().unwrap().spawn(async move {
@@ -1128,10 +1122,9 @@ where
         let stream_id = self.allocate_stream_id();
         let shard_key =
             compute_l4_mux_shard_key(my_peer_id, dst_peer_id, stream_id, self.instance_epoch);
-        let tier = self.runtime_config.memory_tier();
         let syn = L4MuxTcpFrame::Syn(L4MuxSyn {
             stream_id,
-            initial_rx_window: l4_mux_initial_rx_window(tier),
+            initial_rx_window: L4_MUX_INITIAL_RX_WINDOW,
             initiator_epoch: self.instance_epoch,
             src_ip: src_addr.ip(),
             src_port: src_addr.port(),
@@ -1647,7 +1640,7 @@ where
             syn_ack.initial_rx_window,
             self.transport(),
             self.lifecycle_sink(),
-            L4MuxStreamConfig::for_tier(self.runtime_config.memory_tier()),
+            L4MuxStreamConfig::default(),
         );
         self.initiator_streams.insert(
             syn_ack.stream_id,
@@ -1859,13 +1852,12 @@ where
             is_exit_node,
             shard_key,
         };
-        let tier = self.runtime_config.memory_tier();
         let (mut mux_stream, handle) = L4MuxStream::new_with_config(
             id,
             syn.initial_rx_window,
             self.transport(),
             self.lifecycle_sink(),
-            L4MuxStreamConfig::for_tier(tier),
+            L4MuxStreamConfig::default(),
         );
 
         let rt = self.clone();
@@ -1952,7 +1944,7 @@ where
 
             let syn_ack = L4MuxTcpFrame::SynAck(L4MuxSynAck {
                 stream_id,
-                initial_rx_window: l4_mux_initial_rx_window(tier),
+                initial_rx_window: L4_MUX_INITIAL_RX_WINDOW,
                 initiator_epoch,
             });
             let Ok(mut pkt) = syn_ack.encode_to_zc_packet() else {

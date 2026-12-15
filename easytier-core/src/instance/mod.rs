@@ -63,7 +63,7 @@ use crate::{
     gateway::dhcp::DhcpHost,
     host::{
         dns::{DnsRecordResolver, DnsResolver},
-        packet::{HostPacketReceiver, PacketSink, host_packet_channel_with_capacity},
+        packet::{HostPacketReceiver, PacketSink, host_packet_channel},
     },
     listener::{
         AcceptedSocketHandler, ExternalListenerFactory, ExternalListenerRequest,
@@ -523,13 +523,11 @@ where
         let instance_name = config.instance_name;
         #[cfg(feature = "vpn-portal")]
         let vpn_portal_config = config.vpn_portal.clone();
-        let (packet_tx, packet_rx) = host_packet_channel_with_capacity(
-            crate::config::memory_tier::host_packet_channel_capacity(host_config.memory_tier),
-        );
-        let runtime_config = CoreRuntimeConfigStore::new_with_memory_tier(
+        let (packet_tx, packet_rx) = host_packet_channel();
+        let runtime_config = CoreRuntimeConfigStore::new_with_low_memory_smoltcp(
             config.connectivity.runtime.clone(),
             Arc::new(config.peer.snapshot.clone()),
-            host_config.memory_tier,
+            host_config.low_memory_smoltcp,
         );
         let events = adapters.events.clone();
         #[cfg(feature = "public-ipv6-provider")]
@@ -605,7 +603,6 @@ where
         adapters
             .host
             .attach_udp_session_drops_counter(udp_session_drops);
-        adapters.host.attach_memory_tier(host_config.memory_tier);
         let config = config.connectivity;
         let configured_listeners = (connectivity_mode != CoreConnectivityMode::OutboundOnly)
             .then_some(config.listeners.as_ref())

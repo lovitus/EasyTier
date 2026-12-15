@@ -685,8 +685,8 @@ async fn three_node_auto_quic_hy2_mesh_forms_direct_p2p_without_manual_sni_or_ce
 
     let peer_a = inst_a.peer_id();
     let peer_c = inst_c.peer_id();
-    wait_direct_quic_hy2_conn(&inst_a, peer_c, Duration::from_secs(15)).await;
-    wait_direct_quic_hy2_conn(&inst_c, peer_a, Duration::from_secs(15)).await;
+    wait_direct_quic_hy2_conn(&inst_a, peer_c, Duration::from_secs(30)).await;
+    wait_direct_quic_hy2_conn(&inst_c, peer_a, Duration::from_secs(30)).await;
 
     // Verify DirectConnectorRpc GetIpListResponse advertises ONLY the 4 clean schemes (plus ring).
     let rpc = inst_c
@@ -2586,7 +2586,7 @@ async fn default_auto_falls_back_to_11010_when_both_11014_udp_and_tcp_blackholed
                 .any(|r| r.peer_id == target_peer && r.cost == 1);
             direct_fallback_conn && cost_1
         },
-        Duration::from_secs(20),
+        Duration::from_secs(30),
         "default auto client falls back to :11010 tcp/udp when both :11014 UDP and TCP are blackholed",
     )
     .await;

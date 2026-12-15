@@ -11,7 +11,6 @@ pub mod ifcfg;
 #[cfg(feature = "logging")]
 pub mod log;
 pub mod machine_id;
-pub mod memory_tier;
 pub mod netns;
 pub mod network;
 #[cfg(feature = "management")]

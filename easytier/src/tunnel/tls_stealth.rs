@@ -11,7 +11,6 @@ use std::{
 
 use bytes::{Buf as _, BytesMut};
 use easytier_core::{
-    config::MemoryTier,
     socket::tcp::{VirtualTcpReadHalf, VirtualTcpSocket, VirtualTcpSplit, VirtualTcpWriteHalf},
     tunnel::{
         Tunnel, TunnelError,
@@ -63,9 +62,7 @@ pub const TLS_STEALTH_PREAUTH_EVICT_WATERMARK: usize = 192;
 pub const TLS_STEALTH_MAX_PER_IP_PREAUTH: usize = 8;
 pub const TLS_STEALTH_MAX_FALLBACK_SPLICES: usize = 64;
 const TLS_STEALTH_MAX_EVICTED_DECOY_WRITERS: usize = 64;
-#[allow(dead_code)]
-const MAX_PENDING_TLS_WRITE_BYTES: usize =
-    crate::common::memory_tier::tls_max_pending_write_bytes(MemoryTier::default_const());
+const MAX_PENDING_TLS_WRITE_BYTES: usize = 64 * 1024;
 const READER_CIPHER_BUF_LEN: usize = 32 * 1024;
 
 pub const EKM_LABEL: &[u8] = b"easytier-tls-stealth-v1";
@@ -285,27 +282,16 @@ pub struct TlsStealthWriter {
     shared: Arc<SharedTlsSession>,
     pending_buf: BytesMut,
     chunk_lens: VecDeque<usize>,
-    max_pending_write_bytes: usize,
     close_queued: bool,
 }
 
 impl TlsStealthWriter {
-    #[allow(dead_code)]
     fn new(io: VirtualTcpWriteHalf, shared: Arc<SharedTlsSession>) -> Self {
-        Self::new_with_tier(io, shared, crate::common::memory_tier::host_memory_tier())
-    }
-
-    fn new_with_tier(
-        io: VirtualTcpWriteHalf,
-        shared: Arc<SharedTlsSession>,
-        tier: MemoryTier,
-    ) -> Self {
         Self {
             io,
             shared,
             pending_buf: BytesMut::with_capacity(64 * 1024),
             chunk_lens: VecDeque::with_capacity(64),
-            max_pending_write_bytes: crate::common::memory_tier::tls_max_pending_write_bytes(tier),
             close_queued: false,
         }
     }
@@ -405,11 +391,8 @@ impl AsyncWrite for TlsStealthWriter {
         let incoming_len = buf.len();
         if !this.pending_buf.is_empty() {
             let _ = this.poll_flush_pending_io(cx)?;
-            let backpressure_limit = (this.max_pending_write_bytes / 2).max(16 * 1024);
-            if this.pending_buf.len() >= backpressure_limit
-                || (!this.pending_buf.is_empty()
-                    && this.pending_buf.len().saturating_add(incoming_len)
-                        > this.max_pending_write_bytes)
+            if !this.pending_buf.is_empty()
+                && this.pending_buf.len().saturating_add(incoming_len) > MAX_PENDING_TLS_WRITE_BYTES
             {
                 return Poll::Pending;
             }
@@ -456,11 +439,8 @@ impl AsyncWrite for TlsStealthWriter {
         let incoming_len: usize = bufs.iter().map(|b| b.len()).sum();
         if !this.pending_buf.is_empty() {
             let _ = this.poll_flush_pending_io(cx)?;
-            let backpressure_limit = (this.max_pending_write_bytes / 2).max(16 * 1024);
-            if this.pending_buf.len() >= backpressure_limit
-                || (!this.pending_buf.is_empty()
-                    && this.pending_buf.len().saturating_add(incoming_len)
-                        > this.max_pending_write_bytes)
+            if !this.pending_buf.is_empty()
+                && this.pending_buf.len().saturating_add(incoming_len) > MAX_PENDING_TLS_WRITE_BYTES
             {
                 return Poll::Pending;
             }
@@ -601,13 +581,6 @@ where
     S: VirtualTcpSocket,
 {
     fn into_split_with_notifier(self) -> (TlsStealthReader, TlsStealthWriter, Arc<Notify>) {
-        self.into_split_with_notifier_and_tier(crate::common::memory_tier::host_memory_tier())
-    }
-
-    fn into_split_with_notifier_and_tier(
-        self,
-        tier: MemoryTier,
-    ) -> (TlsStealthReader, TlsStealthWriter, Arc<Notify>) {
         let (io, session) = match self.inner {
             tokio_rustls::TlsStream::Client(client) => {
                 let (io, conn) = client.into_inner();
@@ -627,7 +600,7 @@ where
         });
         (
             TlsStealthReader::new(io_read, shared.clone()),
-            TlsStealthWriter::new_with_tier(io_write, shared, tier),
+            TlsStealthWriter::new(io_write, shared),
             flush_notifier,
         )
     }
@@ -637,24 +610,11 @@ fn wrap_tls_stealth_tunnel<S>(stream: TlsStealthStream<S>, info: TunnelInfo) -> 
 where
     S: VirtualTcpSocket,
 {
-    wrap_tls_stealth_tunnel_with_tier(stream, info, crate::common::memory_tier::host_memory_tier())
-}
-
-pub(crate) fn wrap_tls_stealth_tunnel_with_tier<S>(
-    stream: TlsStealthStream<S>,
-    info: TunnelInfo,
-    tier: MemoryTier,
-) -> Box<dyn Tunnel>
-where
-    S: VirtualTcpSocket,
-{
-    let (reader, writer, flush_notifier) = stream.into_split_with_notifier_and_tier(tier);
+    let (reader, writer, flush_notifier) = stream.into_split_with_notifier();
     Box::new(
         TunnelWrapper::new(
             FramedReader::new(reader, TCP_MAX_PACKET_SIZE),
-            FramedWriter::new(writer).with_max_buffer_bytes(
-                easytier_core::config::memory_tier::framed_max_buffer_bytes(tier),
-            ),
+            FramedWriter::new(writer),
             Some(info),
         )
         .with_flush_notifier(flush_notifier),

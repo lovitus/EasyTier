@@ -43,14 +43,14 @@ Items intentionally deferred from active batches to keep changes minimal, zero-r
 
 - **Status**: 待跟进（Pending Protocol Design）
 - **Context**: `tls-stealth://` currently rides a single outer TLS 1.3-over-TCP connection per `PeerConn`, making it subject to TCP head-of-line blocking under physical packet loss.
-- **Why Deferred**: Striping flows across multiple TCP connections requires a multi-connection session pairing/multiplexing handshake that is wire-incompatible with 1:1 `tls-stealth` `v4.0.0-9` peers without protocol negotiation. The current batch eliminates single-connection pipeline stalls (`MemoryTier`-tiered `64 KiB` `Compact` / `128 KiB` `Standard` `MAX_PENDING_TLS_WRITE_BYTES`, `32 KiB` / `64 KiB` `TCP_NOTSENT_LOWAT`, contiguous `TlsChunkDrain`, `32 KiB` / `16 KiB` `FramedReader` spare, idle-TX `flush_notifier`, and `MpscTunnel` `FqCodelScheduler` + pipelining), while `quic-hy2` `HybridStream` handles multi-stream loss resilience whenever UDP is available.
+- **Why Deferred**: Striping flows across multiple TCP connections requires a multi-connection session pairing/multiplexing handshake that is wire-incompatible with 1:1 `tls-stealth` `v4.0.0-9` peers without protocol negotiation. Unthrottled `64 KiB` `MAX_PENDING_TLS_WRITE_BYTES` + `128 KiB` `TCP_NOTSENT_LOWAT`, contiguous `TlsChunkDrain` + `poll_write_vectored`, `32 KiB` / `16 KiB` `FramedReader` spare, idle-TX `flush_notifier`, and `MpscTunnel` sparse-flow DRR eliminate single-connection pipeline stalls on `tls-stealth`, while QoS-tolerant `quic-hy2` retention + prompt active-flow failback (`fallover`) keeps traffic on `quic-hy2` whenever UDP is alive.
 - **Next Action When Scheduled**: Specify an opt-in multi-connection pairing token in `tls-stealth` Stream/Control auth if multi-TCP striping on UDP-blocked lossy paths becomes a priority.
 
 ### 8. `udp://` Linux `recvmmsg` / `sendmmsg` & `quic_proxy` / `kcp_proxy` GSO-Split Refactor
 
 - **Status**: 待跟进（Pending Platform-Specific Optimization）
 - **Context**: Plain `udp://`, `quic_proxy`, and `kcp_proxy` still transmit one UDP datagram per syscall rather than using Linux `recvmmsg` / `sendmmsg` or GSO segmentation.
-- **Why Deferred**: Raw `mmsghdr` / GSO-split refactoring carries high platform-specific regression risk across Linux/macOS/Windows/BSD/Android/iOS, whereas `MemoryTier`-tiered `UDP_SESSION_QUEUE_CAPACITY` (`256` `Compact` / `512` `Standard`), fixing `WouldBlock` async handling, and batching `UdpSession` draining eliminate burst drops safely across all platforms.
+- **Why Deferred**: Raw `mmsghdr` / GSO-split refactoring carries high platform-specific regression risk across Linux/macOS/Windows/BSD/Android/iOS, whereas `512`-slot `UDP_SESSION_QUEUE_CAPACITY`, fixing `WouldBlock` async handling, and batching `UdpSession` draining eliminate burst drops safely across all platforms.
 - **Next Action When Scheduled**: Implement Linux-gated `recvmmsg` / `sendmmsg` batching behind an isolated socket trait benchmarked with NetNS loss/throughput tests.
 
 ### 9. `FakeTCP` Windows `windivert.rs` `.set_sniff()` -> Divert & `pnet.rs` Deep Refactor (`easytier/src/socket/fake_tcp/`)

@@ -330,12 +330,9 @@ where
     }
 
     fn session_layer(&self, socket: Arc<HostUdpSocket<H>>) -> Arc<CoreUdpSessionLayer<H>> {
-        let tier = self.host.memory_tier();
-        Arc::new(UdpSessionLayer::new_with_options_and_tier(
+        Arc::new(UdpSessionLayer::new_with_stun_responder(
             socket,
             self.host.clone(),
-            crate::socket::udp::UdpSessionLayerOptions::default(),
-            tier,
         ))
     }
 

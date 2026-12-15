@@ -19,24 +19,34 @@ pub const HYSTERESIS_MIN_DELTA_US: u64 = 150_000;
 /// Multiplicative RTT slack (3x minimum peer RTT) before a higher-priority path is degraded.
 pub const HYSTERESIS_MULTIPLIER: u64 = 3;
 
-/// Sliding-window ping loss percentage threshold (`>= 5%`) before a path is treated as degraded.
+/// Sliding-window ping loss percentage threshold (`>= 5%`) before a non-`quic-hy2` path is
+/// treated as degraded.
 pub const SEVERE_LOSS_RATE_PERCENT: u32 = 5;
 
-/// Consecutive missed pongs threshold (`>= 2`) before a path is treated as actively stalled.
+/// Consecutive missed pongs threshold (`>= 2`) before a non-`quic-hy2` path is treated as stalled.
 pub const SEVERE_CONSECUTIVE_PING_LOSSES: u32 = 2;
+
+/// `quic-hy2` sends non-retransmitted `QUIC DATAGRAM` heartbeats specifically to ride through
+/// lossy / carrier-QoS UDP links where QUIC BBR/Brutal outperforms TCP-over-TCP fallback.
+/// Keep `quic-hy2` primary across normal UDP loss/QoS; only treat `quic-hy2` as loss-degraded on
+/// genuine UDP blackouts (`>= 4` consecutive missed pongs), near-total UDP collapse (`>= 70%`
+/// window loss), or sustained heavy collapse (`>= 50%` window loss with `>= 2` consecutive misses).
+pub const QUIC_HY2_SEVERE_LOSS_RATE_PERCENT: u32 = 50;
+pub const QUIC_HY2_EXTREME_LOSS_RATE_PERCENT: u32 = 70;
+pub const QUIC_HY2_SEVERE_CONSECUTIVE_PING_LOSSES: u32 = 4;
 
 /// Minimum healthy lifetime of a higher-priority direct connection before pruning superseded
 /// lower-priority direct connections.
 pub const SUPERSEDED_DIRECT_CONN_PRUNE_AGE: Duration = Duration::from_secs(15);
 
 /// Exponential backoff steps for failed priority-upgrade probes when a fallback direct
-/// connection is already working.
+/// connection is already working (traffic-gated so idle peers emit zero probes).
 pub const UPGRADE_COOLDOWN_STEPS: [Duration; 5] = [
+    Duration::from_secs(15),
+    Duration::from_secs(30),
     Duration::from_secs(60),
+    Duration::from_secs(120),
     Duration::from_secs(300),
-    Duration::from_secs(900),
-    Duration::from_secs(1800),
-    Duration::from_secs(3600),
 ];
 
 const MAX_UPGRADE_COOLDOWN_ENTRIES: usize = 4096;
@@ -454,8 +464,7 @@ impl TransportPriority {
         loss_rate_percent: u32,
         consecutive_losses: u32,
     ) -> (u8, usize, u64) {
-        let lossy = loss_rate_percent >= SEVERE_LOSS_RATE_PERCENT
-            || consecutive_losses >= SEVERE_CONSECUTIVE_PING_LOSSES;
+        let lossy = is_conn_loss_degraded_for_scheme(scheme, loss_rate_percent, consecutive_losses);
         if self.ordered_ranks.is_empty() {
             if latency_us > 0 {
                 if lossy {
@@ -475,7 +484,8 @@ impl TransportPriority {
         }
 
         let rank = self.effective_rank(scheme);
-        let degraded = is_conn_health_degraded(
+        let degraded = is_conn_health_degraded_for_scheme(
+            scheme,
             latency_us,
             min_positive_latency_us,
             loss_rate_percent,
@@ -608,16 +618,38 @@ pub fn is_latency_severely_degraded(latency_us: u64, min_positive_latency_us: u6
     latency_us > threshold
 }
 
-/// Returns `true` when a connection suffers severe ping loss (`>= SEVERE_LOSS_RATE_PERCENT`)
-/// or consecutive missed pongs (`>= SEVERE_CONSECUTIVE_PING_LOSSES`), warranting migrating
-/// even already-bound 5-tuple flows off a blackholed/throttled tunnel.
+/// Returns `true` when `scheme` (after stripping discovery prefixes) is `quic-hy2`.
+pub fn is_quic_hy2_scheme(scheme: &str) -> bool {
+    normalize_tunnel_scheme(scheme).eq_ignore_ascii_case("quic-hy2")
+}
+
+/// Returns `true` when a non-`quic-hy2` connection suffers severe ping loss
+/// (`>= SEVERE_LOSS_RATE_PERCENT`) or consecutive missed pongs
+/// (`>= SEVERE_CONSECUTIVE_PING_LOSSES`).
 pub fn is_conn_loss_degraded(loss_rate_percent: u32, consecutive_losses: u32) -> bool {
     loss_rate_percent >= SEVERE_LOSS_RATE_PERCENT
         || consecutive_losses >= SEVERE_CONSECUTIVE_PING_LOSSES
 }
 
-/// Returns `true` when a connection is degraded due to high RTT, sliding-window ping
-/// loss (`>= SEVERE_LOSS_RATE_PERCENT`), or consecutive missed pongs
+/// Scheme-aware ping-loss degradation check: keeps `quic-hy2` primary across normal UDP loss and
+/// carrier QoS policing, failing over only on real UDP blackouts (`>= 4` consecutive missed
+/// pongs) or severe UDP collapse (`>= 70%` window loss, or `>= 50%` with `>= 2` consecutive misses).
+pub fn is_conn_loss_degraded_for_scheme(
+    scheme: &str,
+    loss_rate_percent: u32,
+    consecutive_losses: u32,
+) -> bool {
+    if is_quic_hy2_scheme(scheme) {
+        consecutive_losses >= QUIC_HY2_SEVERE_CONSECUTIVE_PING_LOSSES
+            || loss_rate_percent >= QUIC_HY2_EXTREME_LOSS_RATE_PERCENT
+            || (loss_rate_percent >= QUIC_HY2_SEVERE_LOSS_RATE_PERCENT && consecutive_losses >= 2)
+    } else {
+        is_conn_loss_degraded(loss_rate_percent, consecutive_losses)
+    }
+}
+
+/// Returns `true` when a non-`quic-hy2` connection is degraded due to high RTT, sliding-window
+/// ping loss (`>= SEVERE_LOSS_RATE_PERCENT`), or consecutive missed pongs
 /// (`>= SEVERE_CONSECUTIVE_PING_LOSSES`).
 pub fn is_conn_health_degraded(
     latency_us: u64,
@@ -627,6 +659,19 @@ pub fn is_conn_health_degraded(
 ) -> bool {
     is_latency_severely_degraded(latency_us, min_positive_latency_us)
         || is_conn_loss_degraded(loss_rate_percent, consecutive_losses)
+}
+
+/// Scheme-aware connection health check combining RTT hysteresis with scheme-appropriate loss
+/// tolerance (`quic-hy2` anti-QoS tolerance vs standard TCP/UDP thresholds).
+pub fn is_conn_health_degraded_for_scheme(
+    scheme: &str,
+    latency_us: u64,
+    min_positive_latency_us: u64,
+    loss_rate_percent: u32,
+    consecutive_losses: u32,
+) -> bool {
+    is_latency_severely_degraded(latency_us, min_positive_latency_us)
+        || is_conn_loss_degraded_for_scheme(scheme, loss_rate_percent, consecutive_losses)
 }
 
 pub fn fingerprint_local_ips(v4: &[Ipv4Addr], v6: &[std::net::Ipv6Addr]) -> u64 {
@@ -1087,10 +1132,13 @@ mod tests {
         assert!(!is_latency_severely_degraded(350_000, 120_000));
         assert!(is_latency_severely_degraded(360_001, 120_000));
 
-        // Lossy primary with low RTT (25ms, 15% loss) must yield to healthy secondary (40ms, 0% loss).
+        // Moderate 15% QoS loss on quic-hy2 stays primary; real UDP blackout (4 consecutive
+        // losses or >= 70% collapse) yields to healthy tls-stealth.
         let stealth_policy = TransportPriority::parse("quic-hy2,tls-stealth").unwrap();
-        let lossy_hy2 =
+        let qos_hy2 =
             stealth_policy.conn_selection_key_with_health("quic-hy2", 25_000, false, 25_000, 15, 0);
+        let blackholed_hy2 =
+            stealth_policy.conn_selection_key_with_health("quic-hy2", 25_000, false, 25_000, 20, 4);
         let healthy_tls = stealth_policy.conn_selection_key_with_health(
             "tls-stealth",
             40_000,
@@ -1100,12 +1148,22 @@ mod tests {
             0,
         );
         assert!(
-            healthy_tls < lossy_hy2,
-            "healthy tls-stealth ({healthy_tls:?}) must outrank lossy quic-hy2 ({lossy_hy2:?})"
+            qos_hy2 < healthy_tls,
+            "moderate-loss quic-hy2 ({qos_hy2:?}) must stay ahead of tls-stealth ({healthy_tls:?})"
+        );
+        assert!(
+            healthy_tls < blackholed_hy2,
+            "healthy tls-stealth ({healthy_tls:?}) must outrank blackholed quic-hy2 ({blackholed_hy2:?})"
         );
         assert!(is_conn_health_degraded(25_000, 25_000, 5, 0));
         assert!(is_conn_health_degraded(25_000, 25_000, 0, 2));
         assert!(!is_conn_health_degraded(25_000, 25_000, 4, 1));
+        assert!(!is_conn_health_degraded_for_scheme(
+            "quic-hy2", 25_000, 25_000, 35, 3
+        ));
+        assert!(is_conn_health_degraded_for_scheme(
+            "quic-hy2", 25_000, 25_000, 20, 4
+        ));
 
         // Unmeasured 100%-lossy rank-0 connection (Tier 4) must lose to unmeasured healthy rank-1 (Tier 2).
         let unmeasured_lossy_hy2 =
@@ -1130,7 +1188,7 @@ mod tests {
         assert!(!tracker.sync_context("wan:quic-hy2,tcp", 0x1111));
 
         let mut now = base;
-        for expected_secs in [60u64, 300, 900, 1800, 3600, 3600] {
+        for expected_secs in [15u64, 30, 60, 120, 300, 300] {
             assert!(!tracker.is_candidate_cooled_down(peer_id, url, now));
             let delay = tracker.record_failure(peer_id, url, now);
             assert_eq!(delay, Duration::from_secs(expected_secs));
@@ -1171,21 +1229,21 @@ mod tests {
         let hy2_url = "quic-hy2://203.0.113.9:11014";
         let tls_url = "tls-stealth://203.0.113.9:11014";
 
-        // Rank 0 (quic-hy2) fails and enters 60s cooldown, then rank 1 (tls-stealth) succeeds
+        // Rank 0 (quic-hy2) fails and enters 15s cooldown, then rank 1 (tls-stealth) succeeds
         // as a partial upgrade from rank 2 (tcp -> tls-stealth).
         let delay = tracker.record_failure(peer_id, hy2_url, now);
-        assert_eq!(delay, Duration::from_secs(60));
+        assert_eq!(delay, Duration::from_secs(15));
         tracker.record_success(peer_id, tls_url);
 
-        // Peer holdoff MUST remain active for the 60s rank-0 cooldown so the 5s scheduler
+        // Peer holdoff MUST remain active for the 15s rank-0 cooldown so the 5s scheduler
         // does not fire a wasted get_ip_list RPC while rank 0 is still cooled down.
         assert!(tracker.is_candidate_cooled_down(peer_id, hy2_url, now + Duration::from_secs(5)));
         assert!(
             tracker.is_peer_in_holdoff(peer_id, now + Duration::from_secs(5)),
             "partial rank 2 -> 1 upgrade must preserve holdoff until rank 0 cooldown expires"
         );
-        assert!(tracker.is_peer_in_holdoff(peer_id, now + Duration::from_secs(59)));
-        assert!(!tracker.is_peer_in_holdoff(peer_id, now + Duration::from_secs(60)));
+        assert!(tracker.is_peer_in_holdoff(peer_id, now + Duration::from_secs(14)));
+        assert!(!tracker.is_peer_in_holdoff(peer_id, now + Duration::from_secs(15)));
 
         // Full upgrade to rank 0 clears all peer cooldowns and holdoff immediately.
         tracker.record_failure(peer_id, hy2_url, now);
@@ -1194,5 +1252,42 @@ mod tests {
         tracker.record_success(peer_id, hy2_url);
         assert!(!tracker.is_candidate_cooled_down(peer_id, hy2_url, now));
         assert!(!tracker.is_peer_in_holdoff(peer_id, now));
+    }
+
+    #[test]
+    fn quic_hy2_outage_failback_resists_moderate_qos_loss_until_real_blackout() {
+        let policy = TransportPriority::parse("quic-hy2,tls-stealth,tcp").unwrap();
+        let healthy_tls =
+            policy.conn_selection_key_with_health("tls-stealth", 136_000, false, 136_000, 0, 0);
+
+        for (loss_pct, consecutive) in [(5, 0), (11, 0), (25, 1), (35, 2), (45, 3)] {
+            let hy2_key = policy.conn_selection_key_with_health(
+                "quic-hy2",
+                136_000,
+                false,
+                136_000,
+                loss_pct,
+                consecutive,
+            );
+            assert!(
+                hy2_key < healthy_tls,
+                "quic-hy2 at loss={loss_pct}% consecutive={consecutive} ({hy2_key:?}) must stay selected ahead of tls-stealth ({healthy_tls:?})"
+            );
+        }
+
+        for (loss_pct, consecutive) in [(20, 4), (55, 2), (75, 0)] {
+            let blackholed_hy2 = policy.conn_selection_key_with_health(
+                "quic-hy2",
+                136_000,
+                false,
+                136_000,
+                loss_pct,
+                consecutive,
+            );
+            assert!(
+                healthy_tls < blackholed_hy2,
+                "healthy tls-stealth ({healthy_tls:?}) must outrank genuinely blackholed/collapsed quic-hy2 at loss={loss_pct}% consecutive={consecutive} ({blackholed_hy2:?})"
+            );
+        }
     }
 }

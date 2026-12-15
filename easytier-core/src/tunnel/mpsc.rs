@@ -20,10 +20,6 @@ use tokio::{
 use zerocopy::FromBytes;
 
 use crate::{
-    config::memory_tier::{
-        MemoryTier, fq_codel_l3_buckets, fq_codel_l4mux_buckets, mpsc_l4_mux_data_slots,
-        mpsc_network_queue_slots, mpsc_ordinary_capacity,
-    },
     foundation::{
         stats::CounterHandle,
         time::{Instant, timeout},
@@ -37,19 +33,16 @@ use crate::{
     tunnel::{DatagramBypassSink, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
 };
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const ORDINARY_QUEUE_CAPACITY: usize =
-    mpsc_ordinary_capacity(MemoryTier::default_const());
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const NETWORK_QUEUE_SLOTS: usize = mpsc_network_queue_slots(MemoryTier::default_const());
+pub(crate) const ORDINARY_QUEUE_CAPACITY: usize = 64;
+pub(crate) const NETWORK_QUEUE_SLOTS: usize = 2048;
 
 #[cfg(test)]
 const MAX_PEER_NETWORK_SLOTS: usize = NETWORK_QUEUE_SLOTS / 2;
 
-pub const L4MUX_DATA_MAX_SLOTS: usize = mpsc_l4_mux_data_slots(MemoryTier::default_const());
-
+pub const L4MUX_DATA_MAX_SLOTS: usize = 128;
 pub const L4MUX_CTRL_SLOTS: usize = 128;
+const FQ_CODEL_L3_BUCKETS: usize = 2048;
+const FQ_CODEL_L4MUX_BUCKETS: usize = 512;
 pub const MAX_FLUSH_PACKETS: usize = 32;
 pub const MAX_FLUSH_BYTES: usize = 64 * 1024;
 const L4MUX_MSG_TYPE_DATA: u8 = 0x03;
@@ -67,35 +60,28 @@ const MAX_CODEL_INTERVAL: Duration = Duration::from_millis(650);
 
 #[derive(Clone)]
 pub(crate) struct MpscTunnelConfig {
-    pub memory_tier: MemoryTier,
     pub aqm_enabled: bool,
+    pub l4_mux_data_slots: usize,
     pub expired_drops: Option<CounterHandle>,
 }
 
 impl std::fmt::Debug for MpscTunnelConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MpscTunnelConfig")
-            .field("memory_tier", &self.memory_tier)
             .field("aqm_enabled", &self.aqm_enabled)
+            .field("l4_mux_data_slots", &self.l4_mux_data_slots)
             .field("expired_drops", &self.expired_drops.is_some())
             .finish()
     }
 }
 
-impl MpscTunnelConfig {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn for_tier(memory_tier: MemoryTier) -> Self {
-        Self {
-            memory_tier,
-            aqm_enabled: true,
-            expired_drops: None,
-        }
-    }
-}
-
 impl Default for MpscTunnelConfig {
     fn default() -> Self {
-        Self::for_tier(MemoryTier::default())
+        Self {
+            aqm_enabled: false,
+            l4_mux_data_slots: L4MUX_DATA_MAX_SLOTS,
+            expired_drops: None,
+        }
     }
 }
 
@@ -500,9 +486,9 @@ struct FqCodelScheduler {
 }
 
 impl FqCodelScheduler {
-    fn new(tier: MemoryTier, baseline_rtt_us: Arc<AtomicU32>) -> Self {
-        let l3_buckets = fq_codel_l3_buckets(tier);
-        let l4mux_buckets = fq_codel_l4mux_buckets(tier);
+    fn new(baseline_rtt_us: Arc<AtomicU32>) -> Self {
+        let l3_buckets = FQ_CODEL_L3_BUCKETS;
+        let l4mux_buckets = FQ_CODEL_L4MUX_BUCKETS;
         let mut buckets = Vec::with_capacity(l3_buckets + l4mux_buckets);
         for _ in 0..l3_buckets {
             buckets.push(FlowBucket::new(true));
@@ -1122,9 +1108,9 @@ impl MpscTunnelReceiver {
         Self::channel_with_config(
             connection,
             MpscTunnelConfig {
-                memory_tier: MemoryTier::default(),
                 aqm_enabled,
                 expired_drops,
+                ..MpscTunnelConfig::default()
             },
         )
     }
@@ -1133,9 +1119,9 @@ impl MpscTunnelReceiver {
         connection: bool,
         config: MpscTunnelConfig,
     ) -> (MpscTunnelSender, Self) {
-        let ordinary_capacity = mpsc_ordinary_capacity(config.memory_tier);
-        let max_peer_network_slots = mpsc_network_queue_slots(config.memory_tier) / 2;
-        let l4_mux_data_slots = mpsc_l4_mux_data_slots(config.memory_tier);
+        let ordinary_capacity = ORDINARY_QUEUE_CAPACITY;
+        let max_peer_network_slots = NETWORK_QUEUE_SLOTS / 2;
+        let l4_mux_data_slots = config.l4_mux_data_slots.max(1);
         let (sender, receiver) = channel(if connection {
             ordinary_capacity + max_peer_network_slots + L4MUX_CTRL_SLOTS
         } else {
@@ -1152,7 +1138,7 @@ impl MpscTunnelReceiver {
         let queued_items = Arc::new(AtomicUsize::new(0));
         let scheduler = baseline_rtt_us
             .as_ref()
-            .map(|rtt| FqCodelScheduler::new(config.memory_tier, rtt.clone()));
+            .map(|rtt| FqCodelScheduler::new(rtt.clone()));
         (
             MpscTunnelSender {
                 sender,
@@ -1497,9 +1483,9 @@ impl<T: Tunnel> MpscTunnel<T> {
             tunnel,
             send_timeout,
             MpscTunnelConfig {
-                memory_tier: MemoryTier::default(),
                 aqm_enabled: expire_enabled,
                 expired_drops,
+                ..MpscTunnelConfig::default()
             },
         )
     }
