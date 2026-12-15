@@ -1,9 +1,7 @@
-use atomic_shim::AtomicU64;
 use bon::builder;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{LazyLock, OnceLock, atomic::Ordering},
-    time::Instant,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::common::netns::NetNS;
@@ -12,10 +10,8 @@ use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 
 /// Default target kernel socket buffer size (2 MiB) for UDP/QUIC datagram sockets.
 pub const DEFAULT_UDP_SOCKET_BUFFER_SIZE: usize = 2 * 1024 * 1024;
-const SOCKET_BUF_CLAMP_WARN_INTERVAL_MS: u64 = 60_000;
-static SOCKET_BUF_CLAMP_EPOCH: OnceLock<Instant> = OnceLock::new();
-static LAST_RECV_BUF_CLAMP_WARN_MS: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(0));
-static LAST_SEND_BUF_CLAMP_WARN_MS: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(0));
+static WARNED_RECV_BUF_CLAMP_ONCE: AtomicBool = AtomicBool::new(false);
+static WARNED_SEND_BUF_CLAMP_ONCE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn get_interface_name_by_ip(local_ip: &IpAddr) -> Option<String> {
     if local_ip.is_unspecified() || local_ip.is_multicast() {
@@ -248,16 +244,20 @@ fn is_buffer_clamped_severely(requested: usize, actual: usize) -> bool {
     actual < requested / 2
 }
 
-fn should_emit_clamp_warn(last_warn_ms: &AtomicU64) -> bool {
-    let epoch = SOCKET_BUF_CLAMP_EPOCH.get_or_init(Instant::now);
-    let now_ms = (epoch.elapsed().as_millis() as u64).saturating_add(1);
-    let prev = last_warn_ms.load(Ordering::Relaxed);
-    if prev != 0 && now_ms.saturating_sub(prev) < SOCKET_BUF_CLAMP_WARN_INTERVAL_MS {
-        return false;
-    }
-    last_warn_ms
-        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
+#[inline]
+fn claim_socket_buf_clamp_warn_once(
+    sys_tuning_already_warned: bool,
+    warned_once: &AtomicBool,
+) -> bool {
+    !sys_tuning_already_warned && !warned_once.swap(true, Ordering::Relaxed)
+}
+
+#[inline]
+fn should_emit_clamp_warn(warned_once: &AtomicBool) -> bool {
+    claim_socket_buf_clamp_warn_once(
+        crate::tunnel::sys_tuning::has_warned_udp_buffer_ceiling(),
+        warned_once,
+    )
 }
 
 fn try_set_socket_buffer_sizes(
@@ -279,7 +279,7 @@ fn try_set_socket_buffer_sizes(
             && actual < requested
         {
             if is_buffer_clamped_severely(requested, actual)
-                && should_emit_clamp_warn(&LAST_RECV_BUF_CLAMP_WARN_MS)
+                && should_emit_clamp_warn(&WARNED_RECV_BUF_CLAMP_ONCE)
             {
                 tracing::warn!(
                     target: "easytier::sys_tuning",
@@ -309,7 +309,7 @@ fn try_set_socket_buffer_sizes(
             && actual < requested
         {
             if is_buffer_clamped_severely(requested, actual)
-                && should_emit_clamp_warn(&LAST_SEND_BUF_CLAMP_WARN_MS)
+                && should_emit_clamp_warn(&WARNED_SEND_BUF_CLAMP_ONCE)
             {
                 tracing::warn!(
                     target: "easytier::sys_tuning",
@@ -841,6 +841,29 @@ pub(crate) mod tests {
         let sock_ref = socket2::SockRef::from(&sock);
         assert!(sock_ref.recv_buffer_size().unwrap() > 0);
         assert!(sock_ref.send_buffer_size().unwrap() > 0);
+    }
+
+    #[test]
+    fn sys_tuning_and_clamp_warn_once_suppresses_repeat_and_duplicate_clamp_warns() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(
+            !super::claim_socket_buf_clamp_warn_once(true, &flag),
+            "clamp warn must be suppressed when startup sys_tuning already warned"
+        );
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Relaxed),
+            "suppressed clamp warn must not mutate the per-direction flag"
+        );
+        assert!(
+            super::claim_socket_buf_clamp_warn_once(false, &flag),
+            "first clamp warn without prior startup warning must emit once"
+        );
+        for _ in 0..9 {
+            assert!(
+                !super::claim_socket_buf_clamp_warn_once(false, &flag),
+                "subsequent socket binds must never repeat clamp warnings"
+            );
+        }
     }
 
     pub async fn _tunnel_echo_server(tunnel: Box<dyn Tunnel>, once: bool) {

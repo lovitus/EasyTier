@@ -5,7 +5,7 @@ use crate::common::config::LoggingConfigLoader;
 use super::{FileSink, Logger, TargetFilter, install, parse_level};
 
 pub fn init(config: impl LoggingConfigLoader, reload: bool) -> anyhow::Result<()> {
-    init_with_default_console_targets(config, reload, &[super::LOG_TARGET])
+    init_with_default_console_targets(config, reload, super::DEFAULT_INIT_CONSOLE_TARGETS)
 }
 
 pub fn init_with_default_console_targets(

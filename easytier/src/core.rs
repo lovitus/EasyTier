@@ -1314,7 +1314,7 @@ async fn run_main(
     log::init_with_default_console_targets(
         &cli.logging_options,
         true,
-        &["CORE", "easytier_core::instance::manager"],
+        log::DEFAULT_CORE_CONSOLE_TARGETS,
     )?;
 
     let manager = Arc::new(

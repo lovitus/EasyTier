@@ -1,8 +1,17 @@
-use std::sync::Once;
+use std::sync::{
+    Once,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::tunnel::common::DEFAULT_UDP_SOCKET_BUFFER_SIZE;
 
 static WARN_SUBOPTIMAL_SYS_NET_ONCE: Once = Once::new();
+static WARNED_UDP_BUF_CEILING_ONCE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn has_warned_udp_buffer_ceiling() -> bool {
+    WARNED_UDP_BUF_CEILING_ONCE.load(Ordering::Relaxed)
+}
 
 /// Snapshot of host OS kernel networking parameters that materially affect
 /// physical-NIC UDP/QUIC offload (`SO_RCVBUF`/`SO_SNDBUF`, GSO/GRO bursts) and
@@ -112,7 +121,7 @@ pub fn evaluate_system_net_tuning(
             .map(|v| format!("{} KiB", v / 1024))
             .unwrap_or_else(|| "unknown".to_owned());
         advisories.push(format!(
-            "kernel UDP buffer ceiling is below {target_kib} KiB (net.core.rmem_max={rmem_desc}, net.core.wmem_max={wmem_desc}), which caps QUIC/UDP offload queues and causes burst drops; recommend `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216`"
+            "kernel UDP buffer ceiling is below {target_kib} KiB (net.core.rmem_max={rmem_desc}, net.core.wmem_max={wmem_desc}), which caps QUIC/UDP offload queues and causes burst drops; recommend `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` (persist in /etc/sysctl.d/99-easytier.conf)"
         ));
     } else if snap.rmem_max.is_none() || snap.wmem_max.is_none() {
         let rx_low =
@@ -162,6 +171,7 @@ pub fn evaluate_system_net_tuning(
             if !qdisc.is_empty()
                 && !qdisc.eq_ignore_ascii_case("fq")
                 && !qdisc.eq_ignore_ascii_case("fq_codel")
+                && !qdisc.eq_ignore_ascii_case("fq_pie")
                 && !qdisc.eq_ignore_ascii_case("cake")
             {
                 advisories.push(format!(
@@ -180,7 +190,24 @@ pub fn evaluate_system_net_tuning(
 pub fn warn_suboptimal_system_network_params_once() {
     WARN_SUBOPTIMAL_SYS_NET_ONCE.call_once(|| {
         let snap = SystemNetTuningSnapshot::collect_current_os();
+        let udp_buf_low = snap
+            .rmem_max
+            .is_some_and(|v| v < DEFAULT_UDP_SOCKET_BUFFER_SIZE)
+            || snap
+                .wmem_max
+                .is_some_and(|v| v < DEFAULT_UDP_SOCKET_BUFFER_SIZE)
+            || (snap.rmem_max.is_none()
+                && snap
+                    .probed_udp_recv_buf
+                    .is_some_and(|v| v < DEFAULT_UDP_SOCKET_BUFFER_SIZE))
+            || (snap.wmem_max.is_none()
+                && snap
+                    .probed_udp_send_buf
+                    .is_some_and(|v| v < DEFAULT_UDP_SOCKET_BUFFER_SIZE));
         let advisories = evaluate_system_net_tuning(&snap, DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+        if udp_buf_low {
+            WARNED_UDP_BUF_CEILING_ONCE.store(true, Ordering::Relaxed);
+        }
         if !advisories.is_empty() {
             tracing::warn!(
                 target: "easytier::sys_tuning",
@@ -289,5 +316,40 @@ mod tests {
                 "recognized BBR variant '{variant}' with fq must emit no warnings"
             );
         }
+    }
+
+    #[test]
+    fn sys_tuning_and_clamp_warn_once_detects_wmem_only_shortfall_and_accepts_fq_pie() {
+        let target = 2 * 1024 * 1024;
+        let wmem_only_shortfall = SystemNetTuningSnapshot {
+            rmem_max: Some(4 * 1024 * 1024),
+            wmem_max: Some(212_992),
+            tcp_congestion_control: Some("bbrplus".to_owned()),
+            tcp_available_congestion_control: Some("reno cubic bbrplus".to_owned()),
+            default_qdisc: Some("fq_pie".to_owned()),
+            ..Default::default()
+        };
+        let advisories = evaluate_system_net_tuning(&wmem_only_shortfall, target);
+        assert_eq!(
+            advisories.len(),
+            1,
+            "bbrplus + fq_pie with low wmem_max must emit only the UDP buffer ceiling warning: {advisories:?}"
+        );
+        assert!(advisories[0].contains("net.core.wmem_max=208 KiB"));
+        assert!(advisories[0].contains("16777216"));
+        assert!(advisories[0].contains("/etc/sysctl.d/99-easytier.conf"));
+
+        let tuned_bbrplus = SystemNetTuningSnapshot {
+            rmem_max: Some(16 * 1024 * 1024),
+            wmem_max: Some(16 * 1024 * 1024),
+            tcp_congestion_control: Some("bbrplus".to_owned()),
+            tcp_available_congestion_control: Some("reno cubic bbrplus".to_owned()),
+            default_qdisc: Some("fq_pie".to_owned()),
+            ..Default::default()
+        };
+        assert!(
+            evaluate_system_net_tuning(&tuned_bbrplus, target).is_empty(),
+            "tuned 16 MiB buffers with bbrplus + fq_pie must emit zero warnings"
+        );
     }
 }

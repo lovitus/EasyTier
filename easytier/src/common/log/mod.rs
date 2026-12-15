@@ -56,6 +56,16 @@ macro_rules! __log__ {
 
 __log__!(const LOG_TARGET = "CORE");
 
+pub const SYS_TUNING_LOG_TARGET: &str = "easytier::sys_tuning";
+#[cfg(feature = "management")]
+pub const DEFAULT_INIT_CONSOLE_TARGETS: &[&str] = &[LOG_TARGET, SYS_TUNING_LOG_TARGET];
+#[cfg(feature = "management")]
+pub const DEFAULT_CORE_CONSOLE_TARGETS: &[&str] = &[
+    LOG_TARGET,
+    "easytier_core::instance::manager",
+    SYS_TUNING_LOG_TARGET,
+];
+
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
 pub fn init_console() -> anyhow::Result<()> {
@@ -474,6 +484,24 @@ mod tests {
         assert!(filter.enabled("easytier_web::client_manager", Level::Info));
         assert!(!filter.enabled("easytier_web", Level::Debug));
         assert!(!filter.enabled("other", Level::Error));
+    }
+
+    #[test]
+    #[cfg(feature = "management")]
+    #[serial_test::serial]
+    fn sys_tuning_and_clamp_warn_once_default_console_enables_sys_tuning_warn() {
+        let _env = EnvVarGuard::set(None);
+        for targets in [DEFAULT_CORE_CONSOLE_TARGETS, DEFAULT_INIT_CONSOLE_TARGETS] {
+            let filter = TargetFilter::console_with_default_targets(None, targets).unwrap();
+            assert!(
+                filter.enabled(SYS_TUNING_LOG_TARGET, Level::Warn),
+                "default console filter must allow one-time startup sys_tuning warnings: {targets:?}"
+            );
+            assert!(
+                !filter.enabled("unrelated_crate::noise", Level::Warn),
+                "default console filter must keep unrelated targets off: {targets:?}"
+            );
+        }
     }
 
     #[test]
