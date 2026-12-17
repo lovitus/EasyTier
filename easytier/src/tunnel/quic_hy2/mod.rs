@@ -1097,6 +1097,7 @@ impl QuicHy2PacketSink {
         pkt: ZCPacket,
     ) -> Result<(), TunnelError> {
         let conn = self.conn.clone();
+        let shard_waker = self.shard_waker.clone();
         let Some((shard, fail_on_error, magic)) = self.shard_mut(target) else {
             return Pin::new(&mut self.framed_writer).start_send(pkt);
         };
@@ -1121,7 +1122,7 @@ impl QuicHy2PacketSink {
                 Ok(())
             }
             HybridShard::Ready { writer } => {
-                let mut probe_cx = Context::from_waker(futures::task::noop_waker_ref());
+                let mut probe_cx = Context::from_waker(&shard_waker);
                 match Pin::new(&mut *writer).poll_ready(&mut probe_cx) {
                     Poll::Ready(Ok(())) => match Pin::new(writer).start_send(pkt) {
                         Ok(()) => Ok(()),
@@ -1276,11 +1277,13 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
         this.sync_send_window();
         ready!(this.poll_pending_dgram(cx))?;
         ready!(this.poll_pending_shard_pkt(cx))?;
+        let shard_waker = this.shard_waker.clone();
+        let mut shard_cx = Context::from_waker(&shard_waker);
         if let Some(shards) = this.l4_mux_shards.as_deref_mut() {
-            poll_ready_shard_group(shards, &this.conn, &this._guard, true, cx)?;
+            poll_ready_shard_group(shards, &this.conn, &this._guard, true, &mut shard_cx)?;
         }
         if let Some(shards) = this.l3_hybrid_shards.as_deref_mut() {
-            poll_ready_shard_group(shards, &this.conn, &this._guard, false, cx)?;
+            poll_ready_shard_group(shards, &this.conn, &this._guard, false, &mut shard_cx)?;
         }
         Pin::new(&mut this.framed_writer).poll_ready(cx)
     }

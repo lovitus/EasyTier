@@ -2992,6 +2992,16 @@ async fn quic_hy2_wan_20pct_directional_loss_multi_probe_rtt_bidir() {
 
     const MIN_SUSTAINED_DURATION: Duration = Duration::from_secs(20);
     const MAX_WRITE_DURATION: Duration = Duration::from_secs(45);
+    const PATTERN_PERIOD: usize = 32 * 1024;
+    debug_assert_eq!(bulk_pattern_byte(0), bulk_pattern_byte(PATTERN_PERIOD));
+    debug_assert_eq!(
+        bulk_pattern_byte(12_345),
+        bulk_pattern_byte(12_345 + PATTERN_PERIOD)
+    );
+    let pattern_chunk: Arc<Vec<u8>> =
+        Arc::new((0..PATTERN_PERIOD).map(bulk_pattern_byte).collect());
+    let pattern_verify_table: Arc<Vec<u8>> =
+        Arc::new((0..(PATTERN_PERIOD * 3)).map(bulk_pattern_byte).collect());
     let bbr_delta =
         |before: crate::tunnel::quic_hy2::brutal::Hy2BbrProbeRttSnapshot,
          after: crate::tunnel::quic_hy2::brutal::Hy2BbrProbeRttSnapshot| {
@@ -3021,6 +3031,7 @@ async fn quic_hy2_wan_20pct_directional_loss_multi_probe_rtt_bidir() {
     let up_client_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let up_srv_recvd = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let up_srv_recvd_task = up_srv_recvd.clone();
+    let up_verify_table = pattern_verify_table.clone();
     let up_srv = tokio::spawn(async move {
         let (mut srv_stream, peer_addr) = listener.accept().await.unwrap();
         assert_eq!(peer_addr.ip(), ip_a);
@@ -3031,13 +3042,16 @@ async fn quic_hy2_wan_20pct_directional_loss_multi_probe_rtt_bidir() {
             if n == 0 {
                 break;
             }
-            for (i, &b) in buf[..n].iter().enumerate() {
-                assert_eq!(
-                    b,
-                    bulk_pattern_byte(total + i),
-                    "20pct-dir-upload: payload corruption at offset {}",
-                    total + i
-                );
+            let pat_off = total % PATTERN_PERIOD;
+            if buf[..n] != up_verify_table[pat_off..pat_off + n] {
+                for (i, &b) in buf[..n].iter().enumerate() {
+                    assert_eq!(
+                        b,
+                        bulk_pattern_byte(total + i),
+                        "20pct-dir-upload: payload corruption at offset {}",
+                        total + i
+                    );
+                }
             }
             total += n;
             up_srv_recvd_task.store(total, std::sync::atomic::Ordering::Relaxed);
@@ -3061,13 +3075,9 @@ async fn quic_hy2_wan_20pct_directional_loss_multi_probe_rtt_bidir() {
         up_stage_task.store(1, std::sync::atomic::Ordering::Relaxed);
         let write_started = Instant::now();
         let mut sent = 0usize;
-        let mut chunk = vec![0u8; 32 * 1024];
         loop {
-            for (i, b) in chunk.iter_mut().enumerate() {
-                *b = bulk_pattern_byte(sent + i);
-            }
-            client.write_all(&chunk).await.unwrap();
-            sent += chunk.len();
+            client.write_all(&pattern_chunk).await.unwrap();
+            sent += pattern_chunk.len();
             up_client_sent_task.store(sent, std::sync::atomic::Ordering::Relaxed);
             let cur =
                 crate::tunnel::quic_hy2::brutal::snapshot_test_hy2_bbr_probe_rtt(net_name, false);
@@ -3175,18 +3185,15 @@ async fn quic_hy2_wan_20pct_directional_loss_multi_probe_rtt_bidir() {
     let dl_cli_recvd = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let dl_started = Instant::now();
     let dl_srv_sent_task = dl_srv_sent.clone();
+    let dl_pattern_chunk = pattern_chunk.clone();
     let dl_srv = tokio::spawn(async move {
         let (mut srv_stream, peer_addr) = listener.accept().await.unwrap();
         assert_eq!(peer_addr.ip(), ip_a);
         let write_started = Instant::now();
         let mut sent = 0usize;
-        let mut chunk = vec![0u8; 32 * 1024];
         loop {
-            for (i, b) in chunk.iter_mut().enumerate() {
-                *b = bulk_pattern_byte(sent + i);
-            }
-            srv_stream.write_all(&chunk).await.unwrap();
-            sent += chunk.len();
+            srv_stream.write_all(&dl_pattern_chunk).await.unwrap();
+            sent += dl_pattern_chunk.len();
             dl_srv_sent_task.store(sent, std::sync::atomic::Ordering::Relaxed);
             let cur =
                 crate::tunnel::quic_hy2::brutal::snapshot_test_hy2_bbr_probe_rtt(net_name, true);
@@ -3222,13 +3229,16 @@ async fn quic_hy2_wan_20pct_directional_loss_multi_probe_rtt_bidir() {
             if n == 0 {
                 break;
             }
-            for (i, &b) in buf[..n].iter().enumerate() {
-                assert_eq!(
-                    b,
-                    bulk_pattern_byte(total + i),
-                    "20pct-dir-download: payload corruption at offset {}",
-                    total + i
-                );
+            let pat_off = total % PATTERN_PERIOD;
+            if buf[..n] != pattern_verify_table[pat_off..pat_off + n] {
+                for (i, &b) in buf[..n].iter().enumerate() {
+                    assert_eq!(
+                        b,
+                        bulk_pattern_byte(total + i),
+                        "20pct-dir-download: payload corruption at offset {}",
+                        total + i
+                    );
+                }
             }
             total += n;
             dl_cli_recvd_task.store(total, std::sync::atomic::Ordering::Relaxed);

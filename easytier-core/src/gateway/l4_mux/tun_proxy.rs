@@ -70,6 +70,7 @@ const L3_PASSTHROUGH_MAX_ENTRIES: usize = 2_048;
 const L3_PASSTHROUGH_TTL: Duration = Duration::from_secs(30);
 
 const NIC_DELIVERY_DATA_CAP: usize = 256;
+const NIC_DELIVERY_REVERSE_ACK_CAP: usize = 1_024;
 const NIC_DELIVERY_FIN_CAP: usize = RESPONDER_NAT_MAX_ENTRIES;
 const NIC_DELIVERY_KEYED_RST_CAP: usize = RESPONDER_NAT_MAX_ENTRIES * 2;
 const NIC_DELIVERY_UNKEYED_RST_CAP: usize = 1_024;
@@ -77,6 +78,7 @@ const NIC_DELIVERY_UNKEYED_RST_CAP: usize = 1_024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NicPacketClass {
     Data,
+    ReverseAck,
     Fin,
     KeyedForwardRst { generation: u64 },
     UnkeyedRst,
@@ -154,6 +156,7 @@ struct QueuedNicPacket {
 struct NicDeliveryBuffer {
     queue: VecDeque<QueuedNicPacket>,
     data_count: usize,
+    reverse_ack_count: usize,
     fin_count: usize,
     unkeyed_rst_count: usize,
     keyed_rst_generations: HashSet<u64>,
@@ -184,6 +187,7 @@ impl BoundedNicDeliveryQueue {
             buf: Arc::new(Mutex::new(NicDeliveryBuffer {
                 queue: VecDeque::new(),
                 data_count: 0,
+                reverse_ack_count: 0,
                 fin_count: 0,
                 unkeyed_rst_count: 0,
                 keyed_rst_generations: HashSet::new(),
@@ -231,6 +235,9 @@ impl BoundedNicDeliveryQueue {
                         match item.class {
                             NicPacketClass::Data => {
                                 g.data_count = g.data_count.saturating_sub(1);
+                            }
+                            NicPacketClass::ReverseAck => {
+                                g.reverse_ack_count = g.reverse_ack_count.saturating_sub(1);
                             }
                             NicPacketClass::Fin => {
                                 g.fin_count = g.fin_count.saturating_sub(1);
@@ -382,6 +389,23 @@ impl BoundedNicDeliveryQueue {
                             NicDeliveryOutcome::Rejected
                         }
                     }
+                    NicPacketClass::ReverseAck => {
+                        if g.reverse_ack_count < NIC_DELIVERY_REVERSE_ACK_CAP {
+                            g.reverse_ack_count += 1;
+                            g.queue.push_back(QueuedNicPacket {
+                                packet,
+                                class,
+                                receipt,
+                            });
+                            self.in_flight.fetch_add(1, Ordering::AcqRel);
+                            NicDeliveryOutcome::Queued
+                        } else {
+                            if let Some((_, notify)) = receipt {
+                                notify.notify_waiters();
+                            }
+                            NicDeliveryOutcome::Rejected
+                        }
+                    }
                     NicPacketClass::Data => {
                         if g.data_count < NIC_DELIVERY_DATA_CAP {
                             g.data_count += 1;
@@ -424,6 +448,7 @@ impl BoundedNicDeliveryQueue {
             g.open = false;
             g.queue.clear();
             g.data_count = 0;
+            g.reverse_ack_count = 0;
             g.fin_count = 0;
             g.unkeyed_rst_count = 0;
             g.keyed_rst_generations.clear();
@@ -1027,7 +1052,7 @@ impl ResponderTunNatFilter for ResponderTunNatTable {
             return Some(packet);
         }
 
-        let (src_ip, dst_ip, src_port, dst_port, is_bare_syn, is_rst, is_fin) = {
+        let (src_ip, dst_ip, src_port, dst_port, is_bare_syn, is_rst, is_fin, is_pure_ack) = {
             let Ok(ip) = Ipv4Packet::new_checked(packet.payload()) else {
                 return Some(packet);
             };
@@ -1041,14 +1066,20 @@ impl ResponderTunNatFilter for ResponderTunNatTable {
             let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
                 return Some(packet);
             };
+            let is_bare_syn = tcp.syn() && !tcp.ack() && !tcp.rst() && !tcp.fin();
+            let is_rst = tcp.rst();
+            let is_fin = tcp.fin();
+            let is_pure_ack =
+                tcp.ack() && !is_bare_syn && !is_rst && !is_fin && tcp.payload().is_empty();
             (
                 ip.src_addr(),
                 ip.dst_addr(),
                 tcp.src_port(),
                 tcp.dst_port(),
-                tcp.syn() && !tcp.ack() && !tcp.rst() && !tcp.fin(),
-                tcp.rst(),
-                tcp.fin(),
+                is_bare_syn,
+                is_rst,
+                is_fin,
+                is_pure_ack,
             )
         };
 
@@ -1155,6 +1186,8 @@ impl ResponderTunNatFilter for ResponderTunNatTable {
                             NicPacketClass::UnkeyedRst
                         } else if is_fin {
                             NicPacketClass::Fin
+                        } else if is_pure_ack {
+                            NicPacketClass::ReverseAck
                         } else {
                             NicPacketClass::Data
                         };
@@ -2943,6 +2976,18 @@ mod tests {
             "excess data packets above DATA_CAP must be counted in drops"
         );
 
+        // Reverse-leg pure TCP ACK (e.g. window-opening update from local service to synthetic
+        // host socket) MUST use the dedicated ReverseAck reserve rather than being tail-dropped
+        // when forward NIC_DELIVERY_DATA_CAP is saturated.
+        let client0 = SocketAddrV4::new("198.51.100.1".parse().unwrap(), 55_000);
+        let rev_pure_ack = make_tcp_pkt(service, client0, false, true);
+        assert!(table.try_rewrite_nic_packet(rev_pure_ack).is_none());
+        assert_eq!(
+            table.nic_delivery.drop_count(),
+            drops_after_data,
+            "reverse-leg pure TCP ACK must not be dropped when forward data queue is saturated"
+        );
+
         // Flood bidirectional FIN traffic (including payload-bearing FINs) and FIN
         // retransmissions exceeding NIC_DELIVERY_FIN_CAP while NIC egress remains completely
         // unread. FIN saturation MUST NOT consume a single keyed forward-RST slot!
@@ -3011,9 +3056,10 @@ mod tests {
         // Drain the NIC receiver and verify strict FIFO ordering: every entry's payload-bearing
         // forward FIN arrives BEFORE its forward RST, and ALL 128 forward RSTs cross the boundary.
         let expected_total =
-            1 + NIC_DELIVERY_DATA_CAP + NIC_DELIVERY_FIN_CAP + SIMULTANEOUS_TEARDOWNS;
+            1 + NIC_DELIVERY_DATA_CAP + 1 + NIC_DELIVERY_FIN_CAP + SIMULTANEOUS_TEARDOWNS;
         let mut received = 0usize;
         let mut rst_count = 0usize;
+        let mut reverse_ack_seen = false;
         let mut payload_fin_seen = HashSet::new();
         let mut rst_seen_before_fin = false;
         while received < expected_total {
@@ -3024,6 +3070,17 @@ mod tests {
             received += 1;
             let ip = Ipv4Packet::new_checked(pkt.payload()).unwrap();
             let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            if ip.src_addr() == *fake_dst0.ip()
+                && tcp.src_port() == fake_dst0.port()
+                && ip.dst_addr() == local_ip
+                && tcp.dst_port() == kport0
+                && tcp.ack()
+                && !tcp.fin()
+                && !tcp.rst()
+                && tcp.payload().is_empty()
+            {
+                reverse_ack_seen = true;
+            }
             if ip.dst_addr() == *service.ip() && tcp.dst_port() == service.port() {
                 if tcp.fin() && tcp.payload() == b"tail" {
                     payload_fin_seen.insert(tcp.src_port());
@@ -3036,6 +3093,10 @@ mod tests {
                 }
             }
         }
+        assert!(
+            reverse_ack_seen,
+            "reverse-leg pure TCP ACK admitted under forward data saturation must drain intact"
+        );
         assert_eq!(payload_fin_seen, payload_fin_sent_clients);
         assert!(
             !rst_seen_before_fin,
