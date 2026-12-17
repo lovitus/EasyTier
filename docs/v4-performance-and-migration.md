@@ -582,3 +582,51 @@ All official upstream EasyTier protocols were audited at source level (`easytier
      - **Layer 4 (`L4Mux` + Track A + SOCKS5/Dataplane)**: replay `gateway/{l4_mux,dataplane,socks5}`, re-applying upstream half-close guards (`bbd31564`) alongside `L4MuxTcp`.
      - **Layer 5 (Host Runtime, Bootstrap DR, Socket Fixes, Tests & CI)**: replay `easytier/src/{core.rs,instance/host.rs,socket/*,tests/*}` and `.github/workflows/*`.
   3. **Verification Gate**: Run `rustup run 1.95 cargo fmt --all -- --check` and `rustup run 1.95 cargo metadata --format-version 1 --locked` locally, push candidate branch to verify GitHub Actions `test.yml` (2260+ nextest, WASI, clippy, `cargo hack`) and `core.yml` (17 targets), then run sanitized cluster R2/R3/R4 spot-checks before moving `codex/v4-trunk`.
+
+---
+
+## 9. Rejected Performance Experiments & Postmortem Ledger (2026-12-17)
+
+> [!CAUTION]
+> **DO NOT RE-PROPOSE WITHOUT STRUCTURAL PREREQUISITES**: The experiments below were rigorously evaluated against historical repository evidence and back-to-back live A/B benchmarks on `v4.0.0-11` (`deb0fd1b`) and **permanently rejected** due to verified performance regressions or negative ROI. Reference this section directly instead of repeating the investigation.
+
+### 9.1 Rejected Option B: Linux TUN `IFF_VNET_HDR` / `tun-rs` Software GSO/GRO Offload
+
+- **Status**: **Permanently Rejected (Negative ROI / Won't Do)**
+- **Proposal Evaluated**: Enable `IFF_VNET_HDR` (`virtio_net_hdr`) software TCP GSO/GRO batching on the Linux TUN interface (or via `tun-rs` offload paths) to amortize per-packet TUN syscalls and copy overhead.
+- **Verified Historical Failure Evidence (Pre-`v4` Postmortem & Reverted Commits)**:
+  - Archived postmortem ([`docs/archive/v3-legacy/lessons-learned-digest.md`](archive/v3-legacy/lessons-learned-digest.md)) and repository revert chain (`7f679765` *add isolated TUN GSO offload path* -> `35c81d5b` *revert: drop regressive GRO scratch expansion*; `8b48153a` *add Leaf Linux TUN offload candidate* -> `95f32790` *Revert*; `501116cd` *veth nic fallback and failover safeguards*):
+    1. **Oversized 64 KiB software GRO coalescing on WAN TCP** broke TCP ACK clocking and caused a **`-51%` WAN throughput regression** in controlled benchmarks.
+    2. **Unconditional `recvmmsg` / batching overhead** on low-depth sockets increased single-packet syscall CPU by **`+60%`**.
+    3. **Kernel portability & failure surface**: Older production Linux hosts (for example CentOS 7 Linux `3.10`) lack modern TUN `IFF_VNET_HDR` / GSO/GRO capabilities, and malformed `virtio_net_hdr` checksum/segmentation flags create silent drops and fallback complexity across mixed kernel fleets.
+    4. **Already superseded on the real bottleneck**: Under `v4`, outer underlay UDP already performs real OS/NIC offload via `quinn-udp` (`UDP_SEGMENT`, `UDP_GRO`, Windows USO/URO, Apple `sendmsg_x`/`recvmsg_x`), while WAN TUN TCP is already terminated via zero-config `L4Mux` (`et-l4-mux-tun-v1`) onto reliable QUIC/TLS streams instead of carrying double-TCP over raw L3 TUN frames.
+- **Decision**: Permanently closed. Do not re-introduce Linux TUN `IFF_VNET_HDR` / software GRO/GSO offload.
+
+### 9.2 Rejected Option A: `v4.0.0-12` Candidate (`6cd1d746` — `Hy2Bbr` 8-Phase Rewrite + `128 KiB` Local TUN Hairpin Buffer Cap)
+
+- **Status**: **Fully Abandoned & Deleted (`perf/v4-0-0-12-hy2-bbr-l4mux-candidate` removed; `v4.0.0-11` `deb0fd1b` kept intact)**
+- **Proposal Evaluated**:
+  1. Rewrite `Hy2BbrController` (`easytier/src/tunnel/quic_hy2/brutal.rs`) to mirror Hysteria 2 / Chromium `bbr_sender.go` 8-phase `PROBE_BW_GAINS = [1.25, 0.75, 1.00×6]`, `exiting_quiescence` ProbeRtt guard, `ProfileConservative` `1.75` Startup gain, flat-round `>2%` loss Startup exit, and O(1) `extra_acked` (`<= bdp / 8`).
+  2. Cap local TUN hairpin proxy sockets (`easytier/src/socket/tcp.rs`) to `SO_RCVBUF = SO_SNDBUF = 128 KiB` (Linux doubled & locked at `256 KiB`) to reduce loopback retransmissions.
+  3. Add isolated bidirectional pure TCP ACK reserves in `TcpProxyService` / `ResponderTunNatTable` and extend `quic-hy2` `PeerConn` `send_timeout` from `7s` to `30s`.
+- **Sanitized Back-to-Back Live A/B Evidence (`v4.0.0-11` `deb0fd1b` vs Candidate `6cd1d746`, all `quic_tx_mbps = 0`)**:
+
+| Topology (Sanitized) | Transport & Flow | `v4.0.0-11` (`deb0fd1b`) | Candidate (`6cd1d746`) | Delta / Observation |
+| --- | --- | ---: | ---: | --- |
+| **WAN-A** (`137.2 ms` RTT, `0.0%` loss; Direct TCP `157.4 / 162.5 Mbps`) | `quic-hy2` `up_p1` | `87.00 Mbps` (`retx 1,677`) | `82.15 Mbps` (`retx 683`) | **`-5.6%`** throughput |
+| **WAN-A** | `quic-hy2` `down_p1` | `66.59 Mbps` (sec-10 `117.83`) | `55.04 Mbps` (capped `66–72`) | **`-17.3%`** throughput |
+| **WAN-A** | `quic-hy2` `up_p4` | `122.22 Mbps` (`retx 3,086`) | `105.57 Mbps` (`retx 1,260`) | **`-13.6%`** throughput |
+| **WAN-A** | `quic-hy2` `down_p4` | Connection reset (`mpsc Timeout`) | `63.97 Mbps` (`retx 0`) | Avoided reset, but capped |
+| **WAN-A** | `tls-stealth` `up_p1` | `86.17 Mbps` (`retx 1,286`) | `73.09 Mbps` (`retx 339`) | **`-15.2%`** throughput |
+| **WAN-A** | `tls-stealth` `down_p1` | **`89.85 Mbps`** (`retx 165`) | **`60.13 Mbps`** (`retx 0`) | **`-33.1%`** throughput |
+| **WAN-A** | `tls-stealth` `down_p4` | `68.10 Mbps` (`retx 687`) | `62.13 Mbps` (`retx 0`) | **`-8.8%`** throughput |
+| **WAN-B** (`173.2 ms` RTT, `15.0%` loss; Direct TCP `41.8 / 8.9 Mbps`) | `quic-hy2` `up_p1` | **`52.73 Mbps`** (`med 54.92`) | `42.07 Mbps` (`med 40.54`) | **`-20.2%`** throughput |
+| **WAN-B** | `quic-hy2` `down_p1` | **`16.53 Mbps`** (`med 9.70`) | `10.11 Mbps` (`med 9.09`) | **`-38.8%`** avg (`-6.3%` med) |
+| **WAN-B** | `quic-hy2` `down_p4` | Client timeout (`rc=124`) | `10.80 Mbps` (`retx 50`) | Survived, low median (`1.69`) |
+| **LAN-C** (`0.45 ms` same-DC, L4Mux bypassed) | `quic-hy2` `up_p1` / `down_p1` | `426.33` / `278.61 Mbps` | `412.70` / `287.96 Mbps` | Noise (`-3.2%` / `+3.4%`) |
+
+- **Verified Root Causes of Regressions**:
+  1. **`SO_RCVBUF = 128 KiB` hard-capped advertised TCP window (`ss -tin` proof)**: Setting `SO_RCVBUF = 128 KiB` on Linux sets `SOCK_RCVBUF_LOCK` (disabling kernel DRS autotuning). Under Linux `tcp_adv_win_scale` (`wscale:9,1`), the responder TUN hairpin socket's `rcv_ssthresh` collapsed from `2.17–3.54 MiB` (`v4.0.0-11`) to **`65,260 B` (`64 KiB`)**. Under loaded local TUN RTT (`9.7–13.2 ms`), the sender socket hit **`rwnd_limited = 54.9%–66.9%`** (`~65 KB / 10 ms ≈ 52–65 Mbps`), throttling **both** `quic-hy2` and `tls-stealth` by `-17%` to `-33%`.
+  2. **Structural mismatch between Hysteria 2 BBRv1 and `quinn-proto`'s single-`window()` `Controller` trait**: Hysteria 2 decouples `pacing_rate` (`[1.25, 0.75, 1.0×6] * max_bw`) from `cwnd` (`2.0 * BDP + extra_acked`), whereas `quinn-proto` exposes only a single `window()` driving both in-flight limit and a fixed `1.25 * window / srtt` pacer. Tightening Drain to `0.75`, Startup `highCwndGain` to `1.75`, and flat-round Startup loss exit (`>2%`) made `Hy2BbrController` overly conservative on real `15%`-loss WAN paths (`-20%` to `-39%` slower than `v4.0.0-11`).
+- **Decision**: Entire Option A candidate rejected and deleted. Never lock local TUN hairpin `SO_RCVBUF`/`SO_SNDBUF` to small fixed values (`128 KiB`), and do not invest further in Quinn single-`window()` `Hy2Bbr` rewrites unless `quinn-proto` adds decoupled pacing-rate control.
+

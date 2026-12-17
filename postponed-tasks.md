@@ -66,3 +66,14 @@ Items intentionally deferred from active batches to keep changes minimal, zero-r
 
 - **Status**: **作者不考虑（无需求，永久关闭 / Won't Do）**
 - **Decision**: Per author confirmation (2026-12-13), this fork has no requirement for Docker Hub image publishing (`docker.yml`) or scheduled rolling nightly builds (`nightly.yml` / `nightly-release.yml`). Validated releases continue to publish directly via `core.yml` + `gui.yml` + `mobile.yml` -> `release.yml` on `codex/v4-trunk` tags; keep upstream workflow files untouched and do not schedule follow-up work for them.
+
+### 10. Linux TUN `IFF_VNET_HDR` / `tun-rs` Software GSO/GRO Offload (Rejected Option B)
+
+- **Status**: **永久放弃（负性价比，已落档 / Won't Do）**
+- **Decision (2026-12-17)**: Rejected based on verified pre-`v4` postmortems ([`docs/archive/v3-legacy/lessons-learned-digest.md`](docs/archive/v3-legacy/lessons-learned-digest.md), reverted commits `7f679765` -> `35c81d5b`, `8b48153a` -> `95f32790`, `501116cd`) and documented in [`docs/v4-performance-and-migration.md` Section 9.1](docs/v4-performance-and-migration.md#91-rejected-option-b-linux-tun-iff_vnet_hdr--tun-rs-software-gsogro-offload): 64 KiB software GRO caused `-51%` WAN TCP regressions, `recvmmsg` added `+60%` single-packet CPU, legacy Linux `3.10` hosts lack support, and `v4` already uses `quinn-udp` underlay offload + `L4Mux` WAN TCP termination. Do not re-open.
+
+### 11. `v4.0.0-12` Candidate `Hy2Bbr` 8-Phase Rewrite & `128 KiB` Local TUN Hairpin Buffer Cap (Rejected Option A)
+
+- **Status**: **全部放弃并已清理分支（全线吞吐回退，已落档 / Won't Do）**
+- **Decision (2026-12-17)**: Candidate branch `perf/v4-0-0-12-hy2-bbr-l4mux-candidate` (`6cd1d746`) was permanently abandoned and deleted after live back-to-back A/B benchmarks against `v4.0.0-11` (`deb0fd1b`) showed consistent throughput regressions (`-5.6%` to `-33.1%` on 0%-loss WAN due to `SO_RCVBUF = 128 KiB` collapsing `rcv_ssthresh` to `65,260 B` / `rwnd_limited = 55%–67%`, and `-20.2%` to `-38.8%` on 15%-loss WAN due to Quinn's single-`window()` `Controller` mismatch with Hysteria 2 BBRv1 pacing gains). Full redacted A/B record and root causes are archived in [`docs/v4-performance-and-migration.md` Section 9.2](docs/v4-performance-and-migration.md#92-rejected-option-a-v400-12-candidate-6cd1d746--hy2bbr-8-phase-rewrite--128-kib-local-tun-hairpin-buffer-cap).
+
