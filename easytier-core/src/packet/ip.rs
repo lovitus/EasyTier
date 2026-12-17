@@ -204,3 +204,42 @@ pub(crate) fn parse_icmp_echo_id(protocol: u8, payload: &[u8]) -> Option<u16> {
     };
     is_echo.then(|| u16::from_be_bytes([payload[4], payload[5]]))
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalSyntheticTeardownKind {
+    Rst,
+    Fin,
+}
+
+/// Classifies locally-provenanced restored synthetic proxy replies carrying a
+/// non-fragmented TCP `RST` or `FIN` segment for bounded FIFO teardown-reserved
+/// delivery at the final host NIC / smoltcp handoff.
+pub(crate) fn classify_local_synthetic_tcp_teardown(
+    packet: &super::ZCPacket,
+) -> Option<LocalSyntheticTeardownKind> {
+    if !packet.is_local_synthetic_reply() {
+        return None;
+    }
+    let parsed = parse_ip_packet(packet.payload())?;
+    if !parsed.has_valid_length
+        || parsed.is_fragment
+        || parsed.protocol != IP_PROTO_TCP
+        || parsed.transport_payload.len() < 20
+    {
+        return None;
+    }
+    let tcp_header_len = usize::from(parsed.transport_payload[12] >> 4) * 4;
+    if tcp_header_len < 20 || tcp_header_len > parsed.transport_payload.len() {
+        return None;
+    }
+    let tcp_flags = parsed.transport_payload[13];
+    const TCP_FLAG_FIN: u8 = 0x01;
+    const TCP_FLAG_RST: u8 = 0x04;
+    if (tcp_flags & TCP_FLAG_RST) != 0 {
+        Some(LocalSyntheticTeardownKind::Rst)
+    } else if (tcp_flags & TCP_FLAG_FIN) != 0 {
+        Some(LocalSyntheticTeardownKind::Fin)
+    } else {
+        None
+    }
+}

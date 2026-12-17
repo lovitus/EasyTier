@@ -4,12 +4,19 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::gateway::smoltcp::TcpListener;
+use crate::gateway::{
+    proxy::traits::{BoxLifecycleFuture, PostFinDrainSignal},
+    smoltcp::TcpListener,
+};
 
 use super::{
     DataPlaneIoGuard, DataPlaneLease, DataPlaneTcpIo, FlowData, FlowKey, FlowLease, FlowSet,
@@ -32,6 +39,9 @@ pub struct DataPlaneTcpStream {
     generation: DataPlaneIoGuard,
     read_closed: Pin<Box<dyn Future<Output = ()> + Send>>,
     write_closed: Pin<Box<dyn Future<Output = ()> + Send>>,
+    abort_on_drop: Option<Arc<AtomicBool>>,
+    reset_waiter: Option<BoxLifecycleFuture>,
+    post_fin_drain: Option<PostFinDrainSignal>,
 }
 
 /// A TCP listener created by the data-plane API.
@@ -60,6 +70,33 @@ impl DataPlaneTcpStream {
             read_closed: generation.closed_future(),
             write_closed: generation.closed_future(),
             generation,
+            abort_on_drop: None,
+            reset_waiter: None,
+            post_fin_drain: None,
+        }
+    }
+
+    pub(super) fn with_l4_mux_lifecycle(
+        mut self,
+        abort_on_drop: Arc<AtomicBool>,
+        reset_waiter: BoxLifecycleFuture,
+        post_fin_drain: PostFinDrainSignal,
+    ) -> Self {
+        self.abort_on_drop = Some(abort_on_drop);
+        self.reset_waiter = Some(reset_waiter);
+        self.post_fin_drain = Some(post_fin_drain);
+        self
+    }
+
+    pub(crate) fn take_l4_mux_lifecycle(
+        &mut self,
+    ) -> (Option<BoxLifecycleFuture>, Option<PostFinDrainSignal>) {
+        (self.reset_waiter.take(), self.post_fin_drain.take())
+    }
+
+    pub(crate) fn mark_abort_on_drop(&self) {
+        if let Some(flag) = &self.abort_on_drop {
+            flag.store(true, Ordering::Release);
         }
     }
 

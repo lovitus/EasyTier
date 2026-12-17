@@ -29,6 +29,10 @@ pub const H3_STREAM_TYPE_CONTROL: u8 = 0x00;
 /// RFC 9114 §7.2.8 reserved GREASE frame type (`0x1f * 0 + 0x21 = 0x21`, 1-byte varint).
 pub const H3_GREASE_FRAME_TYPE: u8 = 0x21;
 pub const MAX_AUTH_GREASE_PADDING_LEN: usize = 128;
+const DGRAM_FRAG_CAP_TAG_LEN: usize = 8;
+const DGRAM_FRAG_CAP_MIN_GREASE_LEN: usize = 16;
+const DGRAM_FRAG_CAP_MAX_GREASE_LEN: usize = 96;
+const DGRAM_FRAG_CAP_DOMAIN: &[u8] = b"et-hy2-cap-dgram-frag-v1";
 
 /// RFC 9114 HTTP/3 `SETTINGS` frame (`type=0x04, len=0x05`, QPACK table cap=0, max field size=4096).
 pub const H3_SETTINGS_FRAME: [u8; 7] = [0x04, 0x05, 0x01, 0x00, 0x06, 0x50, 0x00];
@@ -69,6 +73,7 @@ pub const H3_DECOY_404_RESPONSE: [u8; 27] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthOutcome {
     pub peer_rx_bps: u64,
+    pub peer_supports_dgram_frag: bool,
 }
 
 pub fn derive_auth_secret_key(network_name: &str, network_secret: &str) -> [u8; 32] {
@@ -179,6 +184,32 @@ fn verify_server_mac(
     mac.verify_slice(tag).is_ok()
 }
 
+fn compute_dgram_frag_cap_tag(
+    secret_key: &[u8; 32],
+    ekm: &[u8; 32],
+    sender_nonce: &[u8; NONCE_LEN],
+) -> [u8; DGRAM_FRAG_CAP_TAG_LEN] {
+    let mut mac = HmacSha256::new_from_slice(secret_key).expect("HMAC accepts 32-byte key");
+    mac.update(DGRAM_FRAG_CAP_DOMAIN);
+    mac.update(ekm);
+    mac.update(sender_nonce);
+    let digest = mac.finalize().into_bytes();
+    let mut tag = [0u8; DGRAM_FRAG_CAP_TAG_LEN];
+    tag.copy_from_slice(&digest[..DGRAM_FRAG_CAP_TAG_LEN]);
+    tag
+}
+
+fn constant_time_eq_cap_tag(actual: &[u8], expected: &[u8; DGRAM_FRAG_CAP_TAG_LEN]) -> bool {
+    if actual.len() != DGRAM_FRAG_CAP_TAG_LEN {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in actual.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Opens the RFC 9114 §6.2.1 unidirectional HTTP/3 Control Stream (`0x00 || SETTINGS`).
 /// Caller must retain the returned `SendStream` for the lifetime of the connection so QUIC
 /// does not emit `RESET_STREAM` (`H3_CLOSED_CRITICAL_STREAM`).
@@ -210,6 +241,29 @@ pub fn append_random_h3_grease_frame(buf: &mut Vec<u8>) {
     append_h3_grease_frame_with_len(buf, pad_len, &mut rng);
 }
 
+pub fn append_capability_h3_grease_frame(
+    buf: &mut Vec<u8>,
+    cap_tag: &[u8; DGRAM_FRAG_CAP_TAG_LEN],
+) {
+    let mut rng = rand::thread_rng();
+    let pad_len = rng.gen_range(DGRAM_FRAG_CAP_MIN_GREASE_LEN..=DGRAM_FRAG_CAP_MAX_GREASE_LEN);
+    let payload_start = {
+        let clamped = pad_len.min(MAX_AUTH_GREASE_PADDING_LEN);
+        buf.push(H3_GREASE_FRAME_TYPE);
+        if clamped < 64 {
+            buf.push(clamped as u8);
+        } else {
+            let encoded = 0x4000u16 | (clamped as u16);
+            buf.extend_from_slice(&encoded.to_be_bytes());
+        }
+        let start = buf.len();
+        buf.resize(start + clamped, 0);
+        rng.fill_bytes(&mut buf[start..]);
+        start
+    };
+    buf[payload_start..payload_start + DGRAM_FRAG_CAP_TAG_LEN].copy_from_slice(cap_tag);
+}
+
 pub fn append_h3_grease_frame_with_len(buf: &mut Vec<u8>, pad_len: usize, rng: &mut impl RngCore) {
     let clamped = pad_len.min(MAX_AUTH_GREASE_PADDING_LEN);
     buf.push(H3_GREASE_FRAME_TYPE);
@@ -224,7 +278,10 @@ pub fn append_h3_grease_frame_with_len(buf: &mut Vec<u8>, pad_len: usize, rng: &
     rng.fill_bytes(&mut buf[start..]);
 }
 
-async fn consume_h3_grease_frame(recv: &mut RecvStream) -> Result<(), TunnelError> {
+async fn consume_h3_grease_frame(
+    recv: &mut RecvStream,
+    expected_cap_tag: &[u8; DGRAM_FRAG_CAP_TAG_LEN],
+) -> Result<bool, TunnelError> {
     let mut header = [0u8; 2];
     recv.read_exact(&mut header).await.map_err(|e| {
         TunnelError::ProtocolError(format!("quic-hy2 GREASE frame header read failed: {e}"))
@@ -256,15 +313,16 @@ async fn consume_h3_grease_frame(recv: &mut RecvStream) -> Result<(), TunnelErro
             "quic-hy2 GREASE padding exceeds 128 bytes".to_owned(),
         ));
     }
+    let mut discard = [0u8; MAX_AUTH_GREASE_PADDING_LEN];
     if pad_len > 0 {
-        let mut discard = [0u8; MAX_AUTH_GREASE_PADDING_LEN];
         recv.read_exact(&mut discard[..pad_len])
             .await
             .map_err(|e| {
                 TunnelError::ProtocolError(format!("quic-hy2 GREASE payload read failed: {e}"))
             })?;
     }
-    Ok(())
+    Ok(pad_len >= DGRAM_FRAG_CAP_TAG_LEN
+        && constant_time_eq_cap_tag(&discard[..DGRAM_FRAG_CAP_TAG_LEN], expected_cap_tag))
 }
 
 /// Performs client-side mutual TLS 1.3 exporter authentication on Control Stream 0.
@@ -284,13 +342,14 @@ pub async fn client_authenticate_stream0(
     rand::thread_rng().fill_bytes(&mut client_nonce);
     let client_mac = compute_client_mac(secret_key, &ekm, &client_nonce);
 
+    let client_cap_tag = compute_dgram_frag_cap_tag(secret_key, &ekm, &client_nonce);
     let mut preface =
         Vec::with_capacity(CLIENT_PREFACE_FIXED_LEN + 3 + MAX_AUTH_GREASE_PADDING_LEN);
     preface.extend_from_slice(&CLIENT_PREFACE_HEADER);
     preface.extend_from_slice(&client_nonce);
     preface.extend_from_slice(&client_mac);
     preface.extend_from_slice(&local_rx_bps.to_be_bytes());
-    append_random_h3_grease_frame(&mut preface);
+    append_capability_h3_grease_frame(&mut preface, &client_cap_tag);
 
     tokio::time::timeout_at(deadline, async {
         send.write_all(&preface)
@@ -318,7 +377,8 @@ pub async fn client_authenticate_stream0(
             ));
         }
 
-        consume_h3_grease_frame(recv).await?;
+        let expected_server_cap = compute_dgram_frag_cap_tag(secret_key, &ekm, &server_nonce);
+        let peer_supports_dgram_frag = consume_h3_grease_frame(recv, &expected_server_cap).await?;
 
         let mut rx_bps_bytes = [0u8; RX_BPS_LEN];
         rx_bps_bytes.copy_from_slice(&reply_body[NONCE_LEN + HMAC_LEN..]);
@@ -326,6 +386,7 @@ pub async fn client_authenticate_stream0(
             ctrl_send,
             AuthOutcome {
                 peer_rx_bps: u64::from_be_bytes(rx_bps_bytes),
+                peer_supports_dgram_frag,
             },
         ))
     })
@@ -440,15 +501,22 @@ pub async fn server_authenticate_connection_with_permit(
         ));
     }
 
-    if let Err(err) = tokio::time::timeout_at(deadline, consume_h3_grease_frame(&mut recv))
-        .await
-        .map_err(TunnelError::Timeout)
-        .and_then(|res| res)
+    let expected_client_cap = compute_dgram_frag_cap_tag(secret_key, &ekm, &client_nonce);
+    let peer_supports_dgram_frag = match tokio::time::timeout_at(
+        deadline,
+        consume_h3_grease_frame(&mut recv, &expected_client_cap),
+    )
+    .await
+    .map_err(TunnelError::Timeout)
+    .and_then(|res| res)
     {
-        drop(permit.take());
-        emit_h3_decoy_and_close(conn, send, ctrl_send).await;
-        return Err(err);
-    }
+        Ok(supported) => supported,
+        Err(err) => {
+            drop(permit.take());
+            emit_h3_decoy_and_close(conn, send, ctrl_send).await;
+            return Err(err);
+        }
+    };
 
     let mut rx_bps_bytes = [0u8; RX_BPS_LEN];
     rx_bps_bytes.copy_from_slice(&body[NONCE_LEN + HMAC_LEN..]);
@@ -457,13 +525,14 @@ pub async fn server_authenticate_connection_with_permit(
     let mut server_nonce = [0u8; NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut server_nonce);
     let server_mac = compute_server_mac(secret_key, &ekm, &client_nonce, &server_nonce);
+    let server_cap_tag = compute_dgram_frag_cap_tag(secret_key, &ekm, &server_nonce);
 
     let mut reply = Vec::with_capacity(SERVER_REPLY_FIXED_LEN + 3 + MAX_AUTH_GREASE_PADDING_LEN);
     reply.extend_from_slice(&SERVER_REPLY_HEADER);
     reply.extend_from_slice(&server_nonce);
     reply.extend_from_slice(&server_mac);
     reply.extend_from_slice(&server_rx_bps.to_be_bytes());
-    append_random_h3_grease_frame(&mut reply);
+    append_capability_h3_grease_frame(&mut reply, &server_cap_tag);
 
     tokio::time::timeout_at(deadline, send.write_all(&reply))
         .await
@@ -472,7 +541,15 @@ pub async fn server_authenticate_connection_with_permit(
             TunnelError::ProtocolError(format!("quic-hy2 server auth write failed: {e}"))
         })?;
 
-    Ok((send, recv, ctrl_send, AuthOutcome { peer_rx_bps }))
+    Ok((
+        send,
+        recv,
+        ctrl_send,
+        AuthOutcome {
+            peer_rx_bps,
+            peer_supports_dgram_frag,
+        },
+    ))
 }
 
 #[cfg(test)]

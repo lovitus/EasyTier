@@ -16,6 +16,7 @@ pub const L4_MUX_UDP_FRAG_CHUNK_SIZE: usize = L4_MUX_UDP_MAX_PAYLOAD - L4_MUX_UD
 pub const L4_MUX_UDP_MAX_FRAG_COUNT: usize = 50;
 pub const L4_MUX_FLAG_FROM_RESPONDER: u16 = 0x0001;
 pub const L4_MUX_FLAG_UDP_FRAG: u16 = 0x0002;
+pub const L4_MUX_FLAG_TUN_ORIGIN: u16 = 0x0004;
 
 const ADDR_TYPE_IPV4: u8 = 1;
 const ADDR_TYPE_IPV6: u8 = 2;
@@ -152,6 +153,7 @@ pub struct L4MuxSyn {
     pub src_port: u16,
     pub dst_addr: L4MuxTargetAddr,
     pub dst_port: u16,
+    pub tun_origin: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,7 +441,11 @@ impl L4MuxTcpFrame {
                 L4MuxHeader {
                     version: L4_MUX_VERSION,
                     msg_type: L4MuxMsgType::Syn as u8,
-                    flags: 0,
+                    flags: if syn.tun_origin {
+                        L4_MUX_FLAG_TUN_ORIGIN
+                    } else {
+                        0
+                    },
                     stream_id: syn.stream_id,
                     window_delta_or_err_or_epoch: syn.initial_rx_window,
                     payload_len: payload_len as u16,
@@ -589,6 +595,7 @@ impl L4MuxTcpFrame {
                     src_port: header.reserved_or_port,
                     dst_addr,
                     dst_port,
+                    tun_origin: (header.flags & L4_MUX_FLAG_TUN_ORIGIN) != 0,
                 }))
             }
             Some(L4MuxMsgType::SynAck) => {
@@ -869,6 +876,7 @@ mod tests {
                 src_port: 51000,
                 dst_addr: L4MuxTargetAddr::Ipv4(Ipv4Addr::new(198, 51, 100, 20)),
                 dst_port: 443,
+                tun_origin: false,
             }),
             L4MuxTcpFrame::Syn(L4MuxSyn {
                 stream_id: 43,
@@ -878,6 +886,7 @@ mod tests {
                 src_port: 51001,
                 dst_addr: L4MuxTargetAddr::Ipv6("2001:db8::2".parse().unwrap()),
                 dst_port: 8080,
+                tun_origin: false,
             }),
             L4MuxTcpFrame::Syn(L4MuxSyn {
                 stream_id: 44,
@@ -887,6 +896,17 @@ mod tests {
                 src_port: 51002,
                 dst_addr: L4MuxTargetAddr::Domain("service.example.com".to_owned()),
                 dst_port: 8443,
+                tun_origin: false,
+            }),
+            L4MuxTcpFrame::Syn(L4MuxSyn {
+                stream_id: 45,
+                initial_rx_window: 4_194_304,
+                initiator_epoch: 100,
+                src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                src_port: 54321,
+                dst_addr: L4MuxTargetAddr::Ipv4(Ipv4Addr::new(198, 51, 100, 2)),
+                dst_port: 1111,
+                tun_origin: true,
             }),
             L4MuxTcpFrame::SynAck(L4MuxSynAck {
                 stream_id: 42,
@@ -1051,6 +1071,7 @@ mod tests {
             src_port: 1000,
             dst_addr: L4MuxTargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
             dst_port: 80,
+            tun_origin: false,
         })
         .encode_to_bytes()
         .unwrap()

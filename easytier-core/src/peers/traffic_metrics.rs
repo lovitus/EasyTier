@@ -234,6 +234,7 @@ pub fn traffic_kind(packet_type: u8) -> TrafficKind {
         || packet_type == PacketType::QuicDst as u8
         || packet_type == PacketType::DataWithKcpSrcModified as u8
         || packet_type == PacketType::DataWithQuicSrcModified as u8
+        || packet_type == PacketType::DataWithL4MuxSrcModified as u8
         || packet_type == PacketType::L4MuxTcp as u8
         || packet_type == PacketType::L4MuxUdp as u8
     {
@@ -419,6 +420,7 @@ mod tests {
             PacketType::QuicDst,
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
+            PacketType::DataWithL4MuxSrcModified,
             PacketType::ForeignNetworkPacket,
             PacketType::L4MuxTcp,
             PacketType::L4MuxUdp,

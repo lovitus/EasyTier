@@ -130,6 +130,10 @@ pub trait Route {
         None
     }
 
+    fn get_exact_peer_id_by_ipv4_sync(&self, _ipv4: &Ipv4Addr) -> Option<PeerId> {
+        None
+    }
+
     fn get_peer_id_by_ipv6_sync(&self, _ipv6: &Ipv6Addr) -> Option<PeerId> {
         None
     }

@@ -227,6 +227,14 @@ pub trait PeerPacketFilter {
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub trait NicPacketFilter {
+    /// Optional pre-ACL restoration hook for established local synthetic proxy
+    /// listener replies (e.g. `src = local_ip:proxy_port -> dst = fake_ip:port`).
+    /// Returning `true` indicates `data` was rewritten back to its authorized
+    /// original tuple so ACL evaluation inspects the real flow identity.
+    fn try_restore_synthetic_listener_reply_pre_acl(&self, _data: &mut ZCPacket) -> bool {
+        false
+    }
+
     /// Return the packet to continue forwarding, or consume it.
     async fn try_process_packet_from_nic(&self, data: ZCPacket) -> Option<ZCPacket>;
 

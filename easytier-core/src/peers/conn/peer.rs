@@ -685,6 +685,113 @@ impl Peer {
         Ok(None)
     }
 
+    fn prepare_specific_conn_and_encrypt(
+        &self,
+        conn_id: PeerConnId,
+        mut msg: ZCPacket,
+        deferred_encryptor: Option<&dyn Encryptor>,
+    ) -> Result<Option<(ArcPeerConn, ZCPacket)>, Error> {
+        if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
+            self.data_active.store(true, Ordering::Relaxed);
+        }
+        let Some(conn) = self
+            .conns
+            .get(&conn_id)
+            .map(|entry| entry.value().clone())
+            .filter(|conn| !conn.is_closed())
+        else {
+            return Ok(None);
+        };
+        msg.for_each_packet_mut(crate::peers::peer_manager::capture_pre_encrypt_aqm_metadata);
+        if let Some(encryptor) = deferred_encryptor
+            && !can_skip_inner_aead_on_conn(&msg, &conn)
+        {
+            msg.try_for_each_packet_mut(|packet| {
+                if packet
+                    .peer_manager_header()
+                    .is_some_and(|hdr| !hdr.is_encrypted())
+                {
+                    if hdr_is_l4_mux_tcp_data(packet) {
+                        packet.set_l4_mux_is_data(true);
+                    }
+                    encryptor.encrypt(packet)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|error| anyhow::anyhow!("encrypt failed: {error}"))?;
+        }
+        Ok(Some((conn, msg)))
+    }
+
+    pub(crate) async fn try_send_msg_on_conn(
+        &self,
+        conn_id: PeerConnId,
+        msg: ZCPacket,
+        deferred_encryptor: Option<&dyn Encryptor>,
+        reliable_wait_timeout: Option<Duration>,
+    ) -> Result<(), Error> {
+        let Some((conn, msg)) =
+            self.prepare_specific_conn_and_encrypt(conn_id, msg, deferred_encryptor)?
+        else {
+            return Err(Error::PeerNoConnectionError(self.peer_node_id));
+        };
+        if let Some(wait_timeout) = reliable_wait_timeout {
+            conn.send_msg_reliable(msg, wait_timeout).await
+        } else {
+            conn.send_msg(msg).await
+        }
+    }
+
+    pub(crate) fn try_send_msg_nonblocking_on_conn(
+        &self,
+        conn_id: PeerConnId,
+        msg: ZCPacket,
+        deferred_encryptor: Option<&dyn Encryptor>,
+    ) -> Result<(), Error> {
+        let Some((conn, msg)) =
+            self.prepare_specific_conn_and_encrypt(conn_id, msg, deferred_encryptor)?
+        else {
+            return Err(Error::PeerNoConnectionError(self.peer_node_id));
+        };
+        conn.try_send_msg(msg)
+    }
+
+    pub(crate) fn has_open_conn(&self, conn_id: PeerConnId) -> bool {
+        self.conns
+            .get(&conn_id)
+            .is_some_and(|entry| !entry.value().is_closed())
+    }
+
+    pub(crate) fn verify_tun_origin_ingress_conn(&self, conn_id: PeerConnId) -> bool {
+        self.conns.get(&conn_id).is_some_and(|entry| {
+            let conn = entry.value();
+            // Responder-side gate checks that the ingress PeerConn is an open, eligible
+            // direct transport. The `et-l4-mux-tun-v1` feature advertises responder kernel
+            // reverse-TUN-NAT capability, so asymmetric `--use-smoltcp` initiators do not
+            // advertise it yet are still authorized to open `tun_origin` flows toward a
+            // kernel-TUN responder.
+            !conn.is_closed()
+                && matches!(conn.tunnel_scheme(), "quic-hy2" | "tls-stealth")
+                && !conn.is_hybrid_stream_conn()
+        })
+    }
+
+    pub(crate) fn active_tun_l4_mux_eligibility(&self) -> Option<PeerConnId> {
+        let conn = self.select_conn()?;
+        if conn.is_closed()
+            || !conn.remote_supports_l4_mux_tun()
+            || !matches!(conn.tunnel_scheme(), "quic-hy2" | "tls-stealth")
+            || conn.is_hybrid_stream_conn()
+        {
+            return None;
+        }
+        let rtt_us = conn.get_stats().latency_us;
+        let wan_or_lossy = rtt_us >= 20_000
+            || (rtt_us > 0 && conn.loss_rate_percent() >= 5 && conn.consecutive_ping_losses() >= 1);
+        wan_or_lossy.then_some(conn.get_conn_id())
+    }
+
     pub(crate) fn best_direct_priority_rank(&self, priority: &TransportPriority) -> usize {
         if priority.ordered_ranks().is_empty() {
             return 0;

@@ -592,6 +592,8 @@ where
             adapters.credential_storage.take(),
             foreign_rpc_registrar,
         )?);
+        peer_manager
+            .set_supports_pre_connect_local_bind(adapters.host.supports_pre_connect_local_bind());
         let udp_session_drops = peer_manager.stats_manager().get_counter(
             crate::foundation::stats::MetricName::UdpSessionDrops,
             crate::foundation::stats::LabelSet::new().with_label_type(
@@ -854,6 +856,7 @@ where
                     running_listeners: Some(running_listeners.clone()),
                     is_local_host_ip: Some(Arc::new(move |ip| l4_mux_host.is_local_ip(ip))),
                     dns: Some(dns.clone()),
+                    post_fin_drain_idle_timeout: None,
                 },
             )
         };
@@ -1009,6 +1012,13 @@ where
     #[cfg(feature = "proxy-smoltcp-stack")]
     pub fn l4_mux_metrics(&self) -> crate::gateway::L4MuxMetricsSnapshot {
         self.data_plane_runtime.l4_mux_metrics()
+    }
+
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    pub async fn l4_mux_tun_proxy_active_and_aborted_flows(&self) -> (usize, u64) {
+        self.data_plane_runtime
+            .l4_mux_tun_proxy_active_and_aborted_flows()
+            .await
     }
 
     #[cfg(feature = "proxy-smoltcp-stack")]

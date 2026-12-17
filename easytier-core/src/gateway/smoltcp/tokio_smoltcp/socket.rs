@@ -31,6 +31,19 @@ fn map_err<E: std::error::Error>(e: E) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+fn map_tcp_recv_err(e: tcp::RecvError) -> io::Error {
+    match e {
+        tcp::RecvError::InvalidState => io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "smoltcp tcp stream reset or closed abnormally",
+        ),
+        tcp::RecvError::Finished => io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "smoltcp tcp stream receive finished",
+        ),
+    }
+}
+
 impl TcpListener {
     pub(super) async fn new(
         reactor: Arc<Reactor>,
@@ -49,9 +62,11 @@ impl TcpListener {
         match self.reactor.poll_tcp_accept(self.id, cx) {
             Poll::Ready(Ok((handle, remote_endpoint, local_endpoint))) => Poll::Ready(Ok((
                 TcpStream {
-                    handle,
+                    handle: Some(handle),
                     reactor: self.reactor.clone(),
                     local_addr: ep2sa(&local_endpoint),
+                    abort_on_drop: false,
+                    rx_eof_seen: false,
                 },
                 ep2sa(&remote_endpoint),
             ))),
@@ -91,19 +106,36 @@ fn sa2ep(addr: SocketAddr) -> IpEndpoint {
 
 /// A TCP stream between a local and a remote socket.
 pub struct TcpStream {
-    handle: SocketHandle,
+    handle: Option<SocketHandle>,
     reactor: Arc<Reactor>,
     local_addr: SocketAddr,
+    abort_on_drop: bool,
+    rx_eof_seen: bool,
 }
 
 impl TcpStream {
+    fn raw_handle(&self) -> smoltcp::iface::SocketHandle {
+        **self
+            .handle
+            .as_ref()
+            .expect("smoltcp TcpStream handle already taken")
+    }
+
+    /// Mark this stream so dropping it sends a TCP `RST` through the reactor
+    /// rather than silently removing the handle without notifying the peer.
+    pub(crate) fn set_abort_on_drop(&mut self, abort: bool) {
+        self.abort_on_drop = abort;
+    }
+
     /// Release the application stream while the reactor finishes TCP teardown.
-    pub(crate) fn close(self, keep_alive: impl Send + 'static) {
-        self.reactor.close_tcp(
-            self.handle,
-            Box::new(keep_alive),
-            smoltcp::time::Instant::now() + super::socket_allocator::TCP_TIMEOUT,
-        );
+    pub(crate) fn close(mut self, keep_alive: impl Send + 'static) {
+        if let Some(handle) = self.handle.take() {
+            self.reactor.close_tcp(
+                handle,
+                Box::new(keep_alive),
+                smoltcp::time::Instant::now() + super::socket_allocator::TCP_TIMEOUT,
+            );
+        }
     }
 
     pub(super) async fn connect(
@@ -129,9 +161,11 @@ impl TcpStream {
 
         let local_addr = ep2sa(&local_endpoint);
         let tcp = TcpStream {
-            handle,
+            handle: Some(handle),
             reactor,
             local_addr,
+            abort_on_drop: false,
+            rx_eof_seen: false,
         };
 
         tcp.reactor.notify();
@@ -144,7 +178,7 @@ impl TcpStream {
         Ok(self.local_addr)
     }
     pub fn poll_connected(&self, cx: &Context<'_>) -> Poll<io::Result<()>> {
-        let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
+        let mut socket = self.reactor.get_socket::<tcp::Socket>(self.raw_handle());
         match socket.state() {
             tcp::State::Established | tcp::State::CloseWait => Poll::Ready(Ok(())),
             tcp::State::Closed
@@ -162,26 +196,50 @@ impl TcpStream {
     }
 }
 
+impl Drop for TcpStream {
+    fn drop(&mut self) {
+        if self.abort_on_drop
+            && let Some(handle) = self.handle.take()
+        {
+            self.reactor.abort_tcp(handle);
+        }
+    }
+}
+
 impl AsyncRead for TcpStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
-        if !socket.may_recv() {
+        let this = self.get_mut();
+        if this.rx_eof_seen {
             return Poll::Ready(Ok(()));
         }
+        let mut socket = this.reactor.get_socket::<tcp::Socket>(this.raw_handle());
         if socket.can_recv() {
             let read = socket
                 .recv_slice(buf.initialize_unfilled())
-                .map_err(map_err)?;
+                .map_err(map_tcp_recv_err)?;
             drop(socket);
             if read > 0 {
-                self.reactor.notify();
+                this.reactor.notify();
             }
             buf.advance(read);
             return Poll::Ready(Ok(()));
+        }
+        if !socket.may_recv() {
+            return match socket.recv_slice(&mut []) {
+                Ok(_) | Err(tcp::RecvError::Finished) => {
+                    drop(socket);
+                    this.rx_eof_seen = true;
+                    Poll::Ready(Ok(()))
+                }
+                Err(tcp::RecvError::InvalidState) => Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "smoltcp tcp stream reset before FIN",
+                ))),
+            };
         }
         socket.register_recv_waker(cx.waker());
         Poll::Pending
@@ -194,7 +252,7 @@ impl AsyncWrite for TcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
-        let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
+        let mut socket = self.reactor.get_socket::<tcp::Socket>(self.raw_handle());
         if !socket.may_send() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -210,7 +268,7 @@ impl AsyncWrite for TcpStream {
         Poll::Pending
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
+        let mut socket = self.reactor.get_socket::<tcp::Socket>(self.raw_handle());
         if !socket.may_send() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -221,7 +279,7 @@ impl AsyncWrite for TcpStream {
         Poll::Pending
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
+        let mut socket = self.reactor.get_socket::<tcp::Socket>(self.raw_handle());
 
         let closed = if socket.may_send() {
             socket.close();
@@ -528,13 +586,13 @@ mod tests {
     #[tokio::test]
     async fn closing_stream_deadline_sends_reset_and_releases_socket() {
         let (net, ingress, mut egress) = test_net();
-        let stream = connected_stream(&net, &ingress, &mut egress).await;
+        let mut stream = connected_stream(&net, &ingress, &mut egress).await;
         let reactor = stream.reactor.clone();
         let keep_alive = Arc::new(());
         let retained = Arc::downgrade(&keep_alive);
         // Exercise the same reactor deadline with a short test budget.
         reactor.close_tcp(
-            stream.handle,
+            stream.handle.take().unwrap(),
             Box::new(keep_alive),
             smoltcp::time::Instant::now() + Duration::from_millis(150),
         );
@@ -683,7 +741,9 @@ mod tests {
                 .unwrap();
         assert_eq!(peer_addr, "10.126.126.3:40001".parse().unwrap());
 
-        let stream_socket = stream.reactor.get_socket::<tcp::Socket>(*stream.handle);
+        let stream_socket = stream
+            .reactor
+            .get_socket::<tcp::Socket>(stream.raw_handle());
         assert_eq!(stream_socket.timeout(), Some(Duration::from_secs(60)));
         drop(stream_socket);
         assert_eq!(listener_states(&listener), vec![tcp::State::SynReceived]);
@@ -923,7 +983,9 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(peer_addr, "10.126.126.2:40000".parse().unwrap());
-        let socket = stream.reactor.get_socket::<tcp::Socket>(*stream.handle);
+        let socket = stream
+            .reactor
+            .get_socket::<tcp::Socket>(stream.raw_handle());
         assert_eq!(socket.state(), tcp::State::CloseWait);
         assert_eq!(socket.timeout(), Some(Duration::from_secs(60)));
     }
@@ -998,9 +1060,11 @@ mod tests {
         // Also verify poll_connected treats Closed as ConnectionRefused.
         let handle = net.reactor.socket_allocator().new_tcp_socket();
         let stream = TcpStream {
-            handle,
+            handle: Some(handle),
             reactor: net.reactor.clone(),
             local_addr: "10.126.126.1:41235".parse().unwrap(),
+            abort_on_drop: false,
+            rx_eof_seen: false,
         };
         let cx = Context::from_waker(futures::task::noop_waker_ref());
         let poll = stream.poll_connected(&cx);
@@ -1010,5 +1074,152 @@ mod tests {
                 panic!("expected Ready(Err(ConnectionRefused)) for Closed state, got {other:?}")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_read_distinguishes_clean_fin_eof_from_established_rst() {
+        use std::io;
+
+        use smoltcp::{
+            phy::ChecksumCapabilities,
+            wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr},
+        };
+        use tokio::io::AsyncReadExt;
+
+        fn build_client_pkt(
+            src_ip: Ipv4Address,
+            src_port: u16,
+            control: TcpControl,
+            seq_number: TcpSeqNumber,
+            ack_number: TcpSeqNumber,
+            payload: &[u8],
+        ) -> bytes::BytesMut {
+            let repr = TcpRepr {
+                src_port,
+                dst_port: LISTEN_PORT,
+                control,
+                seq_number,
+                ack_number: Some(ack_number),
+                window_len: u16::MAX,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None; 3],
+                timestamp: None,
+                payload,
+            };
+            let ipv4_repr = Ipv4Repr {
+                src_addr: src_ip,
+                dst_addr: LISTEN_ADDR,
+                next_header: IpProtocol::Tcp,
+                payload_len: repr.buffer_len(),
+                hop_limit: 64,
+            };
+            let mut raw = bytes::BytesMut::zeroed(ipv4_repr.buffer_len() + repr.buffer_len());
+            let mut ipv4_pkt = Ipv4Packet::new_unchecked(&mut raw);
+            ipv4_repr.emit(&mut ipv4_pkt, &ChecksumCapabilities::default());
+            repr.emit(
+                &mut TcpPacket::new_unchecked(ipv4_pkt.payload_mut()),
+                &IpAddress::Ipv4(src_ip),
+                &IpAddress::Ipv4(LISTEN_ADDR),
+                &ChecksumCapabilities::default(),
+            );
+            raw
+        }
+
+        let (net, ingress, mut egress) = test_net();
+        let mut listener = net
+            .tcp_bind("10.126.126.1:34569".parse().unwrap())
+            .await
+            .unwrap();
+        let client_addr = Ipv4Address::new(10, 126, 126, 2);
+
+        // 1. Clean FIN after payload -> read yields payload then Ok(0) EOF.
+        let srv_seq_1 = begin_handshake(&ingress, &mut egress, client_addr, 42001, 1000).await;
+        finish_handshake(&ingress, client_addr, 42001, 1000, srv_seq_1).await;
+        let (mut fin_stream, _) =
+            tokio::time::timeout(StdDuration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        ingress
+            .send(Ok(build_client_pkt(
+                client_addr,
+                42001,
+                TcpControl::None,
+                TcpSeqNumber(1001),
+                srv_seq_1 + 1,
+                b"hello",
+            )))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(StdDuration::from_secs(1), fin_stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        ingress
+            .send(Ok(PACKETS.fin(
+                client_addr,
+                42001,
+                TcpSeqNumber(1006),
+                srv_seq_1 + 1,
+            )))
+            .await
+            .unwrap();
+        let eof = tokio::time::timeout(StdDuration::from_secs(1), fin_stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(eof, 0, "clean peer FIN must return Ok(0) EOF");
+        // Second read stays latched at clean EOF.
+        let eof2 = tokio::time::timeout(StdDuration::from_secs(1), fin_stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(eof2, 0);
+
+        // 2. Established client RST after partial upload -> read MUST return ConnectionReset, NOT Ok(0).
+        let srv_seq_2 = begin_handshake(&ingress, &mut egress, client_addr, 42002, 2000).await;
+        finish_handshake(&ingress, client_addr, 42002, 2000, srv_seq_2).await;
+        let (mut rst_stream, _) =
+            tokio::time::timeout(StdDuration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        ingress
+            .send(Ok(build_client_pkt(
+                client_addr,
+                42002,
+                TcpControl::None,
+                TcpSeqNumber(2001),
+                srv_seq_2 + 1,
+                b"partial",
+            )))
+            .await
+            .unwrap();
+        let n = tokio::time::timeout(StdDuration::from_secs(1), rst_stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"partial");
+
+        ingress
+            .send(Ok(build_client_pkt(
+                client_addr,
+                42002,
+                TcpControl::Rst,
+                TcpSeqNumber(2008),
+                srv_seq_2 + 1,
+                &[],
+            )))
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(StdDuration::from_secs(1), rst_stream.read(&mut buf))
+            .await
+            .expect("read must wake immediately on peer RST")
+            .expect_err("peer RST on established smoltcp stream must NOT return Ok(0) EOF");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
     }
 }

@@ -12,6 +12,7 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::Mutex;
+use quanta::Instant;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Notify, mpsc, oneshot},
@@ -22,6 +23,7 @@ use crate::{
     config::PeerId,
     foundation::time::{self, Duration},
     packet::{PacketType, ZCPacket, ZCPacketType},
+    peers::conn::peer_conn::PeerConnId,
 };
 
 use super::codec::{
@@ -35,12 +37,24 @@ pub const L4_MUX_WINDOW_UPDATE_THRESHOLD: u32 = 1024 * 1024;
 pub const L4_MUX_WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const L4_MUX_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_TX_CHANNEL_CAPACITY: usize = 32;
+const TUN_STREAM_TX_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct L4MuxStreamConfig {
     pub initial_rx_window: u32,
     pub window_update_threshold: u32,
     pub tx_channel_capacity: usize,
+    pub half_close_idle_timeout: Duration,
+}
+
+impl L4MuxStreamConfig {
+    pub(crate) fn for_tun() -> Self {
+        Self {
+            tx_channel_capacity: TUN_STREAM_TX_CHANNEL_CAPACITY,
+            half_close_idle_timeout: L4_MUX_WRITE_IDLE_TIMEOUT,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for L4MuxStreamConfig {
@@ -49,6 +63,7 @@ impl Default for L4MuxStreamConfig {
             initial_rx_window: L4_MUX_INITIAL_RX_WINDOW,
             window_update_threshold: L4_MUX_WINDOW_UPDATE_THRESHOLD,
             tx_channel_capacity: STREAM_TX_CHANNEL_CAPACITY,
+            half_close_idle_timeout: L4_MUX_HALF_CLOSE_DRAIN_TIMEOUT,
         }
     }
 }
@@ -69,6 +84,30 @@ pub(crate) trait L4MuxTransport: Send + Sync + 'static {
         is_exit_node: bool,
         packet: ZCPacket,
     ) -> anyhow::Result<()>;
+
+    async fn send_l4_mux_packet_pinned(
+        &self,
+        dst_peer_id: PeerId,
+        pinned_conn_id: Option<PeerConnId>,
+        is_exit_node: bool,
+        reliable: bool,
+        packet: ZCPacket,
+    ) -> anyhow::Result<()> {
+        let _ = pinned_conn_id;
+        self.send_l4_mux_packet(dst_peer_id, is_exit_node, reliable, packet)
+            .await
+    }
+
+    fn try_send_l4_mux_packet_pinned(
+        &self,
+        dst_peer_id: PeerId,
+        pinned_conn_id: Option<PeerConnId>,
+        is_exit_node: bool,
+        packet: ZCPacket,
+    ) -> anyhow::Result<()> {
+        let _ = pinned_conn_id;
+        self.try_send_l4_mux_packet(dst_peer_id, is_exit_node, packet)
+    }
 }
 
 pub(crate) trait L4MuxStreamLifecycleSink: Send + Sync + 'static {
@@ -83,6 +122,7 @@ pub(crate) struct L4MuxStreamIdentity {
     pub is_initiator: bool,
     pub is_exit_node: bool,
     pub shard_key: u32,
+    pub pinned_conn_id: Option<PeerConnId>,
 }
 
 struct RxState {
@@ -93,6 +133,7 @@ struct RxState {
     remote_fin: bool,
     rst_error: Option<L4MuxErrorCode>,
     closed_locally: bool,
+    last_rx_activity: Instant,
     waker: Option<Waker>,
 }
 
@@ -118,9 +159,12 @@ pub(crate) struct L4MuxStreamInner {
     transport: Arc<dyn L4MuxTransport>,
     lifecycle_sink: Arc<dyn L4MuxStreamLifecycleSink>,
     window_update_threshold: u32,
+    half_close_idle_timeout: Duration,
     rx: Mutex<RxState>,
     tx: Mutex<TxState>,
     ctrl_notify: Notify,
+    rst_notify: Notify,
+    lifecycle_closed_notify: Notify,
     lifecycle_notified: AtomicBool,
     rst_emitted: AtomicBool,
     drain_timer: Mutex<Option<AbortOnDropHandle<()>>>,
@@ -135,6 +179,17 @@ impl L4MuxStreamInner {
         if !self.lifecycle_notified.swap(true, Ordering::AcqRel) {
             self.drain_timer.lock().take();
             self.lifecycle_sink.on_stream_closed(self.id, was_reset);
+            self.lifecycle_closed_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) async fn wait_lifecycle_closed(&self) {
+        loop {
+            let notified = self.lifecycle_closed_notify.notified();
+            if self.lifecycle_notified.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -151,17 +206,29 @@ impl L4MuxStreamInner {
             pkt.set_l4_mux_shard_key(Some(self.id.shard_key));
             if self
                 .transport
-                .try_send_l4_mux_packet(self.id.remote_peer_id, self.id.is_exit_node, pkt.clone())
+                .try_send_l4_mux_packet_pinned(
+                    self.id.remote_peer_id,
+                    self.id.pinned_conn_id,
+                    self.id.is_exit_node,
+                    pkt.clone(),
+                )
                 .is_err()
                 && tokio::runtime::Handle::try_current().is_ok()
             {
                 let transport = self.transport.clone();
                 let remote_peer_id = self.id.remote_peer_id;
+                let pinned_conn_id = self.id.pinned_conn_id;
                 let is_exit_node = self.id.is_exit_node;
                 tokio::spawn(async move {
                     let _ = time::timeout(
                         Duration::from_secs(5),
-                        transport.send_l4_mux_packet(remote_peer_id, is_exit_node, true, pkt),
+                        transport.send_l4_mux_packet_pinned(
+                            remote_peer_id,
+                            pinned_conn_id,
+                            is_exit_node,
+                            true,
+                            pkt,
+                        ),
                     )
                     .await;
                 });
@@ -218,6 +285,27 @@ impl L4MuxStreamInner {
                 waker.wake();
             }
         }
+        self.rst_notify.notify_waiters();
+    }
+
+    pub(crate) async fn wait_reset(&self) {
+        loop {
+            let notified = self.rst_notify.notified();
+            if self.rx.lock().rst_error.is_some() || self.tx.lock().rst_error.is_some() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn is_reset_or_closed(&self) -> bool {
+        let rx = self.rx.lock();
+        if rx.rst_error.is_some() || rx.closed_locally {
+            return true;
+        }
+        drop(rx);
+        let tx = self.tx.lock();
+        tx.rst_error.is_some() || tx.tx_closed
     }
 
     pub(crate) fn abort_with_rst(&self, error_code: L4MuxErrorCode) {
@@ -264,6 +352,7 @@ impl L4MuxStreamInner {
             } else {
                 rx.rx_credit_remaining -= payload_len;
                 if !data.payload.is_empty() {
+                    rx.last_rx_activity = Instant::now();
                     rx.queue.push_back(data.payload);
                     if let Some(waker) = rx.waker.take() {
                         waker.wake();
@@ -316,14 +405,38 @@ impl L4MuxStreamInner {
             self.notify_closed_once(false);
             return;
         }
-        // Keep RX open for up to 15s drain.
+        // Keep RX open while the remote peer continues sending data, resetting only after
+        // `half_close_idle_timeout` of complete RX inactivity so half-closed downloads
+        // (e.g. client `shutdown(Write)` followed by a >15s response) complete cleanly.
         let mut timer = self.drain_timer.lock();
         if timer.is_none() && !self.lifecycle_notified.load(Ordering::Acquire) {
+            let idle_timeout = self.half_close_idle_timeout;
+            {
+                let mut rx = self.rx.lock();
+                rx.last_rx_activity = Instant::now();
+            }
             let weak = Arc::downgrade(self);
             let handle = tokio::spawn(async move {
-                time::sleep(L4_MUX_HALF_CLOSE_DRAIN_TIMEOUT).await;
-                if let Some(inner) = weak.upgrade() {
-                    inner.on_half_close_drain_timeout();
+                loop {
+                    let sleep_for = {
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        let rx = inner.rx.lock();
+                        if rx.remote_fin || rx.rst_error.is_some() || rx.closed_locally {
+                            drop(rx);
+                            inner.notify_closed_once(false);
+                            return;
+                        }
+                        let elapsed = Instant::now().saturating_duration_since(rx.last_rx_activity);
+                        if elapsed >= idle_timeout {
+                            drop(rx);
+                            inner.on_half_close_drain_timeout();
+                            return;
+                        }
+                        idle_timeout.saturating_sub(elapsed)
+                    };
+                    time::sleep(sleep_for).await;
                 }
             });
             *timer = Some(AbortOnDropHandle::new(handle));
@@ -382,6 +495,8 @@ pub struct L4MuxStream {
     tx_chan: Option<mpsc::Sender<TxCommand>>,
     _writer_task: AbortOnDropHandle<()>,
     write_state: std::sync::Mutex<WritePollState>,
+    abort_on_drop: Option<Arc<AtomicBool>>,
+    _slot_guard: Option<Box<dyn Send + Sync>>,
 }
 
 impl L4MuxStream {
@@ -413,6 +528,7 @@ impl L4MuxStream {
             transport,
             lifecycle_sink,
             window_update_threshold: config.window_update_threshold,
+            half_close_idle_timeout: config.half_close_idle_timeout,
             rx: Mutex::new(RxState {
                 queue: VecDeque::new(),
                 rx_credit_remaining: config.initial_rx_window,
@@ -421,6 +537,7 @@ impl L4MuxStream {
                 remote_fin: false,
                 rst_error: None,
                 closed_locally: false,
+                last_rx_activity: Instant::now(),
                 waker: None,
             }),
             tx: Mutex::new(TxState {
@@ -430,6 +547,8 @@ impl L4MuxStream {
                 waker: None,
             }),
             ctrl_notify: Notify::new(),
+            rst_notify: Notify::new(),
+            lifecycle_closed_notify: Notify::new(),
             lifecycle_notified: AtomicBool::new(false),
             rst_emitted: AtomicBool::new(false),
             drain_timer: Mutex::new(None),
@@ -451,8 +570,36 @@ impl L4MuxStream {
             tx_chan: Some(tx_chan),
             _writer_task: writer_task,
             write_state: std::sync::Mutex::new(WritePollState::Idle),
+            abort_on_drop: None,
+            _slot_guard: None,
         };
         (stream, handle)
+    }
+
+    pub(crate) fn with_abort_on_drop(mut self, abort_on_drop: Arc<AtomicBool>) -> Self {
+        self.abort_on_drop = Some(abort_on_drop);
+        self
+    }
+
+    pub(crate) fn with_slot_guard(mut self, guard: Box<dyn Send + Sync>) -> Self {
+        self._slot_guard = Some(guard);
+        self
+    }
+
+    pub(crate) fn reset_waiter(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner.wait_reset().await;
+        })
+    }
+
+    pub(crate) fn lifecycle_closed_waiter(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner.wait_lifecycle_closed().await;
+        })
     }
 
     #[allow(dead_code)]
@@ -476,6 +623,13 @@ impl Drop for L4MuxStream {
         self.tx_sender.abort_send();
         self.tx_sender.close();
         self.tx_chan.take();
+        if self
+            .abort_on_drop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            self.inner.abort_with_rst(L4MuxErrorCode::NormalAbort);
+        }
         self.inner.on_stream_dropped();
     }
 }
@@ -493,7 +647,13 @@ async fn send_window_update_reliable(inner: &Arc<L4MuxStreamInner>, delta: u32) 
     pkt.set_l4_mux_shard_key(Some(inner.id.shard_key));
     if let Err(err) = inner
         .transport
-        .send_l4_mux_packet(inner.id.remote_peer_id, inner.id.is_exit_node, true, pkt)
+        .send_l4_mux_packet_pinned(
+            inner.id.remote_peer_id,
+            inner.id.pinned_conn_id,
+            inner.id.is_exit_node,
+            true,
+            pkt,
+        )
         .await
     {
         tracing::debug!(
@@ -531,8 +691,9 @@ async fn run_stream_writer(inner: Arc<L4MuxStreamInner>, mut rx: mpsc::Receiver<
                     TxCommand::Data(pkt) => {
                         if let Err(err) = inner
                             .transport
-                            .send_l4_mux_packet(
+                            .send_l4_mux_packet_pinned(
                                 inner.id.remote_peer_id,
+                                inner.id.pinned_conn_id,
                                 inner.id.is_exit_node,
                                 true,
                                 pkt,
@@ -568,8 +729,9 @@ async fn run_stream_writer(inner: Arc<L4MuxStreamInner>, mut rx: mpsc::Receiver<
                                 pkt.set_l4_mux_shard_key(Some(inner.id.shard_key));
                                 inner
                                     .transport
-                                    .send_l4_mux_packet(
+                                    .send_l4_mux_packet_pinned(
                                         inner.id.remote_peer_id,
+                                        inner.id.pinned_conn_id,
                                         inner.id.is_exit_node,
                                         true,
                                         pkt,
@@ -1123,6 +1285,7 @@ mod tests {
             is_initiator: true,
             is_exit_node: false,
             shard_key: 7,
+            pinned_conn_id: None,
         };
         let (stream, handle) =
             L4MuxStream::new(id, initial_tx_credit, transport, lifecycle.clone());
@@ -1318,6 +1481,7 @@ mod tests {
             is_initiator: true,
             is_exit_node: false,
             shard_key: 3,
+            pinned_conn_id: None,
         };
         let (mut stream, handle) = L4MuxStream::new(id, 0, transport.clone(), lifecycle);
 
@@ -1450,6 +1614,7 @@ mod tests {
             is_initiator: true,
             is_exit_node: false,
             shard_key: 11,
+            pinned_conn_id: None,
         };
         let (stream, _handle) = L4MuxStream::new(id, 65_536, transport.clone(), lifecycle);
 
@@ -1568,6 +1733,7 @@ mod tests {
             is_initiator: true,
             is_exit_node: false,
             shard_key: 9,
+            pinned_conn_id: None,
         };
         let (mut stream, _handle) = L4MuxStream::new(id, 65_536, transport, lifecycle);
 
@@ -1601,5 +1767,96 @@ mod tests {
         ));
 
         Pin::new(&mut stream).flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_l4_mux_half_close_refreshes_idle_timeout_on_active_rx() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let transport = Arc::new(MockTransport { tx });
+        let lifecycle = Arc::new(MockLifecycle::default());
+        let id = L4MuxStreamIdentity {
+            remote_peer_id: 2,
+            initiator_epoch: 9,
+            stream_id: 11,
+            is_initiator: true,
+            is_exit_node: false,
+            shard_key: 3,
+            pinned_conn_id: None,
+        };
+        let cfg = L4MuxStreamConfig {
+            half_close_idle_timeout: Duration::from_millis(120),
+            ..L4MuxStreamConfig::for_tun()
+        };
+        let (mut stream, handle) =
+            L4MuxStream::new_with_config(id, 65_536, transport, lifecycle, cfg);
+
+        // Local half-close (`shutdown(Write)`): remote keeps streaming chunks past 2x the idle timeout.
+        stream.shutdown().await.unwrap();
+        let (_, _, _, fin_pkt) = rx.recv().await.unwrap();
+        assert!(matches!(
+            L4MuxTcpFrame::decode_slice(fin_pkt.payload()).unwrap(),
+            L4MuxTcpFrame::Fin(_)
+        ));
+
+        for chunk_idx in 0..5u8 {
+            time::sleep(Duration::from_millis(60)).await;
+            handle.inner.handle_data(L4MuxData {
+                stream_id: id.stream_id,
+                from_responder: true,
+                window_delta: 0,
+                payload: Bytes::from(vec![chunk_idx; 8]),
+            });
+            let mut buf = [0u8; 8];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, [chunk_idx; 8]);
+        }
+
+        // Complete cleanly with remote FIN after 300ms (> 2.5x 120ms idle timeout).
+        handle.inner.handle_fin();
+        let mut eof = [0u8; 8];
+        assert_eq!(stream.read(&mut eof).await.unwrap(), 0);
+        assert!(
+            rx.try_recv().is_err(),
+            "active half-close must not emit Timeout Rst"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_l4_mux_abort_on_drop_emits_rst_even_after_remote_fin() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let transport = Arc::new(MockTransport { tx });
+        let lifecycle = Arc::new(MockLifecycle::default());
+        let id = L4MuxStreamIdentity {
+            remote_peer_id: 2,
+            initiator_epoch: 15,
+            stream_id: 21,
+            is_initiator: true,
+            is_exit_node: false,
+            shard_key: 5,
+            pinned_conn_id: None,
+        };
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let (stream, handle) = L4MuxStream::new_with_config(
+            id,
+            65_536,
+            transport,
+            lifecycle,
+            L4MuxStreamConfig::for_tun(),
+        );
+        let stream = stream.with_abort_on_drop(abort_flag.clone());
+
+        // Remote closes its send half cleanly (FIN), then local side experiences abnormal reset.
+        handle.inner.handle_fin();
+        abort_flag.store(true, Ordering::Release);
+        drop(stream);
+
+        let (_, _, _, rst_pkt) = time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("abort_on_drop must emit Rst on drop")
+            .expect("transport open");
+        assert!(matches!(
+            L4MuxTcpFrame::decode_slice(rst_pkt.payload()).unwrap(),
+            L4MuxTcpFrame::Rst(rst) if rst.error_code == L4MuxErrorCode::NormalAbort
+        ));
     }
 }

@@ -106,6 +106,7 @@ fn is_data_plane_packet(packet: &ZCPacket) -> bool {
         header.packet_type,
         x if x == PacketType::DataWithKcpSrcModified as u8
         || x == PacketType::DataWithQuicSrcModified as u8
+        || x == PacketType::DataWithL4MuxSrcModified as u8
     );
     if header.packet_type != PacketType::Data as u8 && !is_modified_source {
         return false;
@@ -389,6 +390,7 @@ mod tests {
         for packet_type in [
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
+            PacketType::DataWithL4MuxSrcModified,
         ] {
             let mut packet = ZCPacket::new_with_payload(&payload);
             packet.fill_peer_manager_hdr(7, 7, packet_type as u8);

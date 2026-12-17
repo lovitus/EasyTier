@@ -1,16 +1,16 @@
 use std::time::{Duration, SystemTime};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use anyhow::Context;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use atomic_shim::AtomicU64;
 use dashmap::DashMap;
 use quanta::Instant;
@@ -450,22 +450,177 @@ pub(crate) async fn close_untrusted_credential_peers<F>(
 }
 
 const NIC_DROP_WARN_INTERVAL_MS: u64 = 5_000;
+const NIC_OVERFLOW_DATA_CAP: usize = 256;
+const NIC_OVERFLOW_SYNTHETIC_FIN_CAP: usize = 1_024;
+const NIC_OVERFLOW_SYNTHETIC_RST_CAP: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NicOverflowClass {
+    Ordinary,
+    LocalSyntheticFin,
+    LocalSyntheticRst,
+}
+
+struct QueuedHostNicPacket {
+    packet: HostPacket,
+    class: NicOverflowClass,
+}
+
+struct NicOverflowBuffer {
+    queue: VecDeque<QueuedHostNicPacket>,
+    ordinary_count: usize,
+    fin_count: usize,
+    rst_count: usize,
+    open: bool,
+}
 
 struct NicPacketProcessor {
     nic_channel: HostPacketSender,
     drop_counter: CounterHandle,
     started_at: Instant,
     last_drop_warn_ms: AtomicU64,
+    overflow_buf: Arc<parking_lot::Mutex<NicOverflowBuffer>>,
+    overflow_in_flight: Arc<AtomicUsize>,
+    overflow_notify: Arc<tokio::sync::Notify>,
+    overflow_drainer_started: AtomicBool,
+    overflow_drainer: parking_lot::Mutex<Option<tokio_util::task::AbortOnDropHandle<()>>>,
 }
 
 impl NicPacketProcessor {
+    #[cfg(test)]
     fn new(nic_channel: HostPacketSender, drop_counter: CounterHandle) -> Self {
+        Self::new_with_in_flight(nic_channel, drop_counter, Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn new_with_in_flight(
+        nic_channel: HostPacketSender,
+        drop_counter: CounterHandle,
+        overflow_in_flight: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             nic_channel,
             drop_counter,
             started_at: Instant::now(),
             last_drop_warn_ms: AtomicU64::new(u64::MAX),
+            overflow_buf: Arc::new(parking_lot::Mutex::new(NicOverflowBuffer {
+                queue: VecDeque::new(),
+                ordinary_count: 0,
+                fin_count: 0,
+                rst_count: 0,
+                open: true,
+            })),
+            overflow_in_flight,
+            overflow_notify: Arc::new(tokio::sync::Notify::new()),
+            overflow_drainer_started: AtomicBool::new(false),
+            overflow_drainer: parking_lot::Mutex::new(None),
         }
+    }
+
+    fn ensure_overflow_drainer(&self) -> bool {
+        if self.overflow_drainer_started.load(Ordering::Acquire) {
+            return self.overflow_buf.lock().open;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let mut slot = self.overflow_drainer.lock();
+        if self.overflow_drainer_started.load(Ordering::Acquire) {
+            return self.overflow_buf.lock().open;
+        }
+        if !self.overflow_buf.lock().open {
+            return false;
+        }
+        let nic_channel = self.nic_channel.clone();
+        let drop_counter = self.drop_counter.clone();
+        let buf = self.overflow_buf.clone();
+        let in_flight = self.overflow_in_flight.clone();
+        let notify = self.overflow_notify.clone();
+        let task = tokio_util::task::AbortOnDropHandle::new(handle.spawn(async move {
+            loop {
+                let notified = notify.notified();
+                let next = {
+                    let mut g = buf.lock();
+                    if let Some(item) = g.queue.pop_front() {
+                        match item.class {
+                            NicOverflowClass::Ordinary => {
+                                g.ordinary_count = g.ordinary_count.saturating_sub(1);
+                            }
+                            NicOverflowClass::LocalSyntheticFin => {
+                                g.fin_count = g.fin_count.saturating_sub(1);
+                            }
+                            NicOverflowClass::LocalSyntheticRst => {
+                                g.rst_count = g.rst_count.saturating_sub(1);
+                            }
+                        }
+                        Some(item.packet)
+                    } else if !g.open {
+                        break;
+                    } else {
+                        None
+                    }
+                };
+                if let Some(packet) = next {
+                    if nic_channel.send(packet).await.is_err() {
+                        drop_counter.inc();
+                    }
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                } else {
+                    notified.await;
+                }
+            }
+        }));
+        slot.replace(task);
+        self.overflow_drainer_started.store(true, Ordering::Release);
+        true
+    }
+
+    fn enqueue_overflow(&self, packet: HostPacket, class: NicOverflowClass) -> bool {
+        if !self.ensure_overflow_drainer() {
+            return false;
+        }
+        let admitted = {
+            let mut g = self.overflow_buf.lock();
+            if !g.open {
+                false
+            } else {
+                match class {
+                    NicOverflowClass::LocalSyntheticRst => {
+                        if g.rst_count < NIC_OVERFLOW_SYNTHETIC_RST_CAP {
+                            g.rst_count += 1;
+                            g.queue.push_back(QueuedHostNicPacket { packet, class });
+                            self.overflow_in_flight.fetch_add(1, Ordering::AcqRel);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    NicOverflowClass::LocalSyntheticFin => {
+                        if g.fin_count < NIC_OVERFLOW_SYNTHETIC_FIN_CAP {
+                            g.fin_count += 1;
+                            g.queue.push_back(QueuedHostNicPacket { packet, class });
+                            self.overflow_in_flight.fetch_add(1, Ordering::AcqRel);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    NicOverflowClass::Ordinary => {
+                        if g.ordinary_count < NIC_OVERFLOW_DATA_CAP {
+                            g.ordinary_count += 1;
+                            g.queue.push_back(QueuedHostNicPacket { packet, class });
+                            self.overflow_in_flight.fetch_add(1, Ordering::AcqRel);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+        };
+        if admitted {
+            self.overflow_notify.notify_one();
+        }
+        admitted
     }
 
     fn record_nic_drop(&self, error: &impl std::fmt::Debug) {
@@ -493,6 +648,22 @@ impl NicPacketProcessor {
     }
 }
 
+impl Drop for NicPacketProcessor {
+    fn drop(&mut self) {
+        {
+            let mut g = self.overflow_buf.lock();
+            g.open = false;
+            g.queue.clear();
+            g.ordinary_count = 0;
+            g.fin_count = 0;
+            g.rst_count = 0;
+        }
+        self.overflow_in_flight.store(0, Ordering::Release);
+        self.overflow_notify.notify_waiters();
+        self.overflow_drainer.lock().take();
+    }
+}
+
 #[async_trait::async_trait]
 impl PeerPacketFilter for NicPacketProcessor {
     fn try_process_packet_from_peer_sync(
@@ -512,11 +683,36 @@ impl PeerPacketFilter for NicPacketProcessor {
                 return Ok(PeerPacketFilterResult::Consumed);
             }
             tracing::trace!(?packet, "send packet to nic channel");
-            if let Err(error) = self
-                .nic_channel
-                .try_send(HostPacket::from_core_packet(packet))
-            {
-                self.record_nic_drop(&error);
+            let class = match crate::packet::ip::classify_local_synthetic_tcp_teardown(&packet) {
+                Some(crate::packet::ip::LocalSyntheticTeardownKind::Rst) => {
+                    NicOverflowClass::LocalSyntheticRst
+                }
+                Some(crate::packet::ip::LocalSyntheticTeardownKind::Fin) => {
+                    NicOverflowClass::LocalSyntheticFin
+                }
+                None => NicOverflowClass::Ordinary,
+            };
+            let host_pkt = HostPacket::from_core_packet(packet);
+            if self.overflow_in_flight.load(Ordering::Acquire) > 0 {
+                if !self.enqueue_overflow(host_pkt, class) {
+                    self.record_nic_drop(&"nic overflow queue full");
+                }
+            } else {
+                match self.nic_channel.try_send(host_pkt) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(host_pkt)) => {
+                        if class != NicOverflowClass::Ordinary {
+                            if !self.enqueue_overflow(host_pkt, class) {
+                                self.record_nic_drop(&"nic synthetic teardown reserve full");
+                            }
+                        } else {
+                            self.record_nic_drop(&"Full");
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        self.record_nic_drop(&"Closed");
+                    }
+                }
             }
             Ok(PeerPacketFilterResult::Consumed)
         } else {
@@ -581,6 +777,19 @@ pub(crate) struct NicPipelineEntry {
 
 type PeerPacketPipeline = Arc<ArcSwap<Vec<PeerPipelineEntry>>>;
 type NicPacketPipeline = Arc<ArcSwap<Vec<NicPipelineEntry>>>;
+
+/// Highest-precedence synchronous NIC rewrite hook for Responder L4Mux reverse-TUN-NAT.
+/// Runs before outbound ACL so authorized inbound TUN-originated L4Mux flows can loop
+/// back through the local kernel TCP stack without being blocked by outbound ACL or
+/// recursively intercepted by outbound NIC filters.
+pub(crate) trait ResponderTunNatFilter: Send + Sync {
+    fn try_rewrite_nic_packet(&self, packet: ZCPacket) -> Option<ZCPacket>;
+
+    /// Observes inbound L3 `Data` packets destined for this host so closing
+    /// reverse-NAT entries yield original-tuple ownership to replacement L3
+    /// connections without tearing down synthetic-tuple teardown translation.
+    fn on_inbound_l3_data_packet(&self, _packet: &ZCPacket) {}
+}
 
 impl PeerPipelineEntry {
     fn filter_if_active(&self) -> Option<&Arc<dyn PeerPacketFilter + Send + Sync>> {
@@ -759,14 +968,16 @@ async fn init_packet_process_pipeline(
     peer_packet_process_pipeline: &PeerPacketPipeline,
     nic_channel: HostPacketSender,
     nic_channel_drops: CounterHandle,
+    nic_overflow_in_flight: Arc<AtomicUsize>,
     peer_rpc_tspt_sender: mpsc::Sender<ZCPacket>,
 ) {
     // for tun/tap ip/eth packet.
     append_peer_pipeline(
         peer_packet_process_pipeline,
-        permanent_peer_pipeline_entry(Box::new(NicPacketProcessor::new(
+        permanent_peer_pipeline_entry(Box::new(NicPacketProcessor::new_with_in_flight(
             nic_channel,
             nic_channel_drops,
+            nic_overflow_in_flight,
         ))),
     );
 
@@ -826,6 +1037,7 @@ pub struct PeerManagerCore {
     peer_packet_process_pipeline: PeerPacketPipeline,
     nic_packet_process_pipeline: NicPacketPipeline,
     nic_channel: HostPacketSender,
+    nic_overflow_in_flight: Arc<AtomicUsize>,
     route_algo_inst: RouteAlgoInst,
     foreign_network_client: Arc<ForeignNetworkClient>,
     foreign_network_manager: Arc<ForeignNetworkManager>,
@@ -1218,6 +1430,7 @@ impl PeerManagerCore {
             peer_packet_process_pipeline,
             nic_packet_process_pipeline,
             nic_channel,
+            nic_overflow_in_flight: Arc::new(AtomicUsize::new(0)),
             route_algo_inst,
             foreign_network_client,
             foreign_network_manager,
@@ -1626,6 +1839,11 @@ impl PeerManagerCore {
     }
     pub(crate) fn get_nic_channel(&self) -> HostPacketSender {
         self.nic_channel.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nic_overflow_in_flight(&self) -> usize {
+        self.nic_overflow_in_flight.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool {
@@ -2087,6 +2305,19 @@ impl PeerManagerCore {
             .await
     }
 
+    pub async fn send_msg_for_l4_mux_on_conn(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        conn_id: PeerConnId,
+        is_exit_node: bool,
+        reliable: bool,
+    ) -> Result<(), Error> {
+        self.outbound_packet_router
+            .send_msg_for_l4_mux_on_conn(msg, dst_peer_id, conn_id, is_exit_node, reliable)
+            .await
+    }
+
     pub fn try_send_msg_for_l4_mux(
         &self,
         msg: ZCPacket,
@@ -2097,8 +2328,109 @@ impl PeerManagerCore {
             .try_send_msg_for_l4_mux(msg, dst_peer_id, is_exit_node)
     }
 
+    pub fn try_send_msg_for_l4_mux_on_conn(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        conn_id: PeerConnId,
+        is_exit_node: bool,
+    ) -> Result<(), Error> {
+        self.outbound_packet_router.try_send_msg_for_l4_mux_on_conn(
+            msg,
+            dst_peer_id,
+            conn_id,
+            is_exit_node,
+        )
+    }
+
+    pub(crate) fn set_supports_pre_connect_local_bind(&self, supported: bool) {
+        self.context.set_supports_pre_connect_local_bind(supported);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_responder_tun_nat_filter(
+        &self,
+        filter: Option<Arc<dyn ResponderTunNatFilter>>,
+    ) {
+        self.outbound_packet_router
+            .set_responder_tun_nat_filter(filter);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_nic_packet_process_pipeline_for_test(
+        &self,
+        data: ZCPacket,
+    ) -> Option<ZCPacket> {
+        self.outbound_packet_router
+            .run_nic_packet_process_pipeline(data)
+            .await
+    }
+
     pub fn peer_has_reliable_direct_conn(&self, peer_id: PeerId) -> bool {
         self.peers.peer_has_reliable_direct_conn(peer_id)
+    }
+
+    pub fn peer_has_open_conn(&self, peer_id: PeerId, conn_id: PeerConnId) -> bool {
+        peer_id != self.my_peer_id
+            && self
+                .peers
+                .get_peer_by_id(peer_id)
+                .is_some_and(|peer| peer.has_open_conn(conn_id))
+    }
+
+    pub fn verify_tun_origin_ingress_conn(&self, peer_id: PeerId, conn_id: PeerConnId) -> bool {
+        peer_id != self.my_peer_id
+            && self
+                .peers
+                .get_peer_by_id(peer_id)
+                .is_some_and(|peer| peer.verify_tun_origin_ingress_conn(conn_id))
+    }
+
+    pub fn active_tun_l4_mux_eligibility(&self, peer_id: PeerId) -> Option<PeerConnId> {
+        if peer_id == self.my_peer_id {
+            return None;
+        }
+        self.peers
+            .get_peer_by_id(peer_id)
+            .and_then(|peer| peer.active_tun_l4_mux_eligibility())
+    }
+
+    pub fn has_known_peer_ipv4(&self, ipv4: Ipv4Addr) -> bool {
+        if self.local_ipv4().is_some_and(|inet| inet.address() == ipv4) {
+            return true;
+        }
+        self.route.supports_sync_ip_lookup()
+            && self.route.get_exact_peer_id_by_ipv4_sync(&ipv4).is_some()
+    }
+
+    pub fn lookup_direct_peer_id_by_ipv4(&self, ipv4: Ipv4Addr) -> Option<PeerId> {
+        if self.route.supports_sync_ip_lookup() {
+            self.route.get_exact_peer_id_by_ipv4_sync(&ipv4)
+        } else {
+            None
+        }
+    }
+
+    pub async fn verify_peer_owns_ipv4(&self, peer_id: PeerId, ipv4: Ipv4Addr) -> bool {
+        if peer_id == self.my_peer_id {
+            return false;
+        }
+        if self.route.supports_sync_ip_lookup() {
+            return self.route.get_exact_peer_id_by_ipv4_sync(&ipv4) == Some(peer_id);
+        }
+        self.route
+            .get_peer_info(peer_id)
+            .await
+            .and_then(|info| info.ipv4_addr)
+            .is_some_and(|addr| Ipv4Addr::from(addr.addr) == ipv4)
+    }
+
+    pub fn is_no_tun(&self) -> bool {
+        self.context.no_tun()
+    }
+
+    pub fn is_force_smoltcp(&self) -> bool {
+        self.context.force_smoltcp()
     }
 
     pub async fn peer_supports_l4_mux(&self, peer_id: PeerId) -> bool {
@@ -2273,6 +2605,7 @@ impl PeerManagerCore {
             self.counters.self_tx_bytes.clone(),
             self.counters.compress_tx_bytes_before.clone(),
             self.counters.compress_tx_bytes_after.clone(),
+            self.outbound_packet_router.responder_tun_nat_filter(),
         );
 
         self.tasks.lock().await.spawn(router.run());
@@ -2293,6 +2626,7 @@ impl PeerManagerCore {
             &self.peer_packet_process_pipeline,
             self.nic_channel.clone(),
             nic_channel_drops,
+            self.nic_overflow_in_flight.clone(),
             self.peer_rpc_tspt.packet_sender(),
         )
         .await;
@@ -2993,6 +3327,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     foreign_network_client: Arc<ForeignNetworkClient>,
     relay_peer_map: Arc<RelayPeerMap>,
     nic_packet_process_pipeline: NicPacketPipeline,
+    responder_tun_nat_filter: Arc<ArcSwapOption<Arc<dyn ResponderTunNatFilter>>>,
     encryptor: Arc<dyn Encryptor>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
@@ -3039,6 +3374,7 @@ impl PeerOutboundPacketRouter {
             foreign_network_client,
             relay_peer_map,
             nic_packet_process_pipeline,
+            responder_tun_nat_filter: Arc::new(ArcSwapOption::empty()),
             encryptor,
             data_compress_algo,
             exit_nodes,
@@ -3083,19 +3419,68 @@ impl PeerOutboundPacketRouter {
         );
     }
 
+    #[allow(dead_code)]
+    fn set_responder_tun_nat_filter(&self, filter: Option<Arc<dyn ResponderTunNatFilter>>) {
+        self.responder_tun_nat_filter.store(filter.map(Arc::new));
+    }
+
+    fn responder_tun_nat_filter(&self) -> Arc<ArcSwapOption<Arc<dyn ResponderTunNatFilter>>> {
+        self.responder_tun_nat_filter.clone()
+    }
+
     async fn run_nic_packet_process_pipeline(&self, mut data: ZCPacket) -> Option<ZCPacket> {
-        // Enforce ACL for outbound (NIC-originated) packets. If ACL denies, stop processing.
-        if !self.acl_filter.process_packet_with_acl(
-            &data,
-            false,
-            None,
-            |_| false,
-            self.route.as_ref(),
-        ) {
+        // 1. Highest precedence: Responder L4Mux reverse-TUN-NAT rewrite for authorized
+        //    inbound TUN-originated flows (runs before outbound ACL and outbound NIC filters).
+        if let Some(filter) = self.responder_tun_nat_filter.load_full() {
+            data = filter.try_rewrite_nic_packet(data)?;
+        }
+
+        // 2. Restore established local synthetic proxy listener replies (e.g. L4MuxSrc /
+        //    KcpProxySrc / QuicProxySrc / TcpProxy) back to their authorized original tuple
+        //    BEFORE ACL evaluation so strict policies inspect real remote/client endpoints.
+        let pipelines = self.nic_packet_process_pipeline.load_full();
+        let mut synthetic_reply_restored = false;
+        for pipeline in pipelines.iter().rev() {
+            if let Some(filter) = pipeline.filter_if_active()
+                && filter.try_restore_synthetic_listener_reply_pre_acl(&mut data)
+            {
+                synthetic_reply_restored = true;
+                break;
+            }
+        }
+
+        // 3. Enforce ACL for NIC-originated packets. Local synthetic initiator replies looping
+        //    back to `my_peer_id` (`no_proxy && to_peer_id == my_peer_id`) are inbound replies
+        //    to an already-authorized outbound connection, so evaluate inbound ACL.
+        let is_local_synthetic_inbound = synthetic_reply_restored
+            && data
+                .peer_manager_header()
+                .is_some_and(|hdr| hdr.is_no_proxy() && hdr.to_peer_id.get() == self.my_peer_id);
+        let acl_allowed = if is_local_synthetic_inbound {
+            self.acl_filter.process_packet_with_acl(
+                &data,
+                true,
+                self.context.ipv4().map(|x| x.address()),
+                |dst| self.context.is_ip_local_ipv6(&dst),
+                self.route.as_ref(),
+            )
+        } else {
+            self.acl_filter.process_packet_with_acl(
+                &data,
+                false,
+                None,
+                |_| false,
+                self.route.as_ref(),
+            )
+        };
+        if !acl_allowed {
             return None;
         }
 
-        let pipelines = self.nic_packet_process_pipeline.load_full();
+        if synthetic_reply_restored {
+            return Some(data);
+        }
+
         for pipeline in pipelines.iter().rev() {
             if let Some(filter) = pipeline.filter_if_active() {
                 data = filter.try_process_packet_from_nic(data).await?;
@@ -3280,6 +3665,96 @@ impl PeerOutboundPacketRouter {
             self.counters.self_tx_packets.inc();
         }
         result
+    }
+
+    pub async fn send_msg_for_l4_mux_on_conn(
+        &self,
+        mut msg: ZCPacket,
+        dst_peer_id: PeerId,
+        conn_id: PeerConnId,
+        is_exit_node: bool,
+        reliable: bool,
+    ) -> Result<(), Error> {
+        const L4MUX_RELIABLE_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+        let packet_policy = self.context.packet_policy();
+        self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
+        self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+
+        if let Some(hdr) = msg.mut_peer_manager_header() {
+            hdr.from_peer_id.set(self.my_peer_id);
+            hdr.to_peer_id.set(dst_peer_id);
+            hdr.set_latency_first(packet_policy.latency_first)
+                .set_exit_node(is_exit_node);
+        }
+        populate_l4_mux_metadata(&mut msg, self.my_peer_id, dst_peer_id);
+
+        self.counters
+            .compress_tx_bytes_before
+            .add(msg.buf_len() as u64);
+
+        let compressor = DefaultCompressor {};
+        compressor
+            .compress_sync(&mut msg, self.data_compress_algo)
+            .with_context(|| "compress failed")?;
+
+        let deferred_encryptor = (!self.is_secure_mode_enabled).then_some(self.encryptor.as_ref());
+
+        self.counters
+            .compress_tx_bytes_after
+            .add(msg.buf_len() as u64);
+
+        let msg_len = msg.buf_len() as u64;
+        let packet_type = msg.peer_manager_header().map_or(0, |hdr| hdr.packet_type);
+        let Some(peer) = self.peers.get_peer_by_id(dst_peer_id) else {
+            return Err(Error::PeerNoConnectionError(dst_peer_id));
+        };
+        let result = peer
+            .try_send_msg_on_conn(
+                conn_id,
+                msg,
+                deferred_encryptor,
+                reliable.then_some(L4MUX_RELIABLE_SEND_TIMEOUT),
+            )
+            .await;
+        if result.is_ok() {
+            self.traffic_metrics
+                .record_tx(dst_peer_id, packet_type, msg_len)
+                .await;
+            self.counters.self_tx_bytes.add(msg_len);
+            self.counters.self_tx_packets.inc();
+        }
+        result
+    }
+
+    pub fn try_send_msg_for_l4_mux_on_conn(
+        &self,
+        mut msg: ZCPacket,
+        dst_peer_id: PeerId,
+        conn_id: PeerConnId,
+        is_exit_node: bool,
+    ) -> Result<(), Error> {
+        let packet_policy = self.context.packet_policy();
+        self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
+        self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+
+        if let Some(hdr) = msg.mut_peer_manager_header() {
+            hdr.from_peer_id.set(self.my_peer_id);
+            hdr.to_peer_id.set(dst_peer_id);
+            hdr.set_latency_first(packet_policy.latency_first)
+                .set_exit_node(is_exit_node);
+        }
+        populate_l4_mux_metadata(&mut msg, self.my_peer_id, dst_peer_id);
+
+        let deferred_encryptor = (!self.is_secure_mode_enabled).then_some(self.encryptor.as_ref());
+        let msg_len = msg.buf_len() as u64;
+        let Some(peer) = self.peers.get_peer_by_id(dst_peer_id) else {
+            return Err(Error::PeerNoConnectionError(dst_peer_id));
+        };
+        peer.try_send_msg_nonblocking_on_conn(conn_id, msg, deferred_encryptor)?;
+        self.counters.self_tx_bytes.add(msg_len);
+        self.counters.self_tx_packets.inc();
+        Ok(())
     }
 
     pub fn try_send_msg_for_l4_mux(
@@ -3676,6 +4151,7 @@ pub(crate) struct PeerPacketRouter {
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
+    responder_tun_nat_filter: Arc<ArcSwapOption<Arc<dyn ResponderTunNatFilter>>>,
     counters: PeerPacketRouterCounters,
 }
 
@@ -3703,6 +4179,7 @@ impl PeerPacketRouter {
         self_tx_bytes: CounterHandle,
         compress_tx_bytes_before: CounterHandle,
         compress_tx_bytes_after: CounterHandle,
+        responder_tun_nat_filter: Arc<ArcSwapOption<Arc<dyn ResponderTunNatFilter>>>,
     ) -> Self {
         let label_set = LabelSet::new().with_label_type(LabelType::NetworkName(network_name));
         Self {
@@ -3722,6 +4199,7 @@ impl PeerPacketRouter {
             is_credential_node,
             traffic_metrics,
             stats_mgr: stats_mgr.clone(),
+            responder_tun_nat_filter,
             counters: PeerPacketRouterCounters {
                 self_tx_packets,
                 self_tx_bytes,
@@ -3805,6 +4283,9 @@ impl PeerPacketRouter {
             ingress,
             destination_is_attached,
         );
+        if !matches!(ingress, PeerPacketIngress::Local) {
+            ret.for_each_packet_mut(|packet| packet.set_local_synthetic_reply(false));
+        }
         let Some(hdr) = ret.mut_peer_manager_header() else {
             tracing::warn!(?ret, "invalid packet, skip");
             return;
@@ -3815,6 +4296,24 @@ impl PeerPacketRouter {
         let to_peer_id = hdr.to_peer_id.get();
         let packet_type = hdr.packet_type;
         let is_encrypted = hdr.is_encrypted();
+        if matches!(
+            packet_type,
+            x if x == PacketType::DataWithKcpSrcModified as u8
+                || x == PacketType::DataWithQuicSrcModified as u8
+                || x == PacketType::DataWithL4MuxSrcModified as u8
+        ) && (!matches!(ingress, PeerPacketIngress::Local)
+            || from_peer_id != self.my_peer_id
+            || to_peer_id != self.my_peer_id)
+        {
+            tracing::warn!(
+                packet_type,
+                ?from_peer_id,
+                ?to_peer_id,
+                ?ingress,
+                "dropping internal modified-source packet from non-local provenance"
+            );
+            return;
+        }
         if to_peer_id != self.my_peer_id {
             if drop_relay_data {
                 let ingress_connection = ingress.peer_connection();
@@ -3870,6 +4369,15 @@ impl PeerPacketRouter {
                     || packet_type == PacketType::L4MuxTcp as u8
                     || packet_type == PacketType::L4MuxUdp as u8
                 {
+                    if packet_type == PacketType::Data as u8
+                        && !ret
+                            .peer_manager_header()
+                            .is_some_and(|hdr| hdr.is_no_proxy())
+                        && let Some(filter) = self.responder_tun_nat_filter.load_full()
+                    {
+                        filter.on_inbound_l3_data_packet(&ret);
+                    }
+
                     if packet_type == PacketType::L4MuxTcp as u8
                         && !is_encrypted
                         && ret.payload().get(1).copied() == Some(0x03)
@@ -4042,6 +4550,23 @@ impl PeerPacketRouter {
             self.route.as_ref(),
         ) {
             return;
+        }
+
+        if packet_type == PacketType::Data as u8
+            && !ret
+                .peer_manager_header()
+                .is_some_and(|hdr| hdr.is_no_proxy())
+            && let Some(filter) = self.responder_tun_nat_filter.load_full()
+        {
+            filter.on_inbound_l3_data_packet(&ret);
+        }
+
+        if packet_type == PacketType::L4MuxTcp as u8
+            && let PeerPacketIngress::Peer {
+                peer_id, conn_id, ..
+            } = ingress
+        {
+            ret.set_ingress_peer_conn(Some((peer_id, conn_id)));
         }
 
         tracing::trace!(?ret, "try_process_packet_from_peer");
@@ -5787,6 +6312,7 @@ mod tests {
             PacketType::QuicDst,
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
+            PacketType::DataWithL4MuxSrcModified,
             PacketType::ForeignNetworkPacket,
         ] {
             assert!(is_relay_data_packet(packet_type as u8));

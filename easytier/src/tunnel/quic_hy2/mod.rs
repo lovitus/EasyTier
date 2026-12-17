@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
     time::{Duration, Instant},
@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::Context as _;
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{BufMut, Bytes, BytesMut};
 use easytier_core::{
     connectivity::protocol::raw::TunnelDialer,
     packet::{FlowKey, PEER_MANAGER_HEADER_SIZE, PacketType, ZCPacket, ZCPacketType},
@@ -54,8 +54,8 @@ use crate::{
 use self::{
     brutal::{
         BrutalActivityPool, BrutalSharedState, QuicHy2Profile, SEND_WINDOW_BOUNDS,
-        build_endpoint_config, build_hy2_transport_config, mbps_to_bytes_per_sec,
-        resolve_mbps_param,
+        build_endpoint_config, build_hy2_transport_config, build_hy2_transport_config_tagged,
+        mbps_to_bytes_per_sec, resolve_mbps_param,
     },
     stealth_udp::{
         BoundStealthUdpOptions, StealthMode, bind_quinn_stealth_socket, derive_salamander_psk,
@@ -73,10 +73,21 @@ pub const QUIC_HY2_PORT_OFFSET: u16 = 4;
 pub const QUIC_HY2_DEFAULT_PORT: u16 = 11010 + QUIC_HY2_PORT_OFFSET;
 pub const QUIC_HY2_MAX_FRAME_SIZE: usize = 65_536;
 pub const ET_DATA_STREAM_MAGIC: u8 = 0x54;
+pub const ET_L4MUX_STREAM_MAGIC: u8 = 0x4d;
 pub const HYBRID_TCP_SHARD_COUNT: usize = 8;
 const QUIC_HY2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIC_HY2_MAX_CONCURRENT_HANDSHAKES: usize = 64;
 const HYBRID_SHARD_MAX_OPENING_QUEUE: usize = 64;
+
+const HY2_DGRAM_FRAG_HEADER_LEN: usize = 16;
+const HY2_DGRAM_FRAG_MAGIC_TYPE: u8 = 0x7f;
+const HY2_DGRAM_FRAG_SUBMAGIC: u8 = 0xa5;
+const HY2_DGRAM_MAX_FRAGS: usize = 64;
+const HY2_DGRAM_MAX_TOTAL_LEN: usize = QUIC_HY2_MAX_FRAME_SIZE + 64;
+const HY2_DGRAM_MIN_CHUNK_CAP: usize = 64;
+const HY2_DGRAM_REASM_MAX_SLOTS: usize = 64;
+const HY2_DGRAM_REASM_MAX_BYTES: usize = 256 * 1024;
+const HY2_DGRAM_REASM_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct QuicHy2Options {
@@ -230,6 +241,12 @@ enum HybridShard {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HybridShardTarget {
+    L4Mux(usize),
+    L3Hybrid(usize),
+}
+
 #[inline]
 fn hybrid_shard_index(flow_key: &FlowKey) -> usize {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -237,17 +254,15 @@ fn hybrid_shard_index(flow_key: &FlowKey) -> usize {
     (hasher.finish() as usize) % HYBRID_TCP_SHARD_COUNT
 }
 
-fn open_hybrid_shard(conn: &Connection, first_pkt: ZCPacket) -> HybridShard {
+fn open_hybrid_shard(conn: &Connection, first_pkt: ZCPacket, magic: u8) -> HybridShard {
     let conn = conn.clone();
     let fut: OpenShardFut = Box::pin(async move {
         let mut send = conn.open_uni().await.map_err(|err| {
             anyhow::Error::new(err).context("quic-hy2 hybrid-stream open_uni failed")
         })?;
-        send.write_all(&[ET_DATA_STREAM_MAGIC])
-            .await
-            .map_err(|err| {
-                anyhow::Error::new(err).context("quic-hy2 hybrid-stream magic write failed")
-            })?;
+        send.write_all(&[magic]).await.map_err(|err| {
+            anyhow::Error::new(err).context("quic-hy2 hybrid-stream magic write failed")
+        })?;
         Ok(send)
     });
     let mut pending = VecDeque::with_capacity(4);
@@ -259,6 +274,7 @@ fn poll_opening_shard(
     shard: &mut HybridShard,
     conn: &Connection,
     guard: &Arc<QuicHy2ConnGuard>,
+    fail_on_error: bool,
     cx: &mut Context<'_>,
 ) -> Poll<Result<(), TunnelError>> {
     let res = {
@@ -280,7 +296,10 @@ fn poll_opening_shard(
                 FramedWriter::new_with_associate_data(send, Some(Box::new(guard.clone())));
             for pkt in pending.drain(..) {
                 if let Err(err) = Pin::new(&mut writer).start_send(pkt) {
-                    if conn.close_reason().is_some() {
+                    if conn.close_reason().is_some() || fail_on_error {
+                        if conn.close_reason().is_none() {
+                            conn.close(1u32.into(), b"l4mux shard write error");
+                        }
                         return Poll::Ready(Err(err));
                     }
                     tracing::debug!(
@@ -294,7 +313,10 @@ fn poll_opening_shard(
             Poll::Ready(Ok(()))
         }
         Err(err) => {
-            if conn.close_reason().is_some() {
+            if conn.close_reason().is_some() || fail_on_error {
+                if conn.close_reason().is_none() {
+                    conn.close(1u32.into(), b"l4mux shard open error");
+                }
                 Poll::Ready(Err(err))
             } else {
                 tracing::debug!(
@@ -310,52 +332,425 @@ fn poll_opening_shard(
 type PendingDgramFut = Pin<Box<dyn Future<Output = Result<(), quinn::SendDatagramError>> + Send>>;
 
 #[inline]
+fn is_l4_mux_tcp_pkt(pkt: &ZCPacket) -> bool {
+    pkt.peer_manager_header()
+        .is_some_and(|hdr| hdr.packet_type == PacketType::L4MuxTcp as u8)
+}
+
+#[inline]
+fn is_fragmentable_datagram_pkt(pkt: &ZCPacket) -> bool {
+    pkt.peer_manager_header().is_some_and(|hdr| {
+        hdr.packet_type == PacketType::Data as u8 || hdr.packet_type == PacketType::L4MuxUdp as u8
+    })
+}
+
+#[inline]
+fn should_route_on_hybrid_shard(
+    profile: QuicHy2Profile,
+    pkt: &ZCPacket,
+) -> Option<HybridShardTarget> {
+    let hdr = pkt.peer_manager_header()?;
+    if hdr.packet_type == PacketType::L4MuxTcp as u8 {
+        let shard_key = pkt.l4_mux_shard_key()?;
+        return Some(HybridShardTarget::L4Mux(
+            (shard_key as usize) % HYBRID_TCP_SHARD_COUNT,
+        ));
+    }
+    if profile.is_hybrid_stream()
+        && hdr.packet_type == PacketType::Data as u8
+        && let Some(flow_key) = pkt.flow_key()
+        && flow_key.protocol == 6
+    {
+        return Some(HybridShardTarget::L3Hybrid(hybrid_shard_index(&flow_key)));
+    }
+    None
+}
+
+#[inline]
+fn can_fragment_dgram_len(dummy_len: usize, max_dgram: usize) -> bool {
+    if dummy_len <= max_dgram || dummy_len > HY2_DGRAM_MAX_TOTAL_LEN {
+        return false;
+    }
+    let Some(chunk_cap) = max_dgram.checked_sub(HY2_DGRAM_FRAG_HEADER_LEN) else {
+        return false;
+    };
+    if chunk_cap < HY2_DGRAM_MIN_CHUNK_CAP {
+        return false;
+    }
+    let frag_count = dummy_len.div_ceil(chunk_cap);
+    (2..=HY2_DGRAM_MAX_FRAGS).contains(&frag_count)
+}
+
+fn fragment_datagram_bytes(
+    raw: &Bytes,
+    max_dgram: usize,
+    pkt_id_alloc: &AtomicU32,
+) -> Option<VecDeque<Bytes>> {
+    let total_len = raw.len();
+    if !can_fragment_dgram_len(total_len, max_dgram) {
+        return None;
+    }
+    let total_len_u32 = u32::try_from(total_len).ok()?;
+    let chunk_cap = max_dgram.checked_sub(HY2_DGRAM_FRAG_HEADER_LEN)?;
+    let frag_count = total_len.div_ceil(chunk_cap);
+    let frag_count_u8 = u8::try_from(frag_count).ok()?;
+    let pkt_id = pkt_id_alloc.fetch_add(1, Ordering::Relaxed);
+
+    let mut out = VecDeque::with_capacity(frag_count);
+    let mut offset = 0usize;
+    for frag_idx in 0..frag_count {
+        let end = (offset + chunk_cap).min(total_len);
+        let chunk = &raw[offset..end];
+        let offset_u32 = u32::try_from(offset).ok()?;
+        let mut frag = BytesMut::with_capacity(HY2_DGRAM_FRAG_HEADER_LEN + chunk.len());
+        // Keep magic/submagic at byte offsets [8..10] matching PeerManagerHeader.packet_type
+        // so fragmented datagrams can never collide with unfragmented DummyTunnel packets.
+        frag.put_u32(pkt_id);
+        frag.put_u32(total_len_u32);
+        frag.put_u8(HY2_DGRAM_FRAG_MAGIC_TYPE);
+        frag.put_u8(HY2_DGRAM_FRAG_SUBMAGIC);
+        frag.put_u8(frag_idx as u8);
+        frag.put_u8(frag_count_u8);
+        frag.put_u32(offset_u32);
+        frag.put_slice(chunk);
+        out.push_back(frag.freeze());
+        offset = end;
+    }
+    Some(out)
+}
+
+#[derive(Default)]
+struct PendingDgramQueue {
+    pending_fut: Option<PendingDgramFut>,
+    queued_frags: VecDeque<Bytes>,
+}
+
+impl PendingDgramQueue {
+    fn clear(&mut self) {
+        self.pending_fut = None;
+        self.queued_frags.clear();
+    }
+
+    fn poll_ready(
+        &mut self,
+        conn: &Connection,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), TunnelError>> {
+        loop {
+            if let Some(fut) = self.pending_fut.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(res) => {
+                        self.pending_fut = None;
+                        match res {
+                            Ok(())
+                            | Err(
+                                quinn::SendDatagramError::Disabled
+                                | quinn::SendDatagramError::UnsupportedByPeer
+                                | quinn::SendDatagramError::TooLarge,
+                            ) => {}
+                            Err(quinn::SendDatagramError::ConnectionLost(err)) => {
+                                self.queued_frags.clear();
+                                return Poll::Ready(Err(anyhow::Error::new(err)
+                                    .context("quic-hy2 datagram send lost connection")
+                                    .into()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(next) = self.queued_frags.pop_front() else {
+                return Poll::Ready(Ok(()));
+            };
+            if conn.datagram_send_buffer_space() >= next.len() {
+                match conn.send_datagram(next) {
+                    Ok(())
+                    | Err(
+                        quinn::SendDatagramError::Disabled
+                        | quinn::SendDatagramError::UnsupportedByPeer
+                        | quinn::SendDatagramError::TooLarge,
+                    ) => continue,
+                    Err(quinn::SendDatagramError::ConnectionLost(err)) => {
+                        self.queued_frags.clear();
+                        return Poll::Ready(Err(anyhow::Error::new(err)
+                            .context("quic-hy2 datagram send lost connection")
+                            .into()));
+                    }
+                }
+            } else {
+                let conn_clone = conn.clone();
+                self.pending_fut = Some(Box::pin(async move {
+                    conn_clone.send_datagram_wait(next).await
+                }));
+            }
+        }
+    }
+
+    fn send_or_enqueue_one(
+        &mut self,
+        conn: &Connection,
+        dgram: Bytes,
+        on_nonfatal_drop: impl FnOnce(usize),
+    ) -> Result<(), TunnelError> {
+        let len = dgram.len();
+        if self.pending_fut.is_none()
+            && self.queued_frags.is_empty()
+            && conn.datagram_send_buffer_space() >= len
+        {
+            match conn.send_datagram(dgram) {
+                Ok(()) => Ok(()),
+                Err(
+                    quinn::SendDatagramError::TooLarge
+                    | quinn::SendDatagramError::UnsupportedByPeer
+                    | quinn::SendDatagramError::Disabled,
+                ) => {
+                    on_nonfatal_drop(len);
+                    Ok(())
+                }
+                Err(quinn::SendDatagramError::ConnectionLost(err)) => Err(anyhow::Error::new(err)
+                    .context("quic-hy2 datagram send lost connection")
+                    .into()),
+            }
+        } else if self.pending_fut.is_none() && self.queued_frags.is_empty() {
+            let conn_clone = conn.clone();
+            self.pending_fut = Some(Box::pin(async move {
+                conn_clone.send_datagram_wait(dgram).await
+            }));
+            Ok(())
+        } else {
+            self.queued_frags.push_back(dgram);
+            Ok(())
+        }
+    }
+
+    fn send_or_enqueue_batch(
+        &mut self,
+        conn: &Connection,
+        mut batch: VecDeque<Bytes>,
+        mut on_nonfatal_drop: impl FnMut(usize),
+    ) -> Result<(), TunnelError> {
+        while let Some(frag) = batch.pop_front() {
+            let len = frag.len();
+            if self.pending_fut.is_none()
+                && self.queued_frags.is_empty()
+                && conn.datagram_send_buffer_space() >= len
+            {
+                match conn.send_datagram(frag) {
+                    Ok(()) => {}
+                    Err(
+                        quinn::SendDatagramError::TooLarge
+                        | quinn::SendDatagramError::UnsupportedByPeer
+                        | quinn::SendDatagramError::Disabled,
+                    ) => {
+                        on_nonfatal_drop(len);
+                        // Abort remaining fragments of a dropped packet cleanly.
+                        break;
+                    }
+                    Err(quinn::SendDatagramError::ConnectionLost(err)) => {
+                        return Err(anyhow::Error::new(err)
+                            .context("quic-hy2 datagram fragment send lost connection")
+                            .into());
+                    }
+                }
+            } else if self.pending_fut.is_none() && self.queued_frags.is_empty() {
+                let conn_clone = conn.clone();
+                self.pending_fut = Some(Box::pin(async move {
+                    conn_clone.send_datagram_wait(frag).await
+                }));
+                self.queued_frags.extend(batch);
+                break;
+            } else {
+                self.queued_frags.push_back(frag);
+                self.queued_frags.extend(batch);
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ReasmEntry {
+    pkt_id: u32,
+    total_len: usize,
+    frag_count: u8,
+    received_mask: u64,
+    received_bytes: usize,
+    first_seen: Instant,
+    ranges: [(u32, u32); HY2_DGRAM_MAX_FRAGS],
+    buf: BytesMut,
+}
+
+#[derive(Default)]
+struct Hy2DatagramReassembler {
+    entries: VecDeque<ReasmEntry>,
+    buffered_bytes: usize,
+}
+
+impl Hy2DatagramReassembler {
+    #[inline]
+    fn is_fragment_datagram(dgram: &[u8]) -> bool {
+        dgram.len() > HY2_DGRAM_FRAG_HEADER_LEN
+            && dgram[8] == HY2_DGRAM_FRAG_MAGIC_TYPE
+            && dgram[9] == HY2_DGRAM_FRAG_SUBMAGIC
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        let mut idx = 0usize;
+        while idx < self.entries.len() {
+            if now.saturating_duration_since(self.entries[idx].first_seen) >= HY2_DGRAM_REASM_TTL {
+                if let Some(removed) = self.entries.remove(idx) {
+                    self.buffered_bytes = self.buffered_bytes.saturating_sub(removed.total_len);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn push_fragment(&mut self, dgram: &Bytes, now: Instant) -> Option<ZCPacket> {
+        self.evict_expired(now);
+        if !Self::is_fragment_datagram(dgram) {
+            return None;
+        }
+        let pkt_id = u32::from_be_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
+        let total_len = u32::from_be_bytes([dgram[4], dgram[5], dgram[6], dgram[7]]) as usize;
+        let frag_idx = dgram[10];
+        let frag_count = dgram[11];
+        let frag_offset = u32::from_be_bytes([dgram[12], dgram[13], dgram[14], dgram[15]]) as usize;
+        let payload = &dgram[HY2_DGRAM_FRAG_HEADER_LEN..];
+        let frag_len = payload.len();
+
+        if frag_len == 0
+            || !(2..=HY2_DGRAM_MAX_FRAGS as u8).contains(&frag_count)
+            || frag_idx >= frag_count
+            || !(PEER_MANAGER_HEADER_SIZE..=HY2_DGRAM_MAX_TOTAL_LEN).contains(&total_len)
+        {
+            return None;
+        }
+        let frag_end = frag_offset.checked_add(frag_len)?;
+        if frag_end > total_len {
+            return None;
+        }
+        if frag_idx == 0 && frag_offset != 0 {
+            return None;
+        }
+        if frag_idx + 1 == frag_count && frag_end != total_len {
+            return None;
+        }
+
+        let pos = if let Some(pos) = self.entries.iter().position(|e| e.pkt_id == pkt_id) {
+            let entry = &self.entries[pos];
+            if entry.total_len != total_len || entry.frag_count != frag_count {
+                return None;
+            }
+            pos
+        } else {
+            while self.entries.len() >= HY2_DGRAM_REASM_MAX_SLOTS
+                || self.buffered_bytes.saturating_add(total_len) > HY2_DGRAM_REASM_MAX_BYTES
+            {
+                let Some(evicted) = self.entries.pop_front() else {
+                    break;
+                };
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(evicted.total_len);
+            }
+            if total_len > HY2_DGRAM_REASM_MAX_BYTES {
+                return None;
+            }
+            self.entries.push_back(ReasmEntry {
+                pkt_id,
+                total_len,
+                frag_count,
+                received_mask: 0,
+                received_bytes: 0,
+                first_seen: now,
+                ranges: [(0, 0); HY2_DGRAM_MAX_FRAGS],
+                buf: BytesMut::zeroed(total_len),
+            });
+            self.buffered_bytes = self.buffered_bytes.saturating_add(total_len);
+            self.entries.len() - 1
+        };
+
+        let bit = 1u64 << frag_idx;
+        let start_u32 = u32::try_from(frag_offset).ok()?;
+        let end_u32 = u32::try_from(frag_end).ok()?;
+        let complete = {
+            let entry = &mut self.entries[pos];
+            if (entry.received_mask & bit) != 0 {
+                return None;
+            }
+            if entry.received_bytes.saturating_add(frag_len) > entry.total_len {
+                return None;
+            }
+            for prev_idx in 0..usize::from(entry.frag_count) {
+                if (entry.received_mask & (1u64 << prev_idx)) != 0 {
+                    let (ps, pe) = entry.ranges[prev_idx];
+                    if !(end_u32 <= ps || start_u32 >= pe) {
+                        return None;
+                    }
+                }
+            }
+            entry.buf[frag_offset..frag_end].copy_from_slice(payload);
+            entry.ranges[usize::from(frag_idx)] = (start_u32, end_u32);
+            entry.received_mask |= bit;
+            entry.received_bytes += frag_len;
+
+            let full_mask = if entry.frag_count == 64 {
+                u64::MAX
+            } else {
+                (1u64 << entry.frag_count) - 1
+            };
+            entry.received_mask == full_mask && entry.received_bytes == entry.total_len
+        };
+
+        if complete {
+            let entry = self.entries.remove(pos)?;
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(entry.total_len);
+            if entry.buf.len() < PEER_MANAGER_HEADER_SIZE
+                || entry.buf[8] == HY2_DGRAM_FRAG_MAGIC_TYPE
+            {
+                return None;
+            }
+            let reconstructed_type = entry.buf[8];
+            if reconstructed_type != PacketType::Data as u8
+                && reconstructed_type != PacketType::L4MuxUdp as u8
+            {
+                return None;
+            }
+            return Some(ZCPacket::new_from_buf(entry.buf, ZCPacketType::DummyTunnel));
+        }
+
+        None
+    }
+}
+
+#[inline]
 fn is_heartbeat_pkt(pkt: &ZCPacket) -> bool {
     pkt.peer_manager_header().is_some_and(|hdr| {
         hdr.packet_type == PacketType::Ping as u8 || hdr.packet_type == PacketType::Pong as u8
     })
 }
 
-fn poll_pending_dgram_slot(
-    pending_dgram_fut: &mut Option<PendingDgramFut>,
-    cx: &mut Context<'_>,
-) -> Poll<Result<(), TunnelError>> {
-    let Some(fut) = pending_dgram_fut.as_mut() else {
-        return Poll::Ready(Ok(()));
-    };
-    match fut.as_mut().poll(cx) {
-        Poll::Pending => Poll::Pending,
-        Poll::Ready(res) => {
-            *pending_dgram_fut = None;
-            match res {
-                Ok(())
-                | Err(
-                    quinn::SendDatagramError::Disabled
-                    | quinn::SendDatagramError::UnsupportedByPeer
-                    | quinn::SendDatagramError::TooLarge,
-                ) => Poll::Ready(Ok(())),
-                Err(quinn::SendDatagramError::ConnectionLost(err)) => {
-                    Poll::Ready(Err(anyhow::Error::new(err)
-                        .context("quic-hy2 datagram send lost connection")
-                        .into()))
-                }
-            }
-        }
-    }
-}
-
 struct QuicHy2DatagramBypassSink {
     conn: Connection,
-    pending_dgram_fut: Option<PendingDgramFut>,
+    peer_supports_dgram_frag: bool,
+    dgram_frag_pkt_id: Arc<AtomicU32>,
+    pending_dgram: PendingDgramQueue,
     saturated_dgram_drops: u64,
     last_dgram_drop_warn: Option<Instant>,
 }
 
 impl QuicHy2DatagramBypassSink {
-    fn new(conn: Connection) -> Self {
+    fn new(
+        conn: Connection,
+        peer_supports_dgram_frag: bool,
+        dgram_frag_pkt_id: Arc<AtomicU32>,
+    ) -> Self {
         Self {
             conn,
-            pending_dgram_fut: None,
+            peer_supports_dgram_frag,
+            dgram_frag_pkt_id,
+            pending_dgram: PendingDgramQueue::default(),
             saturated_dgram_drops: 0,
             last_dgram_drop_warn: None,
         }
@@ -384,44 +779,54 @@ impl Sink<ZCPacket> for QuicHy2DatagramBypassSink {
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        poll_pending_dgram_slot(&mut this.pending_dgram_fut, cx)
+        this.pending_dgram.poll_ready(&this.conn, cx)
     }
 
     fn start_send(self: Pin<&mut Self>, pkt: ZCPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
+        let fragmentable = is_fragmentable_datagram_pkt(&pkt);
         let dgram_bytes = pkt.convert_type(ZCPacketType::DummyTunnel).into_bytes();
         let len = dgram_bytes.len();
-        if this.conn.datagram_send_buffer_space() >= len {
-            match this.conn.send_datagram(dgram_bytes) {
-                Ok(()) => Ok(()),
-                Err(
-                    quinn::SendDatagramError::TooLarge
-                    | quinn::SendDatagramError::UnsupportedByPeer
-                    | quinn::SendDatagramError::Disabled,
-                ) => {
-                    this.record_saturated_dgram_drop(len, 0);
-                    Ok(())
+        let max_dgram = this.conn.max_datagram_size().unwrap_or(0);
+        if len > max_dgram {
+            if this.peer_supports_dgram_frag
+                && fragmentable
+                && let Some(frags) =
+                    fragment_datagram_bytes(&dgram_bytes, max_dgram, &this.dgram_frag_pkt_id)
+            {
+                let mut dropped_len = None;
+                let res = this
+                    .pending_dgram
+                    .send_or_enqueue_batch(&this.conn, frags, |l| {
+                        dropped_len = Some(l);
+                    });
+                if let Some(l) = dropped_len {
+                    this.record_saturated_dgram_drop(l, 0);
                 }
-                Err(quinn::SendDatagramError::ConnectionLost(err)) => Err(anyhow::Error::new(err)
-                    .context("quic-hy2 datagram bypass send lost connection")
-                    .into()),
+                return res;
             }
-        } else {
-            let conn = this.conn.clone();
-            this.pending_dgram_fut = Some(Box::pin(async move {
-                conn.send_datagram_wait(dgram_bytes).await
-            }));
-            Ok(())
+            this.record_saturated_dgram_drop(len, max_dgram);
+            return Ok(());
         }
+        let mut dropped_len = None;
+        let res = this
+            .pending_dgram
+            .send_or_enqueue_one(&this.conn, dgram_bytes, |l| {
+                dropped_len = Some(l);
+            });
+        if let Some(l) = dropped_len {
+            this.record_saturated_dgram_drop(l, 0);
+        }
+        res
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        poll_pending_dgram_slot(&mut this.pending_dgram_fut, cx)
+        this.pending_dgram.poll_ready(&this.conn, cx)
     }
 
     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().pending_dgram_fut = None;
+        self.get_mut().pending_dgram.clear();
         Poll::Ready(Ok(()))
     }
 }
@@ -445,10 +850,13 @@ struct QuicHy2PacketSink {
     _guard: Arc<QuicHy2ConnGuard>,
     profile: QuicHy2Profile,
     _brutal_state: Option<Arc<BrutalSharedState>>,
-    hybrid_shards: Option<[HybridShard; HYBRID_TCP_SHARD_COUNT]>,
+    peer_supports_dgram_frag: bool,
+    dgram_frag_pkt_id: Arc<AtomicU32>,
+    l4_mux_shards: Option<Box<[HybridShard; HYBRID_TCP_SHARD_COUNT]>>,
+    l3_hybrid_shards: Option<Box<[HybridShard; HYBRID_TCP_SHARD_COUNT]>>,
     shard_waker: std::task::Waker,
-    pending_dgram_fut: Option<PendingDgramFut>,
-    pending_shard_pkt: Option<(usize, ZCPacket)>,
+    pending_dgram: PendingDgramQueue,
+    pending_shard_pkt: Option<(HybridShardTarget, ZCPacket)>,
     send_window_min: u64,
     send_window_lowat: u64,
     send_window_max: u64,
@@ -460,6 +868,7 @@ struct QuicHy2PacketSink {
 }
 
 impl QuicHy2PacketSink {
+    #[allow(clippy::too_many_arguments)]
     #[allow(dead_code)]
     fn new(
         send: SendStream,
@@ -467,10 +876,15 @@ impl QuicHy2PacketSink {
         guard: Arc<QuicHy2ConnGuard>,
         profile: QuicHy2Profile,
         brutal_state: Option<Arc<BrutalSharedState>>,
+        peer_supports_dgram_frag: bool,
+        dgram_frag_pkt_id: Arc<AtomicU32>,
         flush_notifier: Arc<tokio::sync::Notify>,
     ) -> Self {
-        let hybrid_shards = (!matches!(profile, QuicHy2Profile::Baseline))
-            .then(|| std::array::from_fn(|_| HybridShard::Unopened));
+        let l4_mux_shards = (!matches!(profile, QuicHy2Profile::Baseline))
+            .then(|| Box::new(std::array::from_fn(|_| HybridShard::Unopened)));
+        let l3_hybrid_shards = profile
+            .is_hybrid_stream()
+            .then(|| Box::new(std::array::from_fn(|_| HybridShard::Unopened)));
         let (send_window_min, send_window_lowat, send_window_max) = SEND_WINDOW_BOUNDS;
         let shard_waker = std::task::Waker::from(Arc::new(ShardFlushWaker(flush_notifier)));
         Self {
@@ -483,9 +897,12 @@ impl QuicHy2PacketSink {
             _guard: guard,
             profile,
             _brutal_state: brutal_state,
-            hybrid_shards,
+            peer_supports_dgram_frag,
+            dgram_frag_pkt_id,
+            l4_mux_shards,
+            l3_hybrid_shards,
             shard_waker,
-            pending_dgram_fut: None,
+            pending_dgram: PendingDgramQueue::default(),
             pending_shard_pkt: None,
             send_window_min,
             send_window_lowat,
@@ -495,6 +912,28 @@ impl QuicHy2PacketSink {
             last_cwnd_sample: None,
             saturated_dgram_drops: 0,
             last_dgram_drop_warn: None,
+        }
+    }
+
+    fn l4_mux_shard_magic(&self) -> u8 {
+        if self.peer_supports_dgram_frag {
+            ET_L4MUX_STREAM_MAGIC
+        } else {
+            ET_DATA_STREAM_MAGIC
+        }
+    }
+
+    fn shard_mut(&mut self, target: HybridShardTarget) -> Option<(&mut HybridShard, bool, u8)> {
+        let l4_magic = self.l4_mux_shard_magic();
+        match target {
+            HybridShardTarget::L4Mux(idx) => self
+                .l4_mux_shards
+                .as_deref_mut()
+                .map(|shards| (&mut shards[idx], true, l4_magic)),
+            HybridShardTarget::L3Hybrid(idx) => self
+                .l3_hybrid_shards
+                .as_deref_mut()
+                .map(|shards| (&mut shards[idx], false, ET_DATA_STREAM_MAGIC)),
         }
     }
 
@@ -526,34 +965,35 @@ impl QuicHy2PacketSink {
     }
 
     fn poll_pending_dgram(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TunnelError>> {
-        poll_pending_dgram_slot(&mut self.pending_dgram_fut, cx)
+        self.pending_dgram.poll_ready(&self.conn, cx)
     }
 
     fn poll_pending_shard_pkt(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TunnelError>> {
-        let Some((idx, pkt)) = self.pending_shard_pkt.take() else {
+        let Some((target, pkt)) = self.pending_shard_pkt.take() else {
             return Poll::Ready(Ok(()));
         };
-        let Some(shards) = self.hybrid_shards.as_mut() else {
+        let conn = self.conn.clone();
+        let guard = self._guard.clone();
+        let Some((shard, fail_on_error, magic)) = self.shard_mut(target) else {
             return Poll::Ready(Pin::new(&mut self.framed_writer).start_send(pkt));
         };
-        let shard = &mut shards[idx];
         match shard {
             HybridShard::Unopened | HybridShard::Closed => {
-                if self.conn.close_reason().is_some() {
+                if conn.close_reason().is_some() {
                     return Poll::Ready(Err(TunnelError::Shutdown));
                 }
-                *shard = open_hybrid_shard(&self.conn, pkt);
+                *shard = open_hybrid_shard(&conn, pkt, magic);
                 Poll::Ready(Ok(()))
             }
             HybridShard::Opening { .. } => {
-                let _ = poll_opening_shard(shard, &self.conn, &self._guard, cx)?;
+                let _ = poll_opening_shard(shard, &conn, &guard, fail_on_error, cx)?;
                 match shard {
                     HybridShard::Opening { pending, .. } => {
                         if pending.len() < HYBRID_SHARD_MAX_OPENING_QUEUE {
                             pending.push_back(pkt);
                             Poll::Ready(Ok(()))
                         } else {
-                            self.pending_shard_pkt = Some((idx, pkt));
+                            self.pending_shard_pkt = Some((target, pkt));
                             Poll::Pending
                         }
                     }
@@ -562,7 +1002,10 @@ impl QuicHy2PacketSink {
                             Ok(()) => Poll::Ready(Ok(())),
                             Err(err) => {
                                 *shard = HybridShard::Closed;
-                                if self.conn.close_reason().is_some() {
+                                if conn.close_reason().is_some() || fail_on_error {
+                                    if conn.close_reason().is_none() {
+                                        conn.close(1u32.into(), b"l4mux shard write error");
+                                    }
                                     Poll::Ready(Err(err))
                                 } else {
                                     Poll::Ready(Ok(()))
@@ -570,12 +1013,15 @@ impl QuicHy2PacketSink {
                             }
                         },
                         Poll::Pending => {
-                            self.pending_shard_pkt = Some((idx, pkt));
+                            self.pending_shard_pkt = Some((target, pkt));
                             Poll::Pending
                         }
                         Poll::Ready(Err(err)) => {
                             *shard = HybridShard::Closed;
-                            if self.conn.close_reason().is_some() {
+                            if conn.close_reason().is_some() || fail_on_error {
+                                if conn.close_reason().is_none() {
+                                    conn.close(1u32.into(), b"l4mux shard poll_ready error");
+                                }
                                 Poll::Ready(Err(err))
                             } else {
                                 Poll::Ready(Ok(()))
@@ -583,7 +1029,10 @@ impl QuicHy2PacketSink {
                         }
                     },
                     HybridShard::Closed | HybridShard::Unopened => {
-                        if self.conn.close_reason().is_some() {
+                        if conn.close_reason().is_some() || fail_on_error {
+                            if conn.close_reason().is_none() {
+                                conn.close(1u32.into(), b"l4mux shard closed");
+                            }
                             Poll::Ready(Err(TunnelError::Shutdown))
                         } else {
                             Poll::Ready(Ok(()))
@@ -596,7 +1045,10 @@ impl QuicHy2PacketSink {
                     Ok(()) => Poll::Ready(Ok(())),
                     Err(err) => {
                         *shard = HybridShard::Closed;
-                        if self.conn.close_reason().is_some() {
+                        if conn.close_reason().is_some() || fail_on_error {
+                            if conn.close_reason().is_none() {
+                                conn.close(1u32.into(), b"l4mux shard write error");
+                            }
                             Poll::Ready(Err(err))
                         } else {
                             Poll::Ready(Ok(()))
@@ -604,12 +1056,15 @@ impl QuicHy2PacketSink {
                     }
                 },
                 Poll::Pending => {
-                    self.pending_shard_pkt = Some((idx, pkt));
+                    self.pending_shard_pkt = Some((target, pkt));
                     Poll::Pending
                 }
                 Poll::Ready(Err(err)) => {
                     *shard = HybridShard::Closed;
-                    if self.conn.close_reason().is_some() {
+                    if conn.close_reason().is_some() || fail_on_error {
+                        if conn.close_reason().is_none() {
+                            conn.close(1u32.into(), b"l4mux shard poll_ready error");
+                        }
                         Poll::Ready(Err(err))
                     } else {
                         Poll::Ready(Ok(()))
@@ -636,26 +1091,30 @@ impl QuicHy2PacketSink {
         }
     }
 
-    fn send_on_hybrid_shard(&mut self, idx: usize, pkt: ZCPacket) -> Result<(), TunnelError> {
-        let Some(shards) = self.hybrid_shards.as_mut() else {
+    fn send_on_hybrid_shard(
+        &mut self,
+        target: HybridShardTarget,
+        pkt: ZCPacket,
+    ) -> Result<(), TunnelError> {
+        let conn = self.conn.clone();
+        let Some((shard, fail_on_error, magic)) = self.shard_mut(target) else {
             return Pin::new(&mut self.framed_writer).start_send(pkt);
         };
-        let shard = &mut shards[idx];
         match shard {
             HybridShard::Unopened => {
-                *shard = open_hybrid_shard(&self.conn, pkt);
+                *shard = open_hybrid_shard(&conn, pkt, magic);
                 Ok(())
             }
             HybridShard::Closed => {
-                if self.conn.close_reason().is_some() {
+                if conn.close_reason().is_some() {
                     return Err(TunnelError::Shutdown);
                 }
-                *shard = open_hybrid_shard(&self.conn, pkt);
+                *shard = open_hybrid_shard(&conn, pkt, magic);
                 Ok(())
             }
             HybridShard::Opening { pending, .. } => {
                 if pending.len() >= HYBRID_SHARD_MAX_OPENING_QUEUE {
-                    self.pending_shard_pkt = Some((idx, pkt));
+                    self.pending_shard_pkt = Some((target, pkt));
                     return Ok(());
                 }
                 pending.push_back(pkt);
@@ -668,12 +1127,15 @@ impl QuicHy2PacketSink {
                         Ok(()) => Ok(()),
                         Err(err) => {
                             *shard = HybridShard::Closed;
-                            if self.conn.close_reason().is_some() {
+                            if conn.close_reason().is_some() || fail_on_error {
+                                if conn.close_reason().is_none() {
+                                    conn.close(1u32.into(), b"l4mux shard write error");
+                                }
                                 Err(err)
                             } else {
                                 tracing::debug!(
                                     ?err,
-                                    shard = idx,
+                                    ?target,
                                     "quic-hy2 hybrid-stream shard send failed; marking shard closed"
                                 );
                                 Ok(())
@@ -681,17 +1143,20 @@ impl QuicHy2PacketSink {
                         }
                     },
                     Poll::Pending => {
-                        self.pending_shard_pkt = Some((idx, pkt));
+                        self.pending_shard_pkt = Some((target, pkt));
                         Ok(())
                     }
                     Poll::Ready(Err(err)) => {
                         *shard = HybridShard::Closed;
-                        if self.conn.close_reason().is_some() {
+                        if conn.close_reason().is_some() || fail_on_error {
+                            if conn.close_reason().is_none() {
+                                conn.close(1u32.into(), b"l4mux shard poll_ready error");
+                            }
                             Err(err)
                         } else {
                             tracing::debug!(
                                 ?err,
-                                shard = idx,
+                                ?target,
                                 "quic-hy2 hybrid-stream shard poll_ready failed; marking shard closed"
                             );
                             Ok(())
@@ -703,6 +1168,106 @@ impl QuicHy2PacketSink {
     }
 }
 
+fn poll_ready_shard_group(
+    shards: &mut [HybridShard; HYBRID_TCP_SHARD_COUNT],
+    conn: &Connection,
+    guard: &Arc<QuicHy2ConnGuard>,
+    fail_on_error: bool,
+    cx: &mut Context<'_>,
+) -> Result<(), TunnelError> {
+    for (idx, shard) in shards.iter_mut().enumerate() {
+        if matches!(shard, HybridShard::Opening { .. }) {
+            let _ = poll_opening_shard(shard, conn, guard, fail_on_error, cx)?;
+        }
+        if let HybridShard::Ready { writer } = shard
+            && let Poll::Ready(Err(err)) = Pin::new(writer).poll_ready(cx)
+        {
+            *shard = HybridShard::Closed;
+            if conn.close_reason().is_some() || fail_on_error {
+                if conn.close_reason().is_none() {
+                    conn.close(1u32.into(), b"l4mux shard poll_ready error");
+                }
+                return Err(err);
+            }
+            tracing::debug!(
+                ?err,
+                shard = idx,
+                "quic-hy2 hybrid-stream shard poll_ready failed; isolating shard"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn poll_flush_shard_group(
+    shards: &mut [HybridShard; HYBRID_TCP_SHARD_COUNT],
+    conn: &Connection,
+    guard: &Arc<QuicHy2ConnGuard>,
+    fail_on_error: bool,
+    cx: &mut Context<'_>,
+) -> Result<(), TunnelError> {
+    for (idx, shard) in shards.iter_mut().enumerate() {
+        if matches!(shard, HybridShard::Opening { .. }) {
+            let _ = poll_opening_shard(shard, conn, guard, fail_on_error, cx)?;
+        }
+        if let HybridShard::Ready { writer } = shard {
+            match Pin::new(writer).poll_flush(cx) {
+                Poll::Ready(Ok(())) | Poll::Pending => {}
+                Poll::Ready(Err(err)) => {
+                    *shard = HybridShard::Closed;
+                    if conn.close_reason().is_some() || fail_on_error {
+                        if conn.close_reason().is_none() {
+                            conn.close(1u32.into(), b"l4mux shard flush error");
+                        }
+                        return Err(err);
+                    }
+                    tracing::debug!(
+                        ?err,
+                        shard = idx,
+                        "quic-hy2 hybrid-stream shard poll_flush failed; isolating shard"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn poll_close_shard_group(
+    shards: &mut [HybridShard; HYBRID_TCP_SHARD_COUNT],
+    conn: &Connection,
+    guard: &Arc<QuicHy2ConnGuard>,
+    cx: &mut Context<'_>,
+) -> Result<bool, TunnelError> {
+    let mut any_pending = false;
+    for shard in shards.iter_mut() {
+        if let HybridShard::Opening { pending, .. } = shard {
+            if pending.is_empty() {
+                *shard = HybridShard::Closed;
+            } else if poll_opening_shard(shard, conn, guard, false, cx)?.is_pending() {
+                any_pending = true;
+            }
+        }
+        if let HybridShard::Ready { writer } = shard {
+            match Pin::new(writer).poll_close(cx) {
+                Poll::Pending => {
+                    any_pending = true;
+                }
+                Poll::Ready(Ok(())) => {
+                    *shard = HybridShard::Closed;
+                }
+                Poll::Ready(Err(err)) => {
+                    *shard = HybridShard::Closed;
+                    if conn.close_reason().is_some() {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+    Ok(any_pending)
+}
+
 impl Sink<ZCPacket> for QuicHy2PacketSink {
     type Error = TunnelError;
 
@@ -711,51 +1276,26 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
         this.sync_send_window();
         ready!(this.poll_pending_dgram(cx))?;
         ready!(this.poll_pending_shard_pkt(cx))?;
-        if let Some(shards) = this.hybrid_shards.as_mut() {
-            for (idx, shard) in shards.iter_mut().enumerate() {
-                if matches!(shard, HybridShard::Opening { .. }) {
-                    let _ = poll_opening_shard(shard, &this.conn, &this._guard, cx)?;
-                }
-                if let HybridShard::Ready { writer } = shard
-                    && let Poll::Ready(Err(err)) = Pin::new(writer).poll_ready(cx)
-                {
-                    *shard = HybridShard::Closed;
-                    if this.conn.close_reason().is_some() {
-                        return Poll::Ready(Err(err));
-                    }
-                    tracing::debug!(
-                        ?err,
-                        shard = idx,
-                        "quic-hy2 hybrid-stream shard poll_ready failed; isolating shard"
-                    );
-                }
-            }
+        if let Some(shards) = this.l4_mux_shards.as_deref_mut() {
+            poll_ready_shard_group(shards, &this.conn, &this._guard, true, cx)?;
+        }
+        if let Some(shards) = this.l3_hybrid_shards.as_deref_mut() {
+            poll_ready_shard_group(shards, &this.conn, &this._guard, false, cx)?;
         }
         Pin::new(&mut this.framed_writer).poll_ready(cx)
     }
 
     fn start_send(self: Pin<&mut Self>, pkt: ZCPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
-        if this.hybrid_shards.is_some()
-            && let Some(hdr) = pkt.peer_manager_header()
+        if (this.l4_mux_shards.is_some() || this.l3_hybrid_shards.is_some())
+            && let Some(target) = should_route_on_hybrid_shard(this.profile, &pkt)
         {
-            if hdr.packet_type == PacketType::L4MuxTcp as u8
-                && let Some(shard_key) = pkt.l4_mux_shard_key()
-            {
-                let idx = (shard_key as usize) % HYBRID_TCP_SHARD_COUNT;
-                return this.send_on_hybrid_shard(idx, pkt);
-            }
-            if hdr.packet_type == PacketType::Data as u8
-                && let Some(flow_key) = pkt.flow_key()
-                && flow_key.protocol == 6
-            {
-                let idx = hybrid_shard_index(&flow_key);
-                return this.send_on_hybrid_shard(idx, pkt);
-            }
+            return this.send_on_hybrid_shard(target, pkt);
         }
 
         let is_lossy = pkt.is_lossy();
         let is_ping_pong = !this.profile.is_hybrid_stream() && is_heartbeat_pkt(&pkt);
+        let fragmentable = is_fragmentable_datagram_pkt(&pkt);
 
         if is_lossy || is_ping_pong {
             let max_dgram = this.conn.max_datagram_size().unwrap_or(0);
@@ -791,30 +1331,39 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
                                 .into());
                         }
                     }
-                } else if this.conn.datagram_send_buffer_space() >= dummy_len {
-                    match this.conn.send_datagram(dgram_bytes) {
-                        Ok(()) => return Ok(()),
-                        Err(
-                            quinn::SendDatagramError::TooLarge
-                            | quinn::SendDatagramError::UnsupportedByPeer
-                            | quinn::SendDatagramError::Disabled,
-                        ) => {
-                            this.record_saturated_dgram_drop(dummy_len, 0);
-                            return Ok(());
-                        }
-                        Err(quinn::SendDatagramError::ConnectionLost(err)) => {
-                            return Err(anyhow::Error::new(err)
-                                .context("quic-hy2 datagram send lost connection")
-                                .into());
-                        }
-                    }
                 } else {
-                    let conn = this.conn.clone();
-                    this.pending_dgram_fut = Some(Box::pin(async move {
-                        conn.send_datagram_wait(dgram_bytes).await
-                    }));
-                    return Ok(());
+                    let mut dropped_len = None;
+                    let res =
+                        this.pending_dgram
+                            .send_or_enqueue_one(&this.conn, dgram_bytes, |l| {
+                                dropped_len = Some(l);
+                            });
+                    if let Some(l) = dropped_len {
+                        this.record_saturated_dgram_drop(l, 0);
+                    }
+                    return res;
                 }
+            } else if is_lossy && fragmentable && this.peer_supports_dgram_frag {
+                // Never fall back to Stream 0 for Data / L4MuxUdp once the peer supports
+                // Hysteria-2-style QUIC DATAGRAM fragmentation: fragment and send over DATAGRAM,
+                // or drop cleanly if oversized beyond the bounded fragment budget.
+                let dgram_bytes = pkt.convert_type(ZCPacketType::DummyTunnel).into_bytes();
+                if let Some(frags) =
+                    fragment_datagram_bytes(&dgram_bytes, max_dgram, &this.dgram_frag_pkt_id)
+                {
+                    let mut dropped_len = None;
+                    let res = this
+                        .pending_dgram
+                        .send_or_enqueue_batch(&this.conn, frags, |l| {
+                            dropped_len = Some(l);
+                        });
+                    if let Some(l) = dropped_len {
+                        this.record_saturated_dgram_drop(l, 0);
+                    }
+                    return res;
+                }
+                this.record_saturated_dgram_drop(dummy_len, max_dgram);
+                return Ok(());
             }
         }
 
@@ -834,28 +1383,11 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
         let shard_waker = this.shard_waker.clone();
         let mut shard_cx = Context::from_waker(&shard_waker);
         let _ = this.poll_pending_shard_pkt(&mut shard_cx)?;
-        if let Some(shards) = this.hybrid_shards.as_mut() {
-            for (idx, shard) in shards.iter_mut().enumerate() {
-                if matches!(shard, HybridShard::Opening { .. }) {
-                    let _ = poll_opening_shard(shard, &this.conn, &this._guard, &mut shard_cx)?;
-                }
-                if let HybridShard::Ready { writer } = shard {
-                    match Pin::new(writer).poll_flush(&mut shard_cx) {
-                        Poll::Ready(Ok(())) | Poll::Pending => {}
-                        Poll::Ready(Err(err)) => {
-                            *shard = HybridShard::Closed;
-                            if this.conn.close_reason().is_some() {
-                                return Poll::Ready(Err(err));
-                            }
-                            tracing::debug!(
-                                ?err,
-                                shard = idx,
-                                "quic-hy2 hybrid-stream shard poll_flush failed; isolating shard"
-                            );
-                        }
-                    }
-                }
-            }
+        if let Some(shards) = this.l4_mux_shards.as_deref_mut() {
+            poll_flush_shard_group(shards, &this.conn, &this._guard, true, &mut shard_cx)?;
+        }
+        if let Some(shards) = this.l3_hybrid_shards.as_deref_mut() {
+            poll_flush_shard_group(shards, &this.conn, &this._guard, false, &mut shard_cx)?;
         }
         if any_pending {
             Poll::Pending
@@ -866,7 +1398,7 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        this.pending_dgram_fut = None;
+        this.pending_dgram.clear();
         let mut any_pending = false;
         match this.poll_pending_shard_pkt(cx) {
             Poll::Pending => any_pending = true,
@@ -887,33 +1419,15 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
                 this.stream0_closed = true;
             }
         }
-        if let Some(shards) = this.hybrid_shards.as_mut() {
-            for shard in shards.iter_mut() {
-                if let HybridShard::Opening { pending, .. } = shard {
-                    if pending.is_empty() {
-                        *shard = HybridShard::Closed;
-                    } else if poll_opening_shard(shard, &this.conn, &this._guard, cx)?.is_pending()
-                    {
-                        any_pending = true;
-                    }
-                }
-                if let HybridShard::Ready { writer, .. } = shard {
-                    match Pin::new(writer).poll_close(cx) {
-                        Poll::Pending => {
-                            any_pending = true;
-                        }
-                        Poll::Ready(Ok(())) => {
-                            *shard = HybridShard::Closed;
-                        }
-                        Poll::Ready(Err(err)) => {
-                            *shard = HybridShard::Closed;
-                            if this.conn.close_reason().is_some() {
-                                return Poll::Ready(Err(err));
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(shards) = this.l4_mux_shards.as_deref_mut()
+            && poll_close_shard_group(shards, &this.conn, &this._guard, cx)?
+        {
+            any_pending = true;
+        }
+        if let Some(shards) = this.l3_hybrid_shards.as_deref_mut()
+            && poll_close_shard_group(shards, &this.conn, &this._guard, cx)?
+        {
+            any_pending = true;
         }
         if any_pending {
             return Poll::Pending;
@@ -923,22 +1437,57 @@ impl Sink<ZCPacket> for QuicHy2PacketSink {
     }
 }
 
-struct HybridShardStream(FramedReader<RecvStream>);
+struct HybridShardStream {
+    reader: FramedReader<RecvStream>,
+    conn: Connection,
+    is_reliable_l4_mux: bool,
+    saw_l4_mux_tcp: bool,
+}
 
 impl Stream for HybridShardStream {
     type Item = ZCPacket;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.0).poll_next(cx) {
-            Poll::Ready(Some(Ok(pkt))) => Poll::Ready(Some(pkt)),
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.reader).poll_next(cx) {
+            Poll::Ready(Some(Ok(pkt))) => {
+                if is_l4_mux_tcp_pkt(&pkt) {
+                    this.saw_l4_mux_tcp = true;
+                }
+                Poll::Ready(Some(pkt))
+            }
             Poll::Ready(Some(Err(err))) => {
-                tracing::debug!(
-                    ?err,
-                    "quic-hy2 hybrid-stream shard read error; dropping shard"
-                );
+                if (this.is_reliable_l4_mux || this.saw_l4_mux_tcp)
+                    && this.conn.close_reason().is_none()
+                {
+                    tracing::warn!(
+                        ?err,
+                        is_reliable_l4_mux = this.is_reliable_l4_mux,
+                        saw_l4_mux_tcp = this.saw_l4_mux_tcp,
+                        "quic-hy2 reliable L4Mux shard read error; closing QUIC connection"
+                    );
+                    this.conn.close(1u32.into(), b"l4mux shard read error");
+                } else {
+                    tracing::debug!(
+                        ?err,
+                        "quic-hy2 hybrid-stream shard read error; dropping shard"
+                    );
+                }
                 Poll::Ready(None)
             }
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) => {
+                if (this.is_reliable_l4_mux || this.saw_l4_mux_tcp)
+                    && this.conn.close_reason().is_none()
+                {
+                    tracing::warn!(
+                        is_reliable_l4_mux = this.is_reliable_l4_mux,
+                        saw_l4_mux_tcp = this.saw_l4_mux_tcp,
+                        "quic-hy2 reliable L4Mux shard ended unexpectedly; closing QUIC connection"
+                    );
+                    this.conn.close(1u32.into(), b"l4mux shard unexpected eof");
+                }
+                Poll::Ready(None)
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -946,7 +1495,11 @@ impl Stream for HybridShardStream {
 
 enum AcceptedUniHeader {
     Control(RecvStream),
-    Data(FramedReader<RecvStream>),
+    Data {
+        reader: FramedReader<RecvStream>,
+        is_reliable_l4_mux: bool,
+    },
+    HeaderError,
     Ignore,
 }
 
@@ -954,14 +1507,19 @@ async fn read_hybrid_uni_header(mut recv: RecvStream) -> AcceptedUniHeader {
     let mut tag = [0u8; 1];
     match recv.read_exact(&mut tag).await {
         Ok(()) if tag[0] == tls::H3_STREAM_TYPE_CONTROL => AcceptedUniHeader::Control(recv),
-        Ok(()) if tag[0] == ET_DATA_STREAM_MAGIC => {
-            AcceptedUniHeader::Data(FramedReader::new(recv, QUIC_HY2_MAX_FRAME_SIZE))
-        }
+        Ok(()) if tag[0] == ET_L4MUX_STREAM_MAGIC => AcceptedUniHeader::Data {
+            reader: FramedReader::new(recv, QUIC_HY2_MAX_FRAME_SIZE),
+            is_reliable_l4_mux: true,
+        },
+        Ok(()) if tag[0] == ET_DATA_STREAM_MAGIC => AcceptedUniHeader::Data {
+            reader: FramedReader::new(recv, QUIC_HY2_MAX_FRAME_SIZE),
+            is_reliable_l4_mux: false,
+        },
         Ok(_) => {
             let _ = recv.stop(0u32.into());
             AcceptedUniHeader::Ignore
         }
-        Err(_) => AcceptedUniHeader::Ignore,
+        Err(_) => AcceptedUniHeader::HeaderError,
     }
 }
 
@@ -980,6 +1538,9 @@ struct HybridStreamState {
     conn: Connection,
     _guard: Arc<QuicHy2ConnGuard>,
     enable_hybrid_uni: bool,
+    is_hybrid_stream: bool,
+    peer_supports_dedicated_l4_mux_shards: bool,
+    dgram_reassembler: Hy2DatagramReassembler,
     uni_header_futs: FuturesUnordered<Pin<Box<dyn Future<Output = AcceptedUniHeader> + Send>>>,
     control_drains: FuturesUnordered<Pin<Box<dyn Future<Output = RecvStream> + Send>>>,
     retained_ctrl_streams: Vec<RecvStream>,
@@ -991,6 +1552,8 @@ fn build_hybrid_packet_stream(
     recv: RecvStream,
     conn: Connection,
     guard: Arc<QuicHy2ConnGuard>,
+    is_hybrid_stream: bool,
+    peer_supports_dedicated_l4_mux_shards: bool,
 ) -> Pin<Box<dyn ZCPacketStream>> {
     let framed_reader = FramedReader::new_with_associate_data(
         recv,
@@ -1002,6 +1565,9 @@ fn build_hybrid_packet_stream(
         conn,
         _guard: guard,
         enable_hybrid_uni: true,
+        is_hybrid_stream,
+        peer_supports_dedicated_l4_mux_shards,
+        dgram_reassembler: Hy2DatagramReassembler::default(),
         uni_header_futs: FuturesUnordered::new(),
         control_drains: FuturesUnordered::new(),
         retained_ctrl_streams: Vec::new(),
@@ -1032,6 +1598,15 @@ fn build_hybrid_packet_stream(
                 dgram_res = state.conn.read_datagram() => {
                     match dgram_res {
                         Ok(dgram) => {
+                            if Hy2DatagramReassembler::is_fragment_datagram(&dgram) {
+                                if let Some(pkt) = state
+                                    .dgram_reassembler
+                                    .push_fragment(&dgram, Instant::now())
+                                {
+                                    return Some((Ok(pkt), state));
+                                }
+                                continue;
+                            }
                             if dgram.len() < PEER_MANAGER_HEADER_SIZE {
                                 tracing::debug!(len = dgram.len(), "drop undersized quic-hy2 datagram");
                                 continue;
@@ -1082,8 +1657,35 @@ fn build_hybrid_packet_stream(
                         AcceptedUniHeader::Control(ctrl_recv) => {
                             state.control_drains.push(Box::pin(drain_h3_control_stream(ctrl_recv)));
                         }
-                        AcceptedUniHeader::Data(reader) => {
-                            state.shard_readers.push(HybridShardStream(reader));
+                        AcceptedUniHeader::Data {
+                            reader,
+                            is_reliable_l4_mux,
+                        } => {
+                            // Capable peers (v4.0.0-11+) always tag dedicated L4Mux shards with
+                            // ET_L4MUX_STREAM_MAGIC (0x4d) and raw L3 shards with
+                            // ET_DATA_STREAM_MAGIC (0x54). Trust the decoded magic directly so
+                            // a hybrid-stream sender's raw L3 shard reset never closes a
+                            // jitter-bbr/baseline receiver's QUIC connection. Only fall back to
+                            // treating 0x54 as reliable for legacy peers lacking dedicated shards.
+                            let reliable_shard = if state.peer_supports_dedicated_l4_mux_shards {
+                                is_reliable_l4_mux
+                            } else {
+                                is_reliable_l4_mux || !state.is_hybrid_stream
+                            };
+                            state.shard_readers.push(HybridShardStream {
+                                reader,
+                                conn: state.conn.clone(),
+                                is_reliable_l4_mux: reliable_shard,
+                                saw_l4_mux_tcp: false,
+                            });
+                        }
+                        AcceptedUniHeader::HeaderError => {
+                            if state.conn.close_reason().is_none() {
+                                tracing::warn!(
+                                    "quic-hy2 unclassifiable uni shard header read failed; closing QUIC connection"
+                                );
+                                state.conn.close(1u32.into(), b"uni shard header error");
+                            }
                         }
                         AcceptedUniHeader::Ignore => {}
                     }
@@ -1113,11 +1715,19 @@ fn build_quic_hy2_tunnel(
     active_conns: Arc<AtomicUsize>,
     profile: QuicHy2Profile,
     brutal_state: Option<Arc<BrutalSharedState>>,
+    peer_supports_dgram_frag: bool,
     info: TunnelInfo,
 ) -> Box<dyn Tunnel> {
     let guard = QuicHy2ConnGuard::new(conn.clone(), local_ctrl_stream, endpoint, active_conns);
-    let packet_stream = build_hybrid_packet_stream(recv, conn.clone(), guard.clone());
+    let packet_stream = build_hybrid_packet_stream(
+        recv,
+        conn.clone(),
+        guard.clone(),
+        profile.is_hybrid_stream(),
+        peer_supports_dgram_frag,
+    );
     let flush_notifier = Arc::new(tokio::sync::Notify::new());
+    let dgram_frag_pkt_id = Arc::new(AtomicU32::new(1));
     let bypass_conn = conn.clone();
     let dgram_bypass_conn = conn.clone();
     let is_hybrid_stream = profile.is_hybrid_stream();
@@ -1125,20 +1735,22 @@ fn build_quic_hy2_tunnel(
         let Some(max_dgram) = bypass_conn.max_datagram_size() else {
             return false;
         };
-        if PEER_MANAGER_HEADER_SIZE + pkt.payload_len() > max_dgram {
+        if should_route_on_hybrid_shard(profile, pkt).is_some() {
             return false;
         }
-        if let Some(hdr) = pkt.peer_manager_header() {
-            if hdr.packet_type == PacketType::L4MuxTcp as u8 {
-                return false;
-            }
-            if hdr.packet_type == PacketType::Data as u8
-                && pkt.flow_key().is_some_and(|fk| fk.protocol == 6)
-            {
-                return false;
-            }
+        let is_lossy = pkt.is_lossy();
+        let is_ping_pong = !is_hybrid_stream && is_heartbeat_pkt(pkt);
+        if !is_lossy && !is_ping_pong {
+            return false;
         }
-        pkt.is_lossy() || (!is_hybrid_stream && is_heartbeat_pkt(pkt))
+        let dummy_len = PEER_MANAGER_HEADER_SIZE + pkt.payload_len();
+        if dummy_len <= max_dgram {
+            return true;
+        }
+        is_lossy
+            && peer_supports_dgram_frag
+            && is_fragmentable_datagram_pkt(pkt)
+            && can_fragment_dgram_len(dummy_len, max_dgram)
     });
     let packet_sink = Box::pin(QuicHy2PacketSink::new(
         send,
@@ -1146,13 +1758,19 @@ fn build_quic_hy2_tunnel(
         guard,
         profile,
         brutal_state,
+        peer_supports_dgram_frag,
+        dgram_frag_pkt_id.clone(),
         flush_notifier.clone(),
     )) as Pin<Box<dyn ZCPacketSink>>;
     Box::new(
         TunnelWrapper::new(packet_stream, packet_sink, Some(info))
             .with_flush_notifier(flush_notifier)
             .with_bypass_sink(DatagramBypassSink {
-                sink: Box::pin(QuicHy2DatagramBypassSink::new(dgram_bypass_conn)),
+                sink: Box::pin(QuicHy2DatagramBypassSink::new(
+                    dgram_bypass_conn,
+                    peer_supports_dgram_frag,
+                    dgram_frag_pkt_id,
+                )),
                 can_bypass,
             }),
     )
@@ -1233,6 +1851,7 @@ impl CachedServerTlsConfig {
 async fn run_accept_loop(
     endpoint: Endpoint,
     local_url: url::Url,
+    network_name: String,
     auth_secret: [u8; 32],
     server_rx_bps: u64,
     server_tx_mbps: u32,
@@ -1274,6 +1893,7 @@ async fn run_accept_loop(
                 let active_conns_clone = active_conns.clone();
                 let server_tls_cache_clone = server_tls_cache.clone();
                 let brutal_pool_clone = brutal_pool.clone();
+                let network_name_clone = network_name.clone();
                 tasks.spawn(async move {
                     let (server_crypto, reloaded) = server_tls_cache_clone.current_quic_crypto().await;
                     if reloaded {
@@ -1291,11 +1911,12 @@ async fn run_accept_loop(
                             brutal_pool_clone,
                         )
                     });
-                    let per_conn_transport = build_hy2_transport_config(
+                    let per_conn_transport = build_hy2_transport_config_tagged(
                         is_ipv6,
                         brutal_state.clone(),
                         stealth_mode,
                         profile,
+                        Some((&network_name_clone, true)),
                     );
                     let per_conn_server_cfg =
                         Arc::new(build_server_config(server_crypto, per_conn_transport));
@@ -1351,6 +1972,7 @@ async fn run_accept_loop(
                         active_conns_clone,
                         profile,
                         brutal_state,
+                        outcome.peer_supports_dgram_frag,
                         info,
                     ))
                 });
@@ -1499,6 +2121,7 @@ impl SocketListener for QuicHy2TunnelListener {
         let accept_task = AbortOnDropHandle::new(tokio::spawn(run_accept_loop(
             endpoint.clone(),
             bound_url.clone(),
+            self.options.network_name.clone(),
             auth_secret,
             mbps_to_bytes_per_sec(rx_mbps),
             tx_mbps,
@@ -1781,11 +2404,12 @@ impl QuicHy2TunnelConnector {
         });
 
         let client_crypto = build_client_quic_crypto()?;
-        let transport = build_hy2_transport_config(
+        let transport = build_hy2_transport_config_tagged(
             remote_addr.is_ipv6(),
             brutal_state.clone(),
             stealth_mode,
             profile,
+            Some((&self.options.network_name, false)),
         );
         let client_cfg = build_client_config(client_crypto, transport);
         endpoint.set_default_client_config(client_cfg.clone());
@@ -1857,6 +2481,7 @@ impl QuicHy2TunnelConnector {
             self.active_conns.clone(),
             profile,
             brutal_state,
+            outcome.peer_supports_dgram_frag,
             info,
         ))
     }
@@ -3348,12 +3973,14 @@ mod tests {
                 guard,
                 QuicHy2Profile::JitterBbr,
                 None,
+                true,
+                Arc::new(AtomicU32::new(1)),
                 Arc::new(tokio::sync::Notify::new()),
             );
 
             // Simulate shard 0 Closed and shard 1 Opening with full 64-item queue.
             {
-                let shards = sink.hybrid_shards.as_mut().unwrap();
+                let shards = sink.l4_mux_shards.as_deref_mut().unwrap();
                 shards[0] = HybridShard::Closed;
                 let mut full_q = VecDeque::with_capacity(HYBRID_SHARD_MAX_OPENING_QUEUE);
                 for _ in 0..HYBRID_SHARD_MAX_OPENING_QUEUE {
@@ -3374,17 +4001,24 @@ mod tests {
             ));
 
             // 2. Sending to Closed shard 0 lazily reopens it instead of returning Shutdown.
-            sink.send_on_hybrid_shard(0, make_test_packet(b"reopen-shard0", PacketType::L4MuxTcp))
-                .expect("Closed shard must lazily reopen while connection is open");
+            sink.send_on_hybrid_shard(
+                HybridShardTarget::L4Mux(0),
+                make_test_packet(b"reopen-shard0", PacketType::L4MuxTcp),
+            )
+            .expect("Closed shard must lazily reopen while connection is open");
             assert!(matches!(
-                sink.hybrid_shards.as_ref().unwrap()[0],
+                sink.l4_mux_shards.as_deref().unwrap()[0],
                 HybridShard::Opening { .. }
             ));
 
             // 3. Sending to saturated Opening shard 1 parks overflow in pending_shard_pkt without error.
-            sink.send_on_hybrid_shard(1, make_test_packet(b"overflow-drop", PacketType::L4MuxTcp))
-                .expect("saturated shard must park overflow cleanly");
-            if let HybridShard::Opening { pending, .. } = &sink.hybrid_shards.as_ref().unwrap()[1] {
+            sink.send_on_hybrid_shard(
+                HybridShardTarget::L4Mux(1),
+                make_test_packet(b"overflow-drop", PacketType::L4MuxTcp),
+            )
+            .expect("saturated shard must park overflow cleanly");
+            if let HybridShard::Opening { pending, .. } = &sink.l4_mux_shards.as_deref().unwrap()[1]
+            {
                 assert_eq!(pending.len(), HYBRID_SHARD_MAX_OPENING_QUEUE);
             } else {
                 panic!("expected shard 1 to stay Opening");
@@ -3446,7 +4080,7 @@ mod tests {
             let server_accept = tokio::spawn(async move {
                 let incoming = server_ep_clone.accept().await.unwrap();
                 let conn = incoming.await.unwrap();
-                let (send0, recv0, ctrl_send, _) =
+                let (send0, recv0, ctrl_send, outcome) =
                     tls::server_authenticate_connection(&conn, &auth_secret_srv, 0)
                         .await
                         .unwrap();
@@ -3459,6 +4093,7 @@ mod tests {
                     Arc::new(AtomicUsize::new(0)),
                     QuicHy2Profile::HybridStream,
                     None,
+                    outcome.peer_supports_dgram_frag,
                     TunnelInfo {
                         tunnel_type: QUIC_HY2_SCHEME.to_owned(),
                         local_addr: None,
@@ -3480,7 +4115,7 @@ mod tests {
                 .await
                 .unwrap();
             let (mut c_send0, mut c_recv0) = c_conn.open_bi().await.unwrap();
-            let (c_ctrl_send, _) =
+            let (c_ctrl_send, c_outcome) =
                 client_authenticate_stream0(&c_conn, &mut c_send0, &mut c_recv0, &auth_secret, 0)
                     .await
                     .unwrap();
@@ -3493,6 +4128,7 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 QuicHy2Profile::HybridStream,
                 None,
+                c_outcome.peer_supports_dgram_frag,
                 TunnelInfo {
                     tunnel_type: QUIC_HY2_SCHEME.to_owned(),
                     local_addr: None,
@@ -3617,7 +4253,7 @@ mod tests {
                 .await
                 .unwrap();
             let (mut c_send0, mut c_recv0) = c_conn.open_bi().await.unwrap();
-            let (c_ctrl_send, _) =
+            let (c_ctrl_send, c_outcome) =
                 client_authenticate_stream0(&c_conn, &mut c_send0, &mut c_recv0, &auth_secret, 0)
                     .await
                     .unwrap();
@@ -3630,6 +4266,7 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 QuicHy2Profile::JitterBbr,
                 None,
+                c_outcome.peer_supports_dgram_frag,
                 TunnelInfo {
                     tunnel_type: QUIC_HY2_SCHEME.to_owned(),
                     local_addr: None,
@@ -3652,20 +4289,17 @@ mod tests {
             );
             let c_tx = client_mpsc.get_sink();
 
-            // Send a backpressuring burst of 72 x 1500B Data(protocol==6) packets (> 64-packet
+            // Send a backpressuring burst of 72 x 1500B keyed L4MuxTcp packets (> 64-packet
             // FramedWriter buffer + 4 KiB stream_receive_window), followed by 1 trailing
             // bypass UDP Data(protocol==17) packet while the server holds stream_receive_window.
+            // (Default JitterBbr routes L3 Data(protocol==6) over QUIC DATAGRAM to avoid
+            // double-reliable-layer WAN HoL blocking; L4MuxTcp owns the reliable HybridShard.)
             const TCP_COUNT: usize = 72;
-            let tcp_flow = FlowKey {
-                src: "192.0.2.10:42001".parse().unwrap(),
-                dst: "198.51.100.20:5202".parse().unwrap(),
-                protocol: 6,
-            };
             let mut tcp_payload = vec![0x5bu8; 1500];
             for seq in 0..TCP_COUNT {
                 tcp_payload[..8].copy_from_slice(&(seq as u64).to_be_bytes());
-                let mut pkt = make_test_packet(&tcp_payload, PacketType::Data);
-                pkt.set_flow_key(Some(tcp_flow));
+                let mut pkt = make_test_packet(&tcp_payload, PacketType::L4MuxTcp);
+                pkt.set_l4_mux_shard_key(Some(1));
                 c_tx.send_reliable(pkt, Duration::from_secs(2))
                     .await
                     .unwrap();
@@ -3714,7 +4348,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                if let AcceptedUniHeader::Data(reader) = read_hybrid_uni_header(recv).await {
+                if let AcceptedUniHeader::Data { reader, .. } = read_hybrid_uni_header(recv).await {
                     break reader;
                 }
             };
@@ -3782,7 +4416,7 @@ mod tests {
                 .await
                 .unwrap();
             let (mut c_send0, mut c_recv0) = c_conn.open_bi().await.unwrap();
-            let (c_ctrl_send, _) =
+            let (c_ctrl_send, c_outcome) =
                 client_authenticate_stream0(&c_conn, &mut c_send0, &mut c_recv0, &auth_secret, 0)
                     .await
                     .unwrap();
@@ -3795,6 +4429,7 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 QuicHy2Profile::JitterBbr,
                 None,
+                c_outcome.peer_supports_dgram_frag,
                 TunnelInfo {
                     tunnel_type: QUIC_HY2_SCHEME.to_owned(),
                     local_addr: None,
@@ -3811,7 +4446,9 @@ mod tests {
                 server_accept.await.unwrap();
 
             // Saturate a HybridShard (Compact FramedWriter cap = 32 KiB + 4 KiB stream_receive_window)
-            // without reading uni shards on the server until c_tx.poll_ready stalls.
+            // using keyed L4MuxTcp without reading uni shards on the server until c_tx.poll_ready stalls.
+            // Under default JitterBbr, raw L3 Data(protocol==6) bypasses over QUIC DATAGRAM rather
+            // than entering reliable HybridShard streams.
             let tcp_flow = FlowKey {
                 src: "192.0.2.10:42000".parse().unwrap(),
                 dst: "198.51.100.20:5201".parse().unwrap(),
@@ -3825,8 +4462,8 @@ mod tests {
             let mut tcp_payload = vec![0x55u8; 1500];
             for seq in 0..128usize {
                 tcp_payload[..8].copy_from_slice(&(seq as u64).to_be_bytes());
-                let mut pkt = make_test_packet(&tcp_payload, PacketType::Data);
-                pkt.set_flow_key(Some(tcp_flow));
+                let mut pkt = make_test_packet(&tcp_payload, PacketType::L4MuxTcp);
+                pkt.set_l4_mux_shard_key(Some(1));
                 assert!(!(bypass.can_bypass)(&pkt));
                 match tokio::time::timeout(
                     Duration::from_millis(200),
@@ -3847,7 +4484,10 @@ mod tests {
                 "expected HybridShard to backpressure primary sink, accepted {tcp_count} packets"
             );
 
-            // Send a UDP Data packet + Ping heartbeat via DatagramBypassSink while c_tx is stalled.
+            // Send an L3 TCP Data(protocol==6) packet, a UDP Data(protocol==17) packet, and a
+            // Ping heartbeat via DatagramBypassSink while c_tx is stalled on L4MuxTcp HybridShard.
+            let mut l3_tcp_pkt = make_test_packet(b"l3-tcp-dgram-bypass", PacketType::Data);
+            l3_tcp_pkt.set_flow_key(Some(tcp_flow));
             let udp_flow = FlowKey {
                 src: "192.0.2.10:50000".parse().unwrap(),
                 dst: "198.51.100.20:9999".parse().unwrap(),
@@ -3856,19 +4496,21 @@ mod tests {
             let mut udp_pkt = make_test_packet(b"udp-bypass-echo", PacketType::Data);
             udp_pkt.set_flow_key(Some(udp_flow));
             let ping_pkt = make_test_packet(b"ping-bypass", PacketType::Ping);
+            assert!((bypass.can_bypass)(&l3_tcp_pkt));
             assert!((bypass.can_bypass)(&udp_pkt));
             assert!((bypass.can_bypass)(&ping_pkt));
 
+            bypass.sink.send(l3_tcp_pkt).await.unwrap();
             bypass.sink.send(udp_pkt).await.unwrap();
             bypass.sink.send(ping_pkt).await.unwrap();
             bypass.sink.flush().await.unwrap();
 
             let mut dgram_payloads = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let dgram = tokio::time::timeout(Duration::from_secs(2), s_conn.read_datagram())
                     .await
                     .expect(
-                        "UDP and Ping datagrams must bypass stalled TCP HybridShard immediately",
+                        "L3 TCP, UDP, and Ping datagrams must bypass stalled L4MuxTcp HybridShard immediately",
                     )
                     .unwrap();
                 let buf = dgram
@@ -3877,6 +4519,7 @@ mod tests {
                 let pkt = ZCPacket::new_from_buf(buf, ZCPacketType::DummyTunnel);
                 dgram_payloads.push(pkt.payload().to_vec());
             }
+            assert!(dgram_payloads.contains(&b"l3-tcp-dgram-bypass".to_vec()));
             assert!(dgram_payloads.contains(&b"udp-bypass-echo".to_vec()));
             assert!(dgram_payloads.contains(&b"ping-bypass".to_vec()));
 
@@ -3886,7 +4529,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                if let AcceptedUniHeader::Data(reader) = read_hybrid_uni_header(recv).await {
+                if let AcceptedUniHeader::Data { reader, .. } = read_hybrid_uni_header(recv).await {
                     break reader;
                 }
             };
@@ -3920,6 +4563,549 @@ mod tests {
 
             bypass.sink.close().await.unwrap();
             c_tx.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn hy2_datagram_reassembler_handles_out_of_order_duplicates_overlap_and_expiry() {
+        let pkt = make_test_packet(&vec![0x7au8; 2_500], PacketType::Data);
+        let raw = pkt.convert_type(ZCPacketType::DummyTunnel).into_bytes();
+        let alloc = AtomicU32::new(100);
+        let mut frags: Vec<Bytes> = fragment_datagram_bytes(&raw, 1_150, &alloc)
+            .expect("2516B packet must fragment cleanly at 1150B max_dgram")
+            .into_iter()
+            .collect();
+        assert_eq!(frags.len(), 3);
+        for f in &frags {
+            assert!(f.len() <= 1_150);
+            assert!(Hy2DatagramReassembler::is_fragment_datagram(f));
+        }
+
+        let mut reasm = Hy2DatagramReassembler::default();
+        let t0 = Instant::now();
+        // Out-of-order + duplicate fragment must reassemble once without corruption.
+        assert!(reasm.push_fragment(&frags[2], t0).is_none());
+        assert!(reasm.push_fragment(&frags[2], t0).is_none());
+        assert!(reasm.push_fragment(&frags[0], t0).is_none());
+        let completed = reasm
+            .push_fragment(&frags[1], t0)
+            .expect("final missing fragment must complete packet");
+        assert_eq!(completed.payload(), &vec![0x7au8; 2_500][..]);
+        assert_eq!(reasm.buffered_bytes, 0);
+
+        // Single-byte final fragment (total datagram len = 13 < PEER_MANAGER_HEADER_SIZE = 16)
+        // must still be recognized as a fragment and reassemble cleanly.
+        let chunk_cap = 1_150 - HY2_DGRAM_FRAG_HEADER_LEN;
+        let exact_1b_tail_payload_len = 2 * chunk_cap - PEER_MANAGER_HEADER_SIZE + 1;
+        let tail_pkt = make_test_packet(
+            &vec![0x33u8; exact_1b_tail_payload_len],
+            PacketType::L4MuxUdp,
+        );
+        let tail_raw = tail_pkt
+            .convert_type(ZCPacketType::DummyTunnel)
+            .into_bytes();
+        let tail_frags: Vec<Bytes> = fragment_datagram_bytes(&tail_raw, 1_150, &alloc)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(tail_frags.len(), 3);
+        assert_eq!(tail_frags[2].len(), HY2_DGRAM_FRAG_HEADER_LEN + 1);
+        assert!(Hy2DatagramReassembler::is_fragment_datagram(&tail_frags[2]));
+        assert!(reasm.push_fragment(&tail_frags[2], t0).is_none());
+        assert!(reasm.push_fragment(&tail_frags[0], t0).is_none());
+        let completed_tail = reasm.push_fragment(&tail_frags[1], t0).unwrap();
+        assert_eq!(completed_tail.payload().len(), exact_1b_tail_payload_len);
+
+        // Expired incomplete entry must be evicted after HY2_DGRAM_REASM_TTL.
+        let stale_pkt = make_test_packet(&vec![0x11u8; 1_500], PacketType::Data);
+        let stale_raw = stale_pkt
+            .convert_type(ZCPacketType::DummyTunnel)
+            .into_bytes();
+        let stale_frags: Vec<Bytes> = fragment_datagram_bytes(&stale_raw, 1_150, &alloc)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(reasm.push_fragment(&stale_frags[0], t0).is_none());
+        assert_eq!(reasm.entries.len(), 1);
+        assert!(
+            reasm
+                .push_fragment(
+                    &stale_frags[1],
+                    t0 + HY2_DGRAM_REASM_TTL + Duration::from_secs(1)
+                )
+                .is_none()
+        );
+        // After expiry, fragment 1 started a fresh incomplete slot; evict again cleanly.
+        reasm.evict_expired(t0 + HY2_DGRAM_REASM_TTL * 2 + Duration::from_secs(2));
+        assert_eq!(reasm.entries.len(), 0);
+        assert_eq!(reasm.buffered_bytes, 0);
+
+        // Overlapping offset forgery must be rejected without completing.
+        let mut bad_frag = BytesMut::from(frags.pop().unwrap().as_ref());
+        bad_frag[12..16].fill(0); // collides with frag 0 at offset 0
+        assert!(reasm.push_fragment(&frags[0], t0).is_none());
+        assert!(reasm.push_fragment(&bad_frag.freeze(), t0).is_none());
+
+        // Jumbo 20,000-byte IPv4 TUN payload (> old 16 KiB / 16-frag cap) must fragment
+        // and reassemble cleanly up to the full 65,600-byte u32 budget without black-holing.
+        let jumbo_body: Vec<u8> = (0..20_000usize)
+            .map(|i| (i.wrapping_mul(37).wrapping_add(11) & 0xff) as u8)
+            .collect();
+        let jumbo_pkt = make_test_packet(&jumbo_body, PacketType::Data);
+        let jumbo_raw = jumbo_pkt
+            .convert_type(ZCPacketType::DummyTunnel)
+            .into_bytes();
+        let jumbo_frags = fragment_datagram_bytes(&jumbo_raw, 1_150, &alloc)
+            .expect("20,000-byte jumbo packet must fragment cleanly");
+        assert!(
+            jumbo_frags.len() > 16 && jumbo_frags.len() <= HY2_DGRAM_MAX_FRAGS,
+            "expected >16 and <=64 fragments for 20,000B jumbo packet, got {}",
+            jumbo_frags.len()
+        );
+        let mut jumbo_out = None;
+        for f in jumbo_frags.into_iter().rev() {
+            jumbo_out = reasm.push_fragment(&f, t0);
+        }
+        let jumbo_reasm = jumbo_out.expect("20,000-byte jumbo packet must reassemble");
+        assert_eq!(jumbo_reasm.payload(), jumbo_body.as_slice());
+
+        // Max-MTU boundary tests: DummyTunnel total lengths 65_535, 65_536, and 65_567
+        // (65_535B IPv4 + 16B PeerManagerHeader + 16B AEAD tail) must fragment and reassemble
+        // bit-identically at max_dgram = 1_150, while 65_601 (> HY2_DGRAM_MAX_TOTAL_LEN) fails cleanly.
+        for total_dummy_len in [65_535usize, 65_536, 65_567] {
+            let payload_len = total_dummy_len - PEER_MANAGER_HEADER_SIZE;
+            let body: Vec<u8> = (0..payload_len)
+                .map(|i| (i.wrapping_mul(29).wrapping_add(5) & 0xff) as u8)
+                .collect();
+            let pkt = make_test_packet(&body, PacketType::Data);
+            let raw = pkt.convert_type(ZCPacketType::DummyTunnel).into_bytes();
+            assert_eq!(raw.len(), total_dummy_len);
+            let frags = fragment_datagram_bytes(&raw, 1_150, &alloc).unwrap_or_else(|| {
+                panic!("DummyTunnel len {total_dummy_len} must fragment cleanly")
+            });
+            assert!(frags.len() <= HY2_DGRAM_MAX_FRAGS);
+            let mut out = None;
+            for f in frags.into_iter().rev() {
+                assert!(Hy2DatagramReassembler::is_fragment_datagram(&f));
+                out = reasm.push_fragment(&f, t0);
+            }
+            let got = out.unwrap_or_else(|| {
+                panic!("DummyTunnel len {total_dummy_len} must reassemble cleanly")
+            });
+            assert_eq!(got.payload(), body.as_slice());
+        }
+
+        let over_max_body = vec![0x42u8; (HY2_DGRAM_MAX_TOTAL_LEN + 1) - PEER_MANAGER_HEADER_SIZE];
+        let over_max_raw = make_test_packet(&over_max_body, PacketType::Data)
+            .convert_type(ZCPacketType::DummyTunnel)
+            .into_bytes();
+        assert_eq!(over_max_raw.len(), HY2_DGRAM_MAX_TOTAL_LEN + 1);
+        assert!(
+            fragment_datagram_bytes(&over_max_raw, 1_150, &alloc).is_none(),
+            "DummyTunnel len > HY2_DGRAM_MAX_TOTAL_LEN (65_601) must be rejected cleanly"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_hy2_default_fragments_oversized_data_over_datagram_without_stream0_hol() {
+        use futures::SinkExt as _;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let sni = derive_auto_sni("dgram-frag-mesh", None);
+            let server_crypto = tls::build_server_quic_crypto(&sni, None, None).unwrap();
+            let mut srv_transport = quinn::TransportConfig::default();
+            srv_transport.initial_mtu(1200);
+            srv_transport.min_mtu(1200);
+            srv_transport.mtu_discovery_config(None);
+            srv_transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(16));
+            srv_transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
+            srv_transport.stream_receive_window(quinn::VarInt::from_u32(4096));
+            srv_transport.receive_window(quinn::VarInt::from_u32(1024 * 1024));
+            srv_transport.datagram_receive_buffer_size(Some(512 * 1024));
+            let server_cfg = build_server_config(server_crypto, Arc::new(srv_transport));
+            let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let server_addr = server_ep.local_addr().unwrap();
+
+            let auth_secret = derive_auth_secret_key("dgram-frag-mesh", "dgram-frag-secret");
+            let server_accept = tokio::spawn(async move {
+                let incoming = server_ep.accept().await.unwrap();
+                let conn = incoming.await.unwrap();
+                let (send0, recv0, ctrl_send, outcome) =
+                    tls::server_authenticate_connection(&conn, &auth_secret, 0)
+                        .await
+                        .unwrap();
+                assert!(
+                    outcome.peer_supports_dgram_frag,
+                    "server must negotiate peer_supports_dgram_frag via GREASE capability tag"
+                );
+                build_quic_hy2_tunnel(
+                    conn,
+                    server_ep,
+                    send0,
+                    recv0,
+                    ctrl_send,
+                    Arc::new(AtomicUsize::new(0)),
+                    QuicHy2Profile::JitterBbr,
+                    None,
+                    outcome.peer_supports_dgram_frag,
+                    TunnelInfo {
+                        tunnel_type: QUIC_HY2_SCHEME.to_owned(),
+                        local_addr: None,
+                        remote_addr: None,
+                        resolved_remote_addr: None,
+                    },
+                )
+            });
+
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let mut client_transport = quinn::TransportConfig::default();
+            client_transport.initial_mtu(1200);
+            client_transport.min_mtu(1200);
+            client_transport.mtu_discovery_config(None);
+            client_transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(16));
+            client_transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
+            client_transport.datagram_receive_buffer_size(Some(512 * 1024));
+            client_transport.datagram_send_buffer_size(512 * 1024);
+            let client_cfg = build_client_config(client_crypto, Arc::new(client_transport));
+            let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client_ep.set_default_client_config(client_cfg);
+            let c_conn = client_ep
+                .connect(server_addr, &derive_auto_sni("dgram-frag-mesh", None))
+                .unwrap()
+                .await
+                .unwrap();
+            let max_dgram = c_conn.max_datagram_size().unwrap();
+            assert!(
+                max_dgram < 1_380,
+                "fixed 1200B QUIC MTU must yield max_dgram < 1380 (got {max_dgram})"
+            );
+            let (mut c_send0, mut c_recv0) = c_conn.open_bi().await.unwrap();
+            let (c_ctrl_send, c_outcome) =
+                client_authenticate_stream0(&c_conn, &mut c_send0, &mut c_recv0, &auth_secret, 0)
+                    .await
+                    .unwrap();
+            assert!(
+                c_outcome.peer_supports_dgram_frag,
+                "client must negotiate peer_supports_dgram_frag via GREASE capability tag"
+            );
+
+            let client_tunnel = build_quic_hy2_tunnel(
+                c_conn,
+                client_ep,
+                c_send0,
+                c_recv0,
+                c_ctrl_send,
+                Arc::new(AtomicUsize::new(0)),
+                QuicHy2Profile::JitterBbr,
+                None,
+                c_outcome.peer_supports_dgram_frag,
+                TunnelInfo {
+                    tunnel_type: QUIC_HY2_SCHEME.to_owned(),
+                    local_addr: None,
+                    remote_addr: None,
+                    resolved_remote_addr: None,
+                },
+            );
+            let mut bypass = client_tunnel
+                .datagram_bypass_sink()
+                .expect("quic-hy2 must expose DatagramBypassSink");
+            let (_c_rx, mut c_tx) = client_tunnel.split();
+            let server_tunnel = server_accept.await.unwrap();
+            let (mut s_rx, _s_tx) = server_tunnel.split();
+
+            // Send oversized 1400B Data(protocol==6) and 1400B L4MuxUdp packets (> max_dgram):
+            // can_bypass must accept BOTH and deliver them fragmented over QUIC DATAGRAM,
+            // reassembled identically on the server stream.
+            let tcp_flow = FlowKey {
+                src: "192.0.2.10:42000".parse().unwrap(),
+                dst: "198.51.100.20:5201".parse().unwrap(),
+                protocol: 6,
+            };
+            let tcp_body: Vec<u8> = (0..1_400usize).map(|i| (i.wrapping_mul(13) & 0xff) as u8).collect();
+            let mut oversized_tcp = make_test_packet(&tcp_body, PacketType::Data);
+            oversized_tcp.set_flow_key(Some(tcp_flow));
+            assert!(
+                (bypass.can_bypass)(&oversized_tcp),
+                "oversized 1400B L3 TCP Data must fragment via DatagramBypassSink rather than falling back to Stream 0"
+            );
+
+            let udp_body: Vec<u8> = (0..1_400usize).map(|i| (i.wrapping_mul(29) & 0xff) as u8).collect();
+            let oversized_udp = make_test_packet(&udp_body, PacketType::L4MuxUdp);
+            assert!(
+                (bypass.can_bypass)(&oversized_udp),
+                "oversized 1400B L4MuxUdp must fragment via DatagramBypassSink"
+            );
+
+            bypass.sink.send(oversized_tcp).await.unwrap();
+            bypass.sink.send(oversized_udp).await.unwrap();
+            bypass.sink.flush().await.unwrap();
+
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let pkt = tokio::time::timeout(Duration::from_secs(3), s_rx.next())
+                    .await
+                    .expect("fragmented datagram must reassemble promptly")
+                    .unwrap()
+                    .unwrap();
+                received.push(pkt.payload().to_vec());
+            }
+            assert!(received.contains(&tcp_body));
+            assert!(received.contains(&udp_body));
+
+            bypass.sink.close().await.unwrap();
+            c_tx.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_hy2_hybrid_stream_closes_conn_on_l4_mux_shard_read_error_while_isolating_l3() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let sni = derive_auto_sni("hybrid-l4mux-err", None);
+            let server_crypto = tls::build_server_quic_crypto(&sni, None, None).unwrap();
+            let mut transport = quinn::TransportConfig::default();
+            transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(16));
+            transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
+            let transport = Arc::new(transport);
+            let server_cfg = build_server_config(server_crypto, transport.clone());
+            let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let server_addr = server_ep.local_addr().unwrap();
+
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let client_cfg = build_client_config(client_crypto, transport);
+            let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client_ep.set_default_client_config(client_cfg);
+
+            let (c_conn, s_conn) = tokio::join!(
+                async { client_ep.connect(server_addr, &sni).unwrap().await.unwrap() },
+                async { server_ep.accept().await.unwrap().await.unwrap() },
+            );
+
+            // 1. Raw-L3 shard under HybridStream: framing reset isolates ONLY the shard while
+            //    keeping the QUIC connection open.
+            use easytier_core::tunnel::framed::ZCPacketToBytes as _;
+            let mut l3_send = c_conn.open_uni().await.unwrap();
+            let l3_bytes = TcpZCPacketToBytes
+                .zcpacket_into_bytes(make_test_packet(b"raw-l3-frame", PacketType::Data))
+                .unwrap();
+            l3_send.write_all(&l3_bytes).await.unwrap();
+            let l3_recv = s_conn.accept_uni().await.unwrap();
+            let mut l3_stream = HybridShardStream {
+                reader: FramedReader::new(l3_recv, QUIC_HY2_MAX_FRAME_SIZE),
+                conn: s_conn.clone(),
+                is_reliable_l4_mux: false,
+                saw_l4_mux_tcp: false,
+            };
+            let first = l3_stream.next().await.expect("raw L3 packet");
+            assert_eq!(first.payload(), b"raw-l3-frame");
+            let _ = l3_send.reset(42u32.into());
+            assert!(l3_stream.next().await.is_none());
+            assert!(
+                s_conn.close_reason().is_none(),
+                "raw-L3 shard reset under hybrid-stream must keep QUIC connection alive"
+            );
+
+            // 2. Dedicated ET_L4MUX_STREAM_MAGIC (0x4d) shard under HybridStream: first-frame
+            //    reset BEFORE any complete frame decodes MUST still close the QUIC connection.
+            let mut first_err_send = c_conn.open_uni().await.unwrap();
+            first_err_send
+                .write_all(&[ET_L4MUX_STREAM_MAGIC])
+                .await
+                .unwrap();
+            let mux_bytes = TcpZCPacketToBytes
+                .zcpacket_into_bytes(make_test_packet(b"l4mux-first-frame", PacketType::L4MuxTcp))
+                .unwrap();
+            first_err_send.write_all(&mux_bytes[..6]).await.unwrap();
+            let first_err_recv = s_conn.accept_uni().await.unwrap();
+            let AcceptedUniHeader::Data {
+                reader: first_err_reader,
+                is_reliable_l4_mux,
+            } = read_hybrid_uni_header(first_err_recv).await
+            else {
+                panic!("expected Data header for ET_L4MUX_STREAM_MAGIC");
+            };
+            assert!(
+                is_reliable_l4_mux,
+                "ET_L4MUX_STREAM_MAGIC must identify reliable L4Mux shard from byte 0"
+            );
+            let mut first_err_stream = HybridShardStream {
+                reader: first_err_reader,
+                conn: s_conn.clone(),
+                is_reliable_l4_mux,
+                saw_l4_mux_tcp: false,
+            };
+            let _ = first_err_send.reset(7u32.into());
+            assert!(first_err_stream.next().await.is_none());
+            assert!(
+                s_conn.close_reason().is_some(),
+                "first-frame reset on 0x4d reliable L4Mux shard MUST close QUIC connection"
+            );
+
+            // 3. Partial-frame clean FIN on a reliable L4Mux shard MUST trigger UnexpectedEof and
+            //    close a fresh QUIC connection even without STOP_SENDING / RESET_STREAM.
+            let (c_conn2, s_conn2) = tokio::join!(
+                async { client_ep.connect(server_addr, &sni).unwrap().await.unwrap() },
+                async { server_ep.accept().await.unwrap().await.unwrap() },
+            );
+            let mut eof_send = c_conn2.open_uni().await.unwrap();
+            eof_send.write_all(&[ET_L4MUX_STREAM_MAGIC]).await.unwrap();
+            eof_send.write_all(&mux_bytes[..10]).await.unwrap();
+            eof_send.finish().unwrap();
+            let eof_recv = s_conn2.accept_uni().await.unwrap();
+            let AcceptedUniHeader::Data {
+                reader: eof_reader,
+                is_reliable_l4_mux,
+            } = read_hybrid_uni_header(eof_recv).await
+            else {
+                panic!("expected Data header for ET_L4MUX_STREAM_MAGIC");
+            };
+            let mut eof_stream = HybridShardStream {
+                reader: eof_reader,
+                conn: s_conn2.clone(),
+                is_reliable_l4_mux,
+                saw_l4_mux_tcp: false,
+            };
+            assert!(eof_stream.next().await.is_none());
+            assert!(
+                s_conn2.close_reason().is_some(),
+                "partial-frame EOF on reliable L4Mux shard MUST close QUIC connection"
+            );
+
+            // 4. Mixed-profile end-to-end classification through build_hybrid_packet_stream:
+            //    a jitter-bbr receiver (`is_hybrid_stream = false`) receiving from a capable
+            //    hybrid-stream sender (`peer_supports_dedicated_l4_mux_shards = true`) MUST
+            //    isolate 0x54 raw-L3 shard resets without closing the QUIC connection while
+            //    still closing the QUIC connection on a 0x4d reliable L4Mux shard reset.
+            let (c_conn3, s_conn3) = tokio::join!(
+                async { client_ep.connect(server_addr, &sni).unwrap().await.unwrap() },
+                async { server_ep.accept().await.unwrap().await.unwrap() },
+            );
+            let (mut c_bidi_tx, _c_bidi_rx) = c_conn3.open_bi().await.unwrap();
+            c_bidi_tx.write_all(&l3_bytes).await.unwrap();
+            let (_s_bidi_tx, s_bidi_rx) = s_conn3.accept_bi().await.unwrap();
+            let s_ctrl = s_conn3.open_uni().await.unwrap();
+            let s_guard = QuicHy2ConnGuard::new(
+                s_conn3.clone(),
+                s_ctrl,
+                server_ep.clone(),
+                Arc::new(AtomicUsize::new(1)),
+            );
+            let mut mixed_stream =
+                build_hybrid_packet_stream(s_bidi_rx, s_conn3.clone(), s_guard, false, true);
+
+            let init_pkt = mixed_stream.next().await.unwrap().unwrap();
+            assert_eq!(init_pkt.payload(), b"raw-l3-frame");
+
+            // 4a. 0x54 raw-L3 shard reset -> isolated, connection stays open!
+            let mut mixed_l3_send = c_conn3.open_uni().await.unwrap();
+            mixed_l3_send
+                .write_all(&[ET_DATA_STREAM_MAGIC])
+                .await
+                .unwrap();
+            mixed_l3_send.write_all(&l3_bytes).await.unwrap();
+            let got_l3 = mixed_stream.next().await.unwrap().unwrap();
+            assert_eq!(got_l3.payload(), b"raw-l3-frame");
+            let _ = mixed_l3_send.reset(99u32.into());
+
+            // Subsequent packet over the control bidi stream proves the QUIC conn is still alive!
+            let follow_bytes = TcpZCPacketToBytes
+                .zcpacket_into_bytes(make_test_packet(b"still-alive", PacketType::Data))
+                .unwrap();
+            c_bidi_tx.write_all(&follow_bytes).await.unwrap();
+            let got_follow = mixed_stream.next().await.unwrap().unwrap();
+            assert_eq!(got_follow.payload(), b"still-alive");
+            assert!(
+                s_conn3.close_reason().is_none(),
+                "0x54 raw-L3 shard reset from capable hybrid-stream sender must NOT close jitter-bbr receiver QUIC conn"
+            );
+
+            // 4b. 0x4d dedicated L4Mux shard partial-frame EOF (before any complete frame decodes)
+            //     through build_hybrid_packet_stream MUST close the QUIC connection!
+            let mut mixed_l4_send = c_conn3.open_uni().await.unwrap();
+            mixed_l4_send
+                .write_all(&[ET_L4MUX_STREAM_MAGIC])
+                .await
+                .unwrap();
+            mixed_l4_send.write_all(&mux_bytes[..6]).await.unwrap();
+            mixed_l4_send.finish().unwrap();
+            let _ = mixed_stream.next().await;
+            assert!(
+                s_conn3.close_reason().is_some(),
+                "0x4d reliable L4Mux shard partial-frame EOF through build_hybrid_packet_stream MUST close QUIC conn"
+            );
+
+            // 4c. 0x4d dedicated L4Mux shard RESET_STREAM after header acceptance through
+            //     build_hybrid_packet_stream MUST also close the QUIC connection!
+            let (c_conn4, s_conn4) = tokio::join!(
+                async { client_ep.connect(server_addr, &sni).unwrap().await.unwrap() },
+                async { server_ep.accept().await.unwrap().await.unwrap() },
+            );
+            let (mut c_bidi_tx4, _c_bidi_rx4) = c_conn4.open_bi().await.unwrap();
+            c_bidi_tx4.write_all(&l3_bytes).await.unwrap();
+            let (_s_bidi_tx4, s_bidi_rx4) = s_conn4.accept_bi().await.unwrap();
+            let s_ctrl4 = s_conn4.open_uni().await.unwrap();
+            let s_guard4 = QuicHy2ConnGuard::new(
+                s_conn4.clone(),
+                s_ctrl4,
+                server_ep.clone(),
+                Arc::new(AtomicUsize::new(1)),
+            );
+            let mut mixed_stream4 =
+                build_hybrid_packet_stream(s_bidi_rx4, s_conn4.clone(), s_guard4, false, true);
+            let _ = mixed_stream4.next().await.unwrap().unwrap();
+            let mut mixed_l4_rst = c_conn4.open_uni().await.unwrap();
+            mixed_l4_rst
+                .write_all(&[ET_L4MUX_STREAM_MAGIC])
+                .await
+                .unwrap();
+            mixed_l4_rst.write_all(&mux_bytes).await.unwrap();
+            let got_mux = mixed_stream4.next().await.unwrap().unwrap();
+            assert_eq!(got_mux.payload(), b"l4mux-first-frame");
+            let _ = mixed_l4_rst.reset(7u32.into());
+            let _ = mixed_stream4.next().await;
+            assert!(
+                s_conn4.close_reason().is_some(),
+                "0x4d reliable L4Mux shard reset through build_hybrid_packet_stream MUST close QUIC conn"
+            );
+
+            // 4d. Reset BEFORE byte-0 header decoding (AcceptedUniHeader::HeaderError) MUST
+            //     close an open QUIC connection even for capable peers so a reliable 0x4d shard
+            //     reset in flight before header read can never be silently ignored.
+            let (c_conn5, s_conn5) = tokio::join!(
+                async { client_ep.connect(server_addr, &sni).unwrap().await.unwrap() },
+                async { server_ep.accept().await.unwrap().await.unwrap() },
+            );
+            let (mut c_bidi_tx5, _c_bidi_rx5) = c_conn5.open_bi().await.unwrap();
+            c_bidi_tx5.write_all(&l3_bytes).await.unwrap();
+            let (_s_bidi_tx5, s_bidi_rx5) = s_conn5.accept_bi().await.unwrap();
+            let s_ctrl5 = s_conn5.open_uni().await.unwrap();
+            let s_guard5 = QuicHy2ConnGuard::new(
+                s_conn5.clone(),
+                s_ctrl5,
+                server_ep.clone(),
+                Arc::new(AtomicUsize::new(1)),
+            );
+            let mut mixed_stream5 =
+                build_hybrid_packet_stream(s_bidi_rx5, s_conn5.clone(), s_guard5, false, true);
+            let _ = mixed_stream5.next().await.unwrap().unwrap();
+            let mut pre_hdr_rst = c_conn5.open_uni().await.unwrap();
+            pre_hdr_rst
+                .write_all(&[ET_L4MUX_STREAM_MAGIC])
+                .await
+                .unwrap();
+            pre_hdr_rst.write_all(&mux_bytes[..6]).await.unwrap();
+            // Immediately reset before receiver consumes byte 0 so Quinn delivers HeaderError.
+            let _ = pre_hdr_rst.reset(7u32.into());
+            let _ = tokio::time::timeout(Duration::from_secs(5), mixed_stream5.next())
+                .await
+                .expect("mixed_stream5 did not terminate on HeaderError");
+            assert!(
+                s_conn5.close_reason().is_some(),
+                "unclassifiable uni shard reset before header read MUST close QUIC conn"
+            );
         })
         .await
         .unwrap();

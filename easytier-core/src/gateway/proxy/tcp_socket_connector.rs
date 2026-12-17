@@ -1,4 +1,8 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use anyhow::Context;
 
@@ -10,7 +14,10 @@ use crate::{
     },
 };
 
-use super::{tcp_proxy_engine::TcpProxyMode, traits::TcpProxyDestinationConnector};
+use super::{
+    tcp_proxy_engine::TcpProxyMode,
+    traits::{AbortableVirtualTcpStream, TcpProxyDestinationConnector},
+};
 
 pub struct TcpSocketProxyConnector<F: VirtualTcpSocketFactory> {
     socket_factory: Arc<F>,
@@ -33,10 +40,20 @@ impl<F: VirtualTcpSocketFactory> TcpSocketProxyConnector<F> {
 
 #[async_trait::async_trait]
 impl<F: VirtualTcpSocketFactory> TcpProxyDestinationConnector for TcpSocketProxyConnector<F> {
-    type DstStream = F::Socket;
+    type DstStream = AbortableVirtualTcpStream<F::Socket>;
 
-    async fn connect(&self, _src: SocketAddr, dst: SocketAddr) -> anyhow::Result<Self::DstStream> {
-        timeout(
+    async fn connect(&self, src: SocketAddr, dst: SocketAddr) -> anyhow::Result<Self::DstStream> {
+        self.connect_abortable(src, dst, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    async fn connect_abortable(
+        &self,
+        _src: SocketAddr,
+        dst: SocketAddr,
+        abort_on_drop: Arc<AtomicBool>,
+    ) -> anyhow::Result<Self::DstStream> {
+        let socket = timeout(
             Duration::from_secs(10),
             self.socket_factory.connect_tcp(
                 TcpConnectOptions::proxy_nat(dst).with_bind(
@@ -53,7 +70,8 @@ impl<F: VirtualTcpSocketFactory> TcpProxyDestinationConnector for TcpSocketProxy
             ),
         )
         .await?
-        .with_context(|| format!("connect to nat dst failed: {dst:?}"))
+        .with_context(|| format!("connect to nat dst failed: {dst:?}"))?;
+        Ok(AbortableVirtualTcpStream::new(socket, abort_on_drop))
     }
 
     fn proxy_mode(&self) -> TcpProxyMode {

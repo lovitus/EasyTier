@@ -142,7 +142,7 @@ impl PeerRuntimeSnapshot {
             need_p2p: flags.need_p2p,
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
-            l4_mux: true,
+            l4_mux: cfg!(feature = "proxy-smoltcp-stack"),
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
@@ -266,6 +266,7 @@ pub(crate) struct CorePeerContextAdapters {
 pub(crate) struct CorePeerContext {
     config: CoreRuntimeConfigStore,
     avoid_relay_data_preference: AtomicBool,
+    supports_pre_connect_local_bind: AtomicBool,
     stun_info_source: Option<Arc<dyn PeerStunInfoSource>>,
     public_ipv6_state: Arc<dyn PeerPublicIpv6State>,
     limiter_state: Mutex<CoreLimiterState>,
@@ -299,7 +300,15 @@ impl CorePeerContext {
         adapters: CorePeerContextAdapters,
         parent: &CorePeerContext,
     ) -> Self {
-        Self::new_with_stats_manager(config, Arc::new(()), adapters, parent.stats_manager())
+        let ctx =
+            Self::new_with_stats_manager(config, Arc::new(()), adapters, parent.stats_manager());
+        ctx.set_supports_pre_connect_local_bind(parent.supports_pre_connect_local_bind());
+        ctx
+    }
+
+    pub(crate) fn set_supports_pre_connect_local_bind(&self, supported: bool) {
+        self.supports_pre_connect_local_bind
+            .store(supported, Ordering::Release);
     }
 
     fn new_with_stats_manager(
@@ -319,6 +328,7 @@ impl CorePeerContext {
         Self {
             config,
             avoid_relay_data_preference,
+            supports_pre_connect_local_bind: AtomicBool::new(false),
             stun_info_source: adapters.stun_info_source,
             public_ipv6_state,
             limiter_state: Mutex::new(CoreLimiterState::default()),
@@ -572,6 +582,10 @@ pub(crate) trait PeerContext: Send + Sync {
         self.packet_policy().disable_relay_data
     }
 
+    fn supports_pre_connect_local_bind(&self) -> bool {
+        false
+    }
+
     fn secure_mode(&self) -> Option<SecureModeConfig> {
         None
     }
@@ -622,6 +636,14 @@ pub(crate) trait PeerContext: Send + Sync {
 
     fn feature_flags(&self) -> PeerFeatureFlag {
         PeerFeatureFlag::default()
+    }
+
+    fn no_tun(&self) -> bool {
+        false
+    }
+
+    fn force_smoltcp(&self) -> bool {
+        false
     }
 
     fn set_avoid_relay_data_preference(&self, _avoid_relay_data: bool) -> bool {
@@ -860,6 +882,20 @@ impl PeerContext for CorePeerContext {
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
         flags
+    }
+
+    fn no_tun(&self) -> bool {
+        self.config
+            .with_snapshot(|snapshot| snapshot.services.proxy.no_tun)
+    }
+
+    fn force_smoltcp(&self) -> bool {
+        self.config
+            .with_snapshot(|snapshot| snapshot.services.proxy.force_smoltcp)
+    }
+
+    fn supports_pre_connect_local_bind(&self) -> bool {
+        self.supports_pre_connect_local_bind.load(Ordering::Acquire)
     }
 
     fn set_avoid_relay_data_preference(&self, avoid_relay_data: bool) -> bool {
@@ -1210,6 +1246,10 @@ pub(crate) mod tests {
         assert!(runtime.feature_flags.need_p2p);
         assert!(runtime.feature_flags.disable_p2p);
         assert!(runtime.feature_flags.avoid_relay_data);
+        assert_eq!(
+            runtime.feature_flags.l4_mux,
+            cfg!(feature = "proxy-smoltcp-stack")
+        );
         assert!(!snapshot.avoid_relay_data_preference);
     }
 
@@ -1808,5 +1848,16 @@ pub(crate) mod tests {
             network_name,
             Some(TrustedKeySource::OspfNode),
         ));
+    }
+
+    #[test]
+    fn core_peer_context_defaults_pre_connect_local_bind_to_false() {
+        let ctx = core_context_with_routes(None, None);
+        assert!(
+            !ctx.supports_pre_connect_local_bind(),
+            "CorePeerContext must default supports_pre_connect_local_bind to false until host confirms capability"
+        );
+        ctx.set_supports_pre_connect_local_bind(true);
+        assert!(ctx.supports_pre_connect_local_bind());
     }
 }

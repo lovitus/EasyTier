@@ -11,7 +11,7 @@ use easytier_core::{
         SocketContext,
         tcp::{
             TcpConnectOptions, TcpListenOptions, TcpSocketPurpose, VirtualTcpListenerFactory,
-            VirtualTcpSocketFactory,
+            VirtualTcpSocket, VirtualTcpSocketFactory,
         },
         udp::{PreferredIpv6Source, UdpBindOptions, VirtualUdpSocketFactory},
     },
@@ -74,6 +74,29 @@ impl VirtualTcpSocketFactory for NativeHostRuntime {
         }
 
         crate::socket::tcp::connect_tcp(options)
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
+    fn supports_pre_connect_local_bind(&self) -> bool {
+        true
+    }
+
+    async fn connect_tcp_with_local_callback(
+        &self,
+        options: TcpConnectOptions,
+        on_bound: Box<dyn FnOnce(SocketAddr) -> bool + Send>,
+    ) -> anyhow::Result<Self::Socket> {
+        if options.purpose == TcpSocketPurpose::FakeTcp {
+            let sock = self.connect_tcp(options).await?;
+            let bound_addr = sock.local_addr()?;
+            if !on_bound(bound_addr) {
+                anyhow::bail!("tcp local callback rejected {bound_addr}");
+            }
+            return Ok(sock);
+        }
+
+        crate::socket::tcp::connect_tcp_with_local_callback(options, on_bound)
             .await
             .map_err(anyhow::Error::from)
     }

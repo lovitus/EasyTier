@@ -581,18 +581,19 @@ impl FqCodelScheduler {
         }
     }
 
-    fn peek_next_len(&mut self) -> Option<usize> {
+    fn peek_next_len_and_bulk(&mut self) -> Option<(usize, bool)> {
         if let Some(ctrl) = self.control_queue.front() {
-            return Some(ctrl.packet.buf_len());
+            return Some((ctrl.packet.buf_len(), false));
         }
         let (idx, from_new) = self.pop_active_bucket()?;
         let len = self.buckets[idx].queue.front().map(|s| s.packet.buf_len());
+        let is_bulk = idx >= self.l3_buckets;
         if from_new {
             self.new_flows.push_front(idx);
         } else {
             self.old_flows.push_front(idx);
         }
-        len
+        len.map(|l| (l, is_bulk))
     }
 
     fn dequeue(&mut self, now: Instant, expired_drops: Option<&CounterHandle>) -> Option<ZCPacket> {
@@ -1205,6 +1206,10 @@ impl MpscTunnelReceiver {
     }
 
     fn peek_next_len(&mut self) -> Option<usize> {
+        self.peek_next_len_and_bulk().map(|(len, _)| len)
+    }
+
+    fn peek_next_len_and_bulk(&mut self) -> Option<(usize, bool)> {
         self.drain_into_scheduler();
         if self.peeked_heartbeat.is_none()
             && let Some(heartbeat) = &mut self.heartbeat
@@ -1213,17 +1218,22 @@ impl MpscTunnelReceiver {
             self.peeked_heartbeat = Some(packet.packet);
         }
         if let Some(hb) = &self.peeked_heartbeat {
-            return Some(hb.buf_len());
+            return Some((hb.buf_len(), false));
         }
         if let Some(scheduler) = &mut self.scheduler {
-            return scheduler.peek_next_len();
+            return scheduler.peek_next_len_and_bulk();
         }
         if self.non_conn_pending.is_none()
             && let Ok(queued) = self.receiver.try_recv()
         {
             self.non_conn_pending = Some(queued.packet);
         }
-        self.non_conn_pending.as_ref().map(ZCPacket::buf_len)
+        self.non_conn_pending.as_ref().map(|pkt| {
+            (
+                pkt.buf_len(),
+                matches!(classify_packet(pkt), QueueClass::L4Mux(_)),
+            )
+        })
     }
 
     fn try_recv(&mut self) -> Option<ZCPacket> {
@@ -1764,6 +1774,8 @@ impl<T: Tunnel> MpscTunnel<T> {
     ) -> Result<(), TunnelError> {
         let connection = rx.heartbeat.is_some();
         let heartbeat = connection && is_heartbeat(&initial_item);
+        let initial_is_l4_mux_bulk =
+            connection && matches!(classify_packet(&initial_item), QueueClass::L4Mux(_));
         let mut flushed_bytes = initial_item.buf_len();
         let mut flushed_packets = 1usize;
         sink.feed(initial_item).await?;
@@ -1787,9 +1799,12 @@ impl<T: Tunnel> MpscTunnel<T> {
         };
         while flushed_packets < max_packets && flushed_bytes < max_bytes {
             if connection {
-                let Some(next_bytes) = rx.peek_next_len() else {
+                let Some((next_bytes, next_is_l4_mux_bulk)) = rx.peek_next_len_and_bulk() else {
                     break;
                 };
+                if next_is_l4_mux_bulk != initial_is_l4_mux_bulk {
+                    break;
+                }
                 if flushed_bytes.saturating_add(next_bytes) > max_bytes {
                     break;
                 }

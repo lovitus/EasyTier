@@ -228,6 +228,22 @@ where
             .map_or_else(Vec::new, |service| service.engine().list_entries())
     }
 
+    fn try_restore_synthetic_listener_reply(&self, packet: &mut ZCPacket) -> bool {
+        let Some(service) = self.service.lock().unwrap().clone() else {
+            return false;
+        };
+        let snapshot = self.runtime.proxy_runtime_snapshot();
+        let engine = service.engine();
+        engine.try_process_packet_from_nic(
+            packet,
+            TcpProxyNicContext {
+                local_inet: snapshot.local_inet,
+                local_port: engine.local_port(),
+                my_peer_id: self.peer_manager.my_peer_id(),
+            },
+        )
+    }
+
     async fn try_process_nic_packet(&self, packet: &mut ZCPacket) -> bool {
         let Some(service) = self.service.lock().unwrap().clone() else {
             return false;
@@ -240,7 +256,6 @@ where
                 local_inet: snapshot.local_inet,
                 local_port: engine.local_port(),
                 my_peer_id: self.peer_manager.my_peer_id(),
-                smoltcp_enabled: snapshot.smoltcp_enabled,
             },
         ) {
             return true;
@@ -249,6 +264,8 @@ where
         let connection_engine = engine.clone();
         let peer_manager = self.peer_manager.clone();
         let transport = self.transport;
+        let smoltcp_enabled = snapshot.smoltcp_enabled;
+        let local_inet = snapshot.local_inet;
         try_process_wrapped_tcp_packet_from_nic(
             packet,
             WrappedTcpProxyNicContext {
@@ -258,10 +275,23 @@ where
                 },
                 my_peer_id: self.peer_manager.my_peer_id(),
                 local_ipv4: snapshot.virtual_ipv4,
-                smoltcp_enabled: snapshot.smoltcp_enabled,
+                smoltcp_enabled,
             },
             move |src, mapped_dst| connection_engine.is_tcp_proxy_flow(src, mapped_dst),
             move |dst_ip| async move {
+                // Kernel-mode wrapped KCP/QUIC interception requires a /<=30 subnet and an
+                // unclaimed fake local IPv4 so new SYNs never collide or black-hole on /31 /32.
+                if !smoltcp_enabled
+                    && !local_inet.is_some_and(|inet| {
+                        crate::gateway::proxy::tcp_proxy_engine::TcpProxyEngine::supports_kernel_nat_local_inet(&inet)
+                            && crate::gateway::proxy::tcp_proxy_engine::TcpProxyEngine::select_fake_local_ipv4(&inet, |ip| {
+                                peer_manager.has_known_peer_ipv4(ip)
+                            })
+                            .is_some()
+                    })
+                {
+                    return false;
+                }
                 match transport {
                     WrappedTransportKind::Kcp => {
                         peer_manager
@@ -326,6 +356,12 @@ impl<H> crate::peers::NicPacketFilter for WrappedTransportSourceFilter<H>
 where
     H: DirectConnectorHost + TcpHolePunchHost,
 {
+    fn try_restore_synthetic_listener_reply_pre_acl(&self, data: &mut ZCPacket) -> bool {
+        self.source
+            .upgrade()
+            .is_some_and(|source| source.try_restore_synthetic_listener_reply(data))
+    }
+
     async fn try_process_packet_from_nic(&self, mut packet: ZCPacket) -> Option<ZCPacket> {
         if let Some(source) = self.source.upgrade() {
             source.try_process_nic_packet(&mut packet).await;

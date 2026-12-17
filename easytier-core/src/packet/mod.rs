@@ -116,6 +116,7 @@ pub enum PacketType {
     // used internally,
     DataWithKcpSrcModified = 18,
     DataWithQuicSrcModified = 19,
+    DataWithL4MuxSrcModified = 24,
 }
 
 /// Largest expansion relative to a complete peer packet: the independent
@@ -290,6 +291,12 @@ impl PeerManagerHeader {
     pub fn mark_quic_src_modified(&mut self) -> &mut Self {
         assert_eq!(self.packet_type, PacketType::Data as u8);
         self.packet_type = PacketType::DataWithQuicSrcModified as u8;
+        self
+    }
+
+    pub fn mark_l4_mux_src_modified(&mut self) -> &mut Self {
+        assert_eq!(self.packet_type, PacketType::Data as u8);
+        self.packet_type = PacketType::DataWithL4MuxSrcModified as u8;
         self
     }
 
@@ -567,6 +574,8 @@ const L4MUX_META_IS_DATA: u8 = 0b1000_0000;
 const L4MUX_META_HAS_SHARD: u8 = 0b0100_0000;
 const L4MUX_META_SHARD_MASK: u8 = 0b0011_1111;
 const AQM_FLAG_DROPPABLE: u8 = 0b0000_0001;
+const AQM_FLAG_SKIP_TUN_L4_MUX_ONCE: u8 = 0b0000_0010;
+const AQM_FLAG_LOCAL_SYNTHETIC_REPLY: u8 = 0b0000_0100;
 
 #[derive(Clone, Copy)]
 struct CompactFlowKey {
@@ -617,6 +626,13 @@ pub struct ZCPacket {
     batch: Option<Box<Vec<ZCPacket>>>,
     /// A locally selected relay session; encryption is deferred to the writer.
     pub(crate) peer_session: Option<std::sync::Arc<PeerSession>>,
+    /// Direct ingress `(peer_id, conn_id)` attached to L4Mux frames so streams stay
+    /// pinned to one ordered transport connection and responder VIP validation cannot
+    /// be bypassed by forwarded packets.
+    ingress_peer_conn: Option<Box<(u32, uuid::Uuid)>>,
+    /// Local deferred-SYN admission generation for transparent TUN L4Mux handoff;
+    /// never serialized onto the wire.
+    l4_mux_tun_generation: Option<std::num::NonZeroU64>,
 }
 
 impl std::fmt::Debug for ZCPacket {
@@ -693,6 +709,53 @@ impl ZCPacket {
         } else {
             self.l4_mux_meta &= !L4MUX_META_IS_DATA;
         }
+    }
+
+    pub(crate) fn set_skip_tun_l4_mux_once(&mut self, skip: bool) {
+        if skip {
+            self.aqm_flags |= AQM_FLAG_SKIP_TUN_L4_MUX_ONCE;
+        } else {
+            self.aqm_flags &= !AQM_FLAG_SKIP_TUN_L4_MUX_ONCE;
+        }
+    }
+
+    pub(crate) fn take_skip_tun_l4_mux_once(&mut self) -> bool {
+        let was_set = (self.aqm_flags & AQM_FLAG_SKIP_TUN_L4_MUX_ONCE) != 0;
+        self.aqm_flags &= !AQM_FLAG_SKIP_TUN_L4_MUX_ONCE;
+        was_set
+    }
+
+    pub(crate) fn is_local_synthetic_reply(&self) -> bool {
+        (self.aqm_flags & AQM_FLAG_LOCAL_SYNTHETIC_REPLY) != 0
+    }
+
+    pub(crate) fn set_local_synthetic_reply(&mut self, local_synthetic_reply: bool) {
+        if local_synthetic_reply {
+            self.aqm_flags |= AQM_FLAG_LOCAL_SYNTHETIC_REPLY;
+        } else {
+            self.aqm_flags &= !AQM_FLAG_LOCAL_SYNTHETIC_REPLY;
+        }
+    }
+
+    pub(crate) fn ingress_peer_conn(&self) -> Option<(u32, uuid::Uuid)> {
+        self.ingress_peer_conn.as_deref().copied()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn ingress_conn_id(&self) -> Option<uuid::Uuid> {
+        self.ingress_peer_conn.as_deref().map(|&(_, id)| id)
+    }
+
+    pub(crate) fn set_ingress_peer_conn(&mut self, peer_conn: Option<(u32, uuid::Uuid)>) {
+        self.ingress_peer_conn = peer_conn.map(Box::new);
+    }
+
+    pub(crate) fn l4_mux_tun_generation(&self) -> Option<u64> {
+        self.l4_mux_tun_generation.map(std::num::NonZeroU64::get)
+    }
+
+    pub(crate) fn set_l4_mux_tun_generation(&mut self, generation: Option<std::num::NonZeroU64>) {
+        self.l4_mux_tun_generation = generation;
     }
 
     /// Keep a locally generated RPC in one queue entry without changing its wire format.
@@ -777,6 +840,8 @@ impl ZCPacket {
             flow_hash: None,
             batch: None,
             peer_session: None,
+            ingress_peer_conn: None,
+            l4_mux_tun_generation: None,
         }
     }
 
@@ -790,6 +855,8 @@ impl ZCPacket {
             flow_hash: None,
             batch: None,
             peer_session: None,
+            ingress_peer_conn: None,
+            l4_mux_tun_generation: None,
         }
     }
 
@@ -1030,6 +1097,7 @@ impl ZCPacket {
             packet.flow_hash = self.flow_hash;
             packet.l4_mux_meta = self.l4_mux_meta;
             packet.aqm_flags = self.aqm_flags;
+            packet.l4_mux_tun_generation = self.l4_mux_tun_generation;
             packet.batch = self.batch.take();
             packet.peer_session = self.peer_session.take();
             return packet;
@@ -1113,6 +1181,7 @@ impl ZCPacket {
         packet.flow_hash = self.flow_hash;
         packet.l4_mux_meta = self.l4_mux_meta;
         packet.aqm_flags = self.aqm_flags;
+        packet.l4_mux_tun_generation = self.l4_mux_tun_generation;
         packet.batch = batch.map(|rest| {
             Box::new(
                 (*rest)
@@ -1145,6 +1214,11 @@ mod tests {
 
         pub(crate) fn is_quic_src_modified(&self) -> bool {
             self.packet_type == PacketType::DataWithQuicSrcModified as u8
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn is_l4_mux_src_modified(&self) -> bool {
+            self.packet_type == PacketType::DataWithL4MuxSrcModified as u8
         }
     }
 
@@ -1335,10 +1409,13 @@ mod tests {
         assert!(pkt.l4_mux_is_data());
         pkt.set_l4_mux_shard_key(Some(1));
         assert!(pkt.l4_mux_is_data());
+        pkt.set_l4_mux_tun_generation(std::num::NonZeroU64::new(42));
+        assert_eq!(pkt.l4_mux_tun_generation(), Some(42));
 
         let converted = pkt.convert_type(ZCPacketType::WG);
         assert_eq!(converted.l4_mux_shard_key(), Some(1));
         assert!(converted.l4_mux_is_data());
+        assert_eq!(converted.l4_mux_tun_generation(), Some(42));
         assert_eq!(converted.flow_hash(), Some(hash));
         assert!(converted.is_aqm_droppable());
 

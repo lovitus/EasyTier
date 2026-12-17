@@ -27,9 +27,12 @@ use crate::{
     config::{gateway::PortForwardConfig, runtime::CoreRuntimeConfigStore},
     events::{CoreEvent, CoreEventSink},
     foundation::task::reap_joinset_background,
-    gateway::dataplane::{
-        DataPlaneConsumerLease, DataPlaneRuntime, DataPlaneTcpConnectOptions, DataPlaneTcpStream,
-        DataPlaneUdpSocket,
+    gateway::{
+        dataplane::{
+            DataPlaneConsumerLease, DataPlaneRuntime, DataPlaneTcpConnectOptions,
+            DataPlaneTcpStream, DataPlaneUdpSocket,
+        },
+        proxy::traits::{ProgressTrackedStream, wait_post_fin_drain_stall},
     },
     socket::{
         SocketContext,
@@ -822,20 +825,43 @@ where
     }
 }
 
-async fn copy_tcp<S>(mut incoming: S, mut outgoing: DataPlaneTcpStream, dst_addr: SocketAddr)
+async fn copy_tcp<S>(incoming: S, mut outgoing: DataPlaneTcpStream, dst_addr: SocketAddr)
 where
     S: VirtualTcpSocket,
 {
-    match tokio::io::copy_bidirectional_with_sizes(&mut incoming, &mut outgoing, 65_536, 65_536)
-        .await
-    {
+    let (reset_waiter, post_fin_drain) = outgoing.take_l4_mux_lifecycle();
+    let (mut tracked_incoming, progress) = ProgressTrackedStream::new(incoming);
+    let reset_fut = async move {
+        match reset_waiter {
+            Some(waiter) => waiter.await,
+            None => std::future::pending().await,
+        }
+    };
+    let copy_res = tokio::select! {
+        res = tokio::io::copy_bidirectional_with_sizes(
+            &mut tracked_incoming,
+            &mut outgoing,
+            65_536,
+            65_536,
+        ) => res,
+        () = reset_fut => Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "destination L4Mux stream reset while port-forward copy backpressured",
+        )),
+        err = wait_post_fin_drain_stall(post_fin_drain, progress) => Err(err),
+    };
+    match copy_res {
         Ok((from_client, from_server)) => tracing::info!(
             ?dst_addr,
             from_client,
             from_server,
             "port-forward connection finished"
         ),
-        Err(error) => tracing::error!(?error, ?dst_addr, "port-forward connection failed"),
+        Err(error) => {
+            tracked_incoming.inner_mut().set_abortive_close();
+            outgoing.mark_abort_on_drop();
+            tracing::error!(?error, ?dst_addr, "port-forward connection failed");
+        }
     }
 }
 

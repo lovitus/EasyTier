@@ -577,6 +577,16 @@ impl Reactor {
             _keep_alive: keep_alive,
         });
     }
+    pub(super) fn abort_tcp(&self, handle: OwnedSocketHandle) {
+        self.get_socket::<tcp::Socket>(*handle).abort();
+        self.socket_allocator.mark_closing_tcp(*handle);
+        let _ = self.closing_tcp.send(ClosingTcpSocket {
+            handle,
+            deadline: Instant::now() + Duration::from_secs(5),
+            _keep_alive: Box::new(()),
+        });
+        self.notify();
+    }
     pub fn context(&self) -> MappedMutexGuard<'_, Context> {
         MutexGuard::map(self.iface.lock(), |iface| iface.context())
     }

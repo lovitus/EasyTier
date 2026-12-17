@@ -204,6 +204,12 @@ impl VirtualTcpSocket for RuntimeTcpSocket {
             RuntimeTcpSocketInner::Unix(_) => None,
         }
     }
+
+    fn set_abortive_close(&mut self) {
+        if let RuntimeTcpSocketInner::Tcp(stream) = &self.inner {
+            let _ = SockRef::from(stream).set_linger(Some(Duration::ZERO));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -357,6 +363,27 @@ pub(crate) async fn connect_tcp(
     Ok(RuntimeTcpSocket::new(stream))
 }
 
+pub(crate) async fn connect_tcp_with_local_callback(
+    options: TcpConnectOptions,
+    on_bound: Box<dyn FnOnce(SocketAddr) -> bool + Send>,
+) -> Result<RuntimeTcpSocket, TunnelError> {
+    let remote_addr = options.remote_addr;
+    let purpose = options.purpose;
+    let mut bind_options = options.bind;
+    if bind_options.local_addr.is_none() {
+        bind_options.local_addr = Some(unspecified_bind_addr(remote_addr));
+    }
+
+    let socket = create_tcp_socket(remote_addr, &bind_options).await?;
+    let bound_addr = socket.local_addr()?;
+    if !on_bound(bound_addr) {
+        return Err(TunnelError::Shutdown);
+    }
+    let stream = socket.connect(remote_addr).await?;
+    prepare_connected_tcp_socket(&stream, purpose)?;
+    Ok(RuntimeTcpSocket::new(stream))
+}
+
 fn prepare_connected_tcp_socket(stream: &TcpStream, purpose: TcpSocketPurpose) -> io::Result<()> {
     match purpose {
         TcpSocketPurpose::ProxyNat => prepare_proxy_tcp_socket(stream),
@@ -374,11 +401,11 @@ fn prepare_connected_tcp_socket(stream: &TcpStream, purpose: TcpSocketPurpose) -
 pub(crate) fn prepare_tunnel_tcp_socket(stream: &TcpStream) {
     const TUNNEL_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
     const TUNNEL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-    // Standard 128 KiB TCP_NOTSENT_LOWAT (2 x 64 KiB max TSO segments): places zero cap on
-    // in-flight cwnd / high-BDP WAN windows while preventing multi-megabyte unsent sk_write_queue
-    // FIFO bloat downstream of MpscTunnel's sparse-flow DRR scheduler.
+    // 32 KiB TCP_NOTSENT_LOWAT: places zero cap on in-flight cwnd / high-BDP WAN windows
+    // while keeping unsent sk_write_queue FIFO bloat tightly bounded downstream of
+    // MpscTunnel's sparse-flow DRR scheduler (essential when L4Mux saturates outer TLS/TCP).
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    const TUNNEL_TCP_NOTSENT_LOWAT_BYTES: u32 = 128 * 1024;
+    const TUNNEL_TCP_NOTSENT_LOWAT_BYTES: u32 = 32 * 1024;
 
     let keepalive = TcpKeepalive::new()
         .with_time(TUNNEL_KEEPALIVE_IDLE)

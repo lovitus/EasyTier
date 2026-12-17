@@ -212,7 +212,8 @@ mod tests {
             | PacketType::L4MuxTcp
             | PacketType::L4MuxUdp
             | PacketType::DataWithKcpSrcModified
-            | PacketType::DataWithQuicSrcModified => assert!((kind as u8) < SOURCE),
+            | PacketType::DataWithQuicSrcModified
+            | PacketType::DataWithL4MuxSrcModified => assert!((kind as u8) < SOURCE),
         };
         for kind in [
             PacketType::Invalid,
@@ -239,6 +240,7 @@ mod tests {
             PacketType::L4MuxUdp,
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
+            PacketType::DataWithL4MuxSrcModified,
         ] {
             check(kind);
         }
@@ -305,6 +307,7 @@ mod tests {
             PacketType::Ping,
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
+            PacketType::DataWithL4MuxSrcModified,
         ] {
             control.mut_peer_manager_header().unwrap().packet_type = kind as u8;
             assert!(parse_source(&wrap_source(0, &control), 1400).is_none());

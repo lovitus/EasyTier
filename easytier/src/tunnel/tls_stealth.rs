@@ -62,7 +62,10 @@ pub const TLS_STEALTH_PREAUTH_EVICT_WATERMARK: usize = 192;
 pub const TLS_STEALTH_MAX_PER_IP_PREAUTH: usize = 8;
 pub const TLS_STEALTH_MAX_FALLBACK_SPLICES: usize = 64;
 const TLS_STEALTH_MAX_EVICTED_DECOY_WRITERS: usize = 64;
-const MAX_PENDING_TLS_WRITE_BYTES: usize = 64 * 1024;
+const MAX_PENDING_TLS_PLAINTEXT_BYTES: usize = 16 * 1024;
+const TLS13_RECORD_OVERHEAD_BYTES: usize = 22;
+const MAX_PENDING_TLS_WRITE_BYTES: usize =
+    MAX_PENDING_TLS_PLAINTEXT_BYTES + 8 * TLS13_RECORD_OVERHEAD_BYTES;
 const READER_CIPHER_BUF_LEN: usize = 32 * 1024;
 
 pub const EKM_LABEL: &[u8] = b"easytier-tls-stealth-v1";
@@ -249,25 +252,38 @@ impl AsyncRead for TlsStealthReader {
 struct TlsChunkDrain<'a> {
     buf: &'a mut BytesMut,
     chunk_lens: &'a mut VecDeque<usize>,
+    remaining_budget: usize,
 }
 
 impl io::Write for TlsChunkDrain<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if !buf.is_empty() {
-            self.buf.extend_from_slice(buf);
-            self.chunk_lens.push_back(buf.len());
+        if buf.is_empty() || self.remaining_budget == 0 {
+            return Ok(0);
         }
-        Ok(buf.len())
+        let take = buf.len().min(self.remaining_budget);
+        self.buf.extend_from_slice(&buf[..take]);
+        self.chunk_lens.push_back(take);
+        self.remaining_budget -= take;
+        Ok(take)
     }
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        if self.remaining_budget == 0 {
+            return Ok(0);
+        }
         let mut written = 0usize;
         for slice in bufs {
-            if !slice.is_empty() {
-                self.buf.extend_from_slice(slice);
-                self.chunk_lens.push_back(slice.len());
-                written += slice.len();
+            if self.remaining_budget == 0 {
+                break;
             }
+            if slice.is_empty() {
+                continue;
+            }
+            let take = slice.len().min(self.remaining_budget);
+            self.buf.extend_from_slice(&slice[..take]);
+            self.chunk_lens.push_back(take);
+            self.remaining_budget -= take;
+            written += take;
         }
         Ok(written)
     }
@@ -296,22 +312,35 @@ impl TlsStealthWriter {
         }
     }
 
-    fn drain_session_tls(&mut self) -> io::Result<()> {
-        if self.pending_buf.is_empty() {
-            self.pending_buf.clear();
-            self.pending_buf.reserve(16 * 1024);
+    fn drain_conn_locked(
+        conn: &mut rustls::Connection,
+        pending_buf: &mut BytesMut,
+        chunk_lens: &mut VecDeque<usize>,
+    ) -> io::Result<()> {
+        if pending_buf.is_empty() {
+            pending_buf.clear();
+            pending_buf.reserve(MAX_PENDING_TLS_WRITE_BYTES);
         }
-        let mut conn = self.shared.conn.lock();
         while conn.wants_write() {
+            let remaining_budget = MAX_PENDING_TLS_WRITE_BYTES.saturating_sub(pending_buf.len());
+            if remaining_budget == 0 {
+                break;
+            }
             let n = conn.write_tls(&mut TlsChunkDrain {
-                buf: &mut self.pending_buf,
-                chunk_lens: &mut self.chunk_lens,
+                buf: pending_buf,
+                chunk_lens,
+                remaining_budget,
             })?;
             if n == 0 {
                 break;
             }
         }
         Ok(())
+    }
+
+    fn drain_session_tls(&mut self) -> io::Result<()> {
+        let mut conn = self.shared.conn.lock();
+        Self::drain_conn_locked(&mut conn, &mut self.pending_buf, &mut self.chunk_lens)
     }
 
     fn consume_pending(&mut self, mut written: usize) {
@@ -388,32 +417,27 @@ impl AsyncWrite for TlsStealthWriter {
         this.shared.writer_waker.register(cx.waker());
         this.drain_session_tls()?;
 
-        let incoming_len = buf.len();
+        // Enforce the bounded user-space ciphertext budget on EVERY call — including
+        // initial admission when pending_buf starts empty — via partial scalar writes
+        // accounting for TLS 1.3 record framing overhead so a backpressured OS TCP
+        // socket can never accumulate > MAX_PENDING_TLS_WRITE_BYTES (~16 KiB) ahead
+        // of sparse control/ping traffic.
         if !this.pending_buf.is_empty() {
             let _ = this.poll_flush_pending_io(cx)?;
-            if !this.pending_buf.is_empty()
-                && this.pending_buf.len().saturating_add(incoming_len) > MAX_PENDING_TLS_WRITE_BYTES
-            {
-                return Poll::Pending;
-            }
+            this.drain_session_tls()?;
         }
+        let avail_cipher = MAX_PENDING_TLS_WRITE_BYTES.saturating_sub(this.pending_buf.len());
+        if avail_cipher <= TLS13_RECORD_OVERHEAD_BYTES {
+            return Poll::Pending;
+        }
+        let max_plain =
+            (avail_cipher - TLS13_RECORD_OVERHEAD_BYTES).min(MAX_PENDING_TLS_PLAINTEXT_BYTES);
+        let capped = &buf[..buf.len().min(max_plain)];
 
         let written = {
-            if this.pending_buf.is_empty() {
-                this.pending_buf.clear();
-                this.pending_buf.reserve(16 * 1024);
-            }
             let mut conn = this.shared.conn.lock();
-            let n = io::Write::write(&mut conn.writer(), buf)?;
-            while conn.wants_write() {
-                let drained = conn.write_tls(&mut TlsChunkDrain {
-                    buf: &mut this.pending_buf,
-                    chunk_lens: &mut this.chunk_lens,
-                })?;
-                if drained == 0 {
-                    break;
-                }
-            }
+            let n = io::Write::write(&mut conn.writer(), capped)?;
+            Self::drain_conn_locked(&mut conn, &mut this.pending_buf, &mut this.chunk_lens)?;
             n
         };
 
@@ -436,32 +460,38 @@ impl AsyncWrite for TlsStealthWriter {
         this.shared.writer_waker.register(cx.waker());
         this.drain_session_tls()?;
 
-        let incoming_len: usize = bufs.iter().map(|b| b.len()).sum();
+        // Enforce MAX_PENDING_TLS_WRITE_BYTES on initial and ongoing vectored admission
+        // via partial vectored writes clipped to the remaining ciphertext budget.
         if !this.pending_buf.is_empty() {
             let _ = this.poll_flush_pending_io(cx)?;
-            if !this.pending_buf.is_empty()
-                && this.pending_buf.len().saturating_add(incoming_len) > MAX_PENDING_TLS_WRITE_BYTES
-            {
-                return Poll::Pending;
+            this.drain_session_tls()?;
+        }
+        let avail_cipher = MAX_PENDING_TLS_WRITE_BYTES.saturating_sub(this.pending_buf.len());
+        if avail_cipher <= TLS13_RECORD_OVERHEAD_BYTES {
+            return Poll::Pending;
+        }
+        let max_plain =
+            (avail_cipher - TLS13_RECORD_OVERHEAD_BYTES).min(MAX_PENDING_TLS_PLAINTEXT_BYTES);
+        let mut clipped = [io::IoSlice::new(&[]); 64];
+        let mut count = 0usize;
+        let mut rem = max_plain;
+        for slice in bufs {
+            if rem == 0 || count == clipped.len() {
+                break;
             }
+            if slice.is_empty() {
+                continue;
+            }
+            let take = slice.len().min(rem);
+            clipped[count] = io::IoSlice::new(&slice[..take]);
+            count += 1;
+            rem -= take;
         }
 
         let written = {
-            if this.pending_buf.is_empty() {
-                this.pending_buf.clear();
-                this.pending_buf.reserve(16 * 1024);
-            }
             let mut conn = this.shared.conn.lock();
-            let n = io::Write::write_vectored(&mut conn.writer(), bufs)?;
-            while conn.wants_write() {
-                let drained = conn.write_tls(&mut TlsChunkDrain {
-                    buf: &mut this.pending_buf,
-                    chunk_lens: &mut this.chunk_lens,
-                })?;
-                if drained == 0 {
-                    break;
-                }
-            }
+            let n = io::Write::write_vectored(&mut conn.writer(), &clipped[..count])?;
+            Self::drain_conn_locked(&mut conn, &mut this.pending_buf, &mut this.chunk_lens)?;
             n
         };
 
@@ -479,9 +509,14 @@ impl AsyncWrite for TlsStealthWriter {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.shared.writer_waker.register(cx.waker());
-        this.drain_session_tls()?;
-        if this.poll_flush_pending_io(cx)?.is_pending() {
-            return Poll::Pending;
+        loop {
+            this.drain_session_tls()?;
+            if this.poll_flush_pending_io(cx)?.is_pending() {
+                return Poll::Pending;
+            }
+            if !this.shared.conn.lock().wants_write() {
+                break;
+            }
         }
         Pin::new(&mut this.io).poll_flush(cx)
     }
@@ -489,25 +524,37 @@ impl AsyncWrite for TlsStealthWriter {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.shared.writer_waker.register(cx.waker());
+        this.drain_session_tls()?;
+        if !this.pending_buf.is_empty() {
+            let _ = this.poll_flush_pending_io(cx)?;
+            this.drain_session_tls()?;
+        }
         if !this.close_queued {
+            let remaining_budget =
+                MAX_PENDING_TLS_WRITE_BYTES.saturating_sub(this.pending_buf.len());
+            if remaining_budget < TLS13_RECORD_OVERHEAD_BYTES + 2 {
+                // Flush existing pending ciphertext before queuing close_notify so
+                // pending_buf never exceeds MAX_PENDING_TLS_WRITE_BYTES.
+                if this.poll_flush_pending_io(cx)?.is_pending() {
+                    return Poll::Pending;
+                }
+                this.drain_session_tls()?;
+            }
             {
                 let mut conn = this.shared.conn.lock();
                 conn.send_close_notify();
-                while conn.wants_write() {
-                    let drained = conn.write_tls(&mut TlsChunkDrain {
-                        buf: &mut this.pending_buf,
-                        chunk_lens: &mut this.chunk_lens,
-                    })?;
-                    if drained == 0 {
-                        break;
-                    }
-                }
+                Self::drain_conn_locked(&mut conn, &mut this.pending_buf, &mut this.chunk_lens)?;
             }
             this.close_queued = true;
         }
-        this.drain_session_tls()?;
-        if this.poll_flush_pending_io(cx)?.is_pending() {
-            return Poll::Pending;
+        loop {
+            this.drain_session_tls()?;
+            if this.poll_flush_pending_io(cx)?.is_pending() {
+                return Poll::Pending;
+            }
+            if !this.shared.conn.lock().wants_write() {
+                break;
+            }
         }
         if Pin::new(&mut this.io).poll_flush(cx)?.is_pending() {
             return Poll::Pending;
@@ -3044,13 +3091,14 @@ mod tests {
 
     #[tokio::test]
     async fn tls_stealth_split_writer_flushes_multi_record_batches_via_vectored_io() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         struct SpyWriteHalf {
             inner: tokio::io::WriteHalf<DuplexStream>,
             vectored_calls: Arc<AtomicUsize>,
             multi_slice_calls: Arc<AtomicUsize>,
             max_slices_seen: Arc<AtomicUsize>,
+            blocked: Arc<AtomicBool>,
         }
 
         impl AsyncWrite for SpyWriteHalf {
@@ -3059,6 +3107,9 @@ mod tests {
                 cx: &mut Context<'_>,
                 buf: &[u8],
             ) -> Poll<io::Result<usize>> {
+                if self.blocked.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
                 Pin::new(&mut self.inner).poll_write(cx, buf)
             }
 
@@ -3067,6 +3118,9 @@ mod tests {
                 cx: &mut Context<'_>,
                 bufs: &[io::IoSlice<'_>],
             ) -> Poll<io::Result<usize>> {
+                if self.blocked.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
                 self.vectored_calls.fetch_add(1, Ordering::Relaxed);
                 if bufs.len() >= 2 {
                     self.multi_slice_calls.fetch_add(1, Ordering::Relaxed);
@@ -3105,6 +3159,7 @@ mod tests {
             vectored_calls: Arc<AtomicUsize>,
             multi_slice_calls: Arc<AtomicUsize>,
             max_slices_seen: Arc<AtomicUsize>,
+            blocked: Arc<AtomicBool>,
         }
 
         impl AsyncRead for VectoredSpySocket {
@@ -3148,6 +3203,7 @@ mod tests {
                         vectored_calls: self.vectored_calls,
                         multi_slice_calls: self.multi_slice_calls,
                         max_slices_seen: self.max_slices_seen,
+                        blocked: self.blocked,
                     }),
                 )
             }
@@ -3168,6 +3224,7 @@ mod tests {
         let vectored_calls = Arc::new(AtomicUsize::new(0));
         let multi_slice_calls = Arc::new(AtomicUsize::new(0));
         let max_slices_seen = Arc::new(AtomicUsize::new(0));
+        let blocked = Arc::new(AtomicBool::new(false));
 
         let client_sock = VectoredSpySocket {
             inner: a,
@@ -3176,6 +3233,7 @@ mod tests {
             vectored_calls: vectored_calls.clone(),
             multi_slice_calls: multi_slice_calls.clone(),
             max_slices_seen: max_slices_seen.clone(),
+            blocked: blocked.clone(),
         };
         let server_sock = DuplexVirtualTcpSocket {
             inner: b,
@@ -3196,23 +3254,25 @@ mod tests {
         let c_stream = TlsStealthStream::new(c_tls.unwrap(), client_addr, server_addr);
         let s_stream = TlsStealthStream::new(s_tls.unwrap(), server_addr, client_addr);
 
-        let (_c_read, mut c_write) = c_stream.into_split();
-        let (mut s_read, _s_write) = s_stream.into_split();
+        let (_c_read, mut c_write, _) = c_stream.into_split_with_notifier();
+        let (mut s_read, _s_write, _) = s_stream.into_split_with_notifier();
         assert!(c_write.is_write_vectored());
 
-        // Write 4 x 16 KiB slices (64 KiB -> 4 full TLS 1.3 records in one write_vectored call!).
-        let chunk_a = vec![0x11u8; 16_384];
-        let chunk_b = vec![0x22u8; 16_384];
-        let chunk_c = vec![0x33u8; 16_384];
-        let chunk_d = vec![0x44u8; 16_384];
-        let slices = [
-            io::IoSlice::new(&chunk_a),
-            io::IoSlice::new(&chunk_b),
-            io::IoSlice::new(&chunk_c),
-            io::IoSlice::new(&chunk_d),
-        ];
-        let written = c_write.write_vectored(&slices).await.unwrap();
-        assert_eq!(written, 65_536);
+        // 1. Enqueue 4 x 4 KiB distinct TLS records while underlying socket is backpressured
+        //    (4 * 4_118 = 16_472 B <= MAX_PENDING_TLS_WRITE_BYTES), then unblock and flush all
+        //    4 TLS records in a single multi-slice poll_write_vectored call.
+        blocked.store(true, Ordering::Release);
+        let rec_a = vec![0xa1u8; 4_096];
+        let rec_b = vec![0xb2u8; 4_096];
+        let rec_c = vec![0xc3u8; 4_096];
+        let rec_d = vec![0xd4u8; 4_096];
+        for rec in [&rec_a, &rec_b, &rec_c, &rec_d] {
+            let n = c_write.write(rec).await.unwrap();
+            assert_eq!(n, 4_096);
+        }
+        assert_eq!(c_write.chunk_lens.len(), 4);
+        assert!(c_write.pending_buf.len() <= MAX_PENDING_TLS_WRITE_BYTES);
+        blocked.store(false, Ordering::Release);
         c_write.flush().await.unwrap();
 
         assert!(vectored_calls.load(Ordering::Relaxed) >= 1);
@@ -3226,12 +3286,308 @@ mod tests {
             max_slices_seen.load(Ordering::Relaxed)
         );
 
+        let mut first_16k = vec![0u8; 16_384];
+        s_read.read_exact(&mut first_16k).await.unwrap();
+        assert_eq!(&first_16k[0..4_096], rec_a.as_slice());
+        assert_eq!(&first_16k[4_096..8_192], rec_b.as_slice());
+        assert_eq!(&first_16k[8_192..12_288], rec_c.as_slice());
+        assert_eq!(&first_16k[12_288..16_384], rec_d.as_slice());
+
+        // 2. A 64 KiB vectored write enforces the 16 KiB per-call plaintext admission cap via
+        //    partial writes while still roundtripping all 65,536 bytes cleanly.
+        let chunk_a = vec![0x11u8; 16_384];
+        let chunk_b = vec![0x22u8; 16_384];
+        let chunk_c = vec![0x33u8; 16_384];
+        let chunk_d = vec![0x44u8; 16_384];
+        let slices = [
+            io::IoSlice::new(&chunk_a),
+            io::IoSlice::new(&chunk_b),
+            io::IoSlice::new(&chunk_c),
+            io::IoSlice::new(&chunk_d),
+        ];
+        let first_written = c_write.write_vectored(&slices).await.unwrap();
+        assert_eq!(first_written, MAX_PENDING_TLS_PLAINTEXT_BYTES);
+        c_write.write_all(&chunk_b).await.unwrap();
+        c_write.write_all(&chunk_c).await.unwrap();
+        c_write.write_all(&chunk_d).await.unwrap();
+        c_write.flush().await.unwrap();
+
         let mut received = vec![0u8; 65_536];
         s_read.read_exact(&mut received).await.unwrap();
         assert_eq!(&received[0..16_384], chunk_a.as_slice());
         assert_eq!(&received[16_384..32_768], chunk_b.as_slice());
         assert_eq!(&received[32_768..49_152], chunk_c.as_slice());
         assert_eq!(&received[49_152..65_536], chunk_d.as_slice());
+    }
+
+    #[tokio::test]
+    async fn tls_stealth_blocked_underlying_writer_caps_retained_ciphertext_at_16k() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockedWriteHalf {
+            inner: tokio::io::WriteHalf<DuplexStream>,
+            blocked: Arc<AtomicBool>,
+        }
+
+        impl AsyncWrite for BlockedWriteHalf {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.blocked.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                if self.blocked.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                let total: usize = bufs.iter().map(|s| s.len()).sum();
+                let mut combined = Vec::with_capacity(total);
+                for s in bufs {
+                    combined.extend_from_slice(s);
+                }
+                Pin::new(&mut self.inner).poll_write(cx, &combined)
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        struct BlockedSpySocket {
+            inner: DuplexStream,
+            local: SocketAddr,
+            peer: SocketAddr,
+            blocked: Arc<AtomicBool>,
+        }
+
+        impl AsyncRead for BlockedSpySocket {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for BlockedSpySocket {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        impl VirtualTcpSocket for BlockedSpySocket {
+            fn into_split(self) -> VirtualTcpSplit {
+                let (r, w) = tokio::io::split(self.inner);
+                (
+                    Box::new(r),
+                    Box::new(BlockedWriteHalf {
+                        inner: w,
+                        blocked: self.blocked,
+                    }),
+                )
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.local)
+            }
+
+            fn peer_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.peer)
+            }
+        }
+
+        crate::utils::init_crypto_provider();
+        let waker = futures::task::noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+
+        // Verify BOTH initial 64 KiB vectored write and initial 64 KiB scalar write when the
+        // underlying socket is already backpressured before pending_buf has any bytes.
+        for use_vectored in [true, false] {
+            let (a, b) = duplex(256 * 1024);
+            let client_addr: SocketAddr = "127.0.0.1:41015".parse().unwrap();
+            let server_addr: SocketAddr = "127.0.0.1:11014".parse().unwrap();
+            let blocked = Arc::new(AtomicBool::new(false));
+
+            let client_sock = BlockedSpySocket {
+                inner: a,
+                local: client_addr,
+                peer: server_addr,
+                blocked: blocked.clone(),
+            };
+            let server_sock = DuplexVirtualTcpSocket {
+                inner: b,
+                local: server_addr,
+                peer: client_addr,
+            };
+
+            let sni = derive_auto_sni("blocked-cap-mesh", None);
+            let server_cfg = build_server_tls_config(&sni, None, None).unwrap();
+            let client_cfg = build_client_tls_config().unwrap();
+            let (c_tls, s_tls) = tokio::join!(
+                TlsConnector::from(client_cfg)
+                    .connect(ServerName::try_from(sni).unwrap(), client_sock),
+                TlsAcceptor::from(server_cfg).accept(server_sock),
+            );
+            let (_c_read, mut c_write, _) =
+                TlsStealthStream::new(c_tls.unwrap(), client_addr, server_addr)
+                    .into_split_with_notifier();
+            let (mut s_read, _s_write, _) =
+                TlsStealthStream::new(s_tls.unwrap(), server_addr, client_addr)
+                    .into_split_with_notifier();
+            assert!(c_write.pending_buf.is_empty());
+
+            // Block underlying writer BEFORE the very first write (pending_buf is empty!).
+            blocked.store(true, Ordering::Release);
+            let batch_a = vec![0x51u8; 16_384];
+            let batch_b = vec![0x52u8; 16_384];
+            let batch_c = vec![0x53u8; 16_384];
+            let batch_d = vec![0x54u8; 16_384];
+            let mut total_accepted = 0usize;
+
+            let first_poll = if use_vectored {
+                let slices = [
+                    io::IoSlice::new(&batch_a),
+                    io::IoSlice::new(&batch_b),
+                    io::IoSlice::new(&batch_c),
+                    io::IoSlice::new(&batch_d),
+                ];
+                Pin::new(&mut c_write).poll_write_vectored(&mut cx, &slices)
+            } else {
+                let mut combined = Vec::with_capacity(65_536);
+                combined.extend_from_slice(&batch_a);
+                combined.extend_from_slice(&batch_b);
+                combined.extend_from_slice(&batch_c);
+                combined.extend_from_slice(&batch_d);
+                Pin::new(&mut c_write).poll_write(&mut cx, &combined)
+            };
+            let Poll::Ready(Ok(first_n)) = first_poll else {
+                panic!("initial write on empty pending_buf must accept bounded prefix");
+            };
+            assert_eq!(first_n, MAX_PENDING_TLS_PLAINTEXT_BYTES);
+            total_accepted += first_n;
+            assert!(
+                c_write.pending_buf.len() <= MAX_PENDING_TLS_WRITE_BYTES,
+                "initial write exceeded MAX_PENDING_TLS_WRITE_BYTES: {} > {}",
+                c_write.pending_buf.len(),
+                MAX_PENDING_TLS_WRITE_BYTES
+            );
+
+            // Repeated writes while blocked must top out strictly <= MAX_PENDING_TLS_WRITE_BYTES
+            // and return Poll::Pending once the ciphertext budget is full.
+            let mut saw_pending = false;
+            for _ in 0..8 {
+                let p = if use_vectored {
+                    let slices = [io::IoSlice::new(&batch_b), io::IoSlice::new(&batch_c)];
+                    Pin::new(&mut c_write).poll_write_vectored(&mut cx, &slices)
+                } else {
+                    Pin::new(&mut c_write).poll_write(&mut cx, &batch_b)
+                };
+                assert!(
+                    c_write.pending_buf.len() <= MAX_PENDING_TLS_WRITE_BYTES,
+                    "retained ciphertext exceeded cap: {} > {}",
+                    c_write.pending_buf.len(),
+                    MAX_PENDING_TLS_WRITE_BYTES
+                );
+                match p {
+                    Poll::Ready(Ok(n)) => total_accepted += n,
+                    Poll::Pending => {
+                        saw_pending = true;
+                        break;
+                    }
+                    other => panic!("unexpected poll result while blocked: {other:?}"),
+                }
+            }
+            assert!(
+                saw_pending,
+                "blocked writer must return Poll::Pending once retained ciphertext reaches cap"
+            );
+
+            // Queue a post-handshake TLS 1.3 control record (KeyUpdate) while the writer is
+            // blocked at cap: draining control traffic must NOT exceed MAX_PENDING_TLS_WRITE_BYTES.
+            c_write
+                .shared
+                .conn
+                .lock()
+                .refresh_traffic_keys()
+                .expect("TLS 1.3 connection supports refresh_traffic_keys");
+            let flush_poll = Pin::new(&mut c_write).poll_flush(&mut cx);
+            assert!(
+                flush_poll.is_pending(),
+                "blocked writer poll_flush with queued KeyUpdate must return Poll::Pending"
+            );
+            assert!(
+                c_write.pending_buf.len() <= MAX_PENDING_TLS_WRITE_BYTES,
+                "KeyUpdate control drain exceeded ciphertext cap: {} > {}",
+                c_write.pending_buf.len(),
+                MAX_PENDING_TLS_WRITE_BYTES
+            );
+
+            // Polling shutdown while blocked at cap must defer/bound close_notify so
+            // pending_buf never exceeds MAX_PENDING_TLS_WRITE_BYTES.
+            let shutdown_poll = Pin::new(&mut c_write).poll_shutdown(&mut cx);
+            assert!(
+                shutdown_poll.is_pending(),
+                "blocked writer poll_shutdown must return Poll::Pending"
+            );
+            assert!(
+                c_write.pending_buf.len() <= MAX_PENDING_TLS_WRITE_BYTES,
+                "poll_shutdown exceeded ciphertext cap: {} > {}",
+                c_write.pending_buf.len(),
+                MAX_PENDING_TLS_WRITE_BYTES
+            );
+
+            // Unblock and confirm every accepted byte + KeyUpdate + close_notify flush cleanly
+            // without corruption or truncation.
+            blocked.store(false, Ordering::Release);
+            let s_read_task = tokio::spawn(async move {
+                let mut received = Vec::new();
+                s_read.read_to_end(&mut received).await.unwrap();
+                received
+            });
+            c_write.shutdown().await.unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(5), s_read_task)
+                .await
+                .expect("server read_to_end must complete cleanly after unblocked shutdown")
+                .unwrap();
+            assert_eq!(received.len(), total_accepted);
+            assert_eq!(&received[..16_384], batch_a.as_slice());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

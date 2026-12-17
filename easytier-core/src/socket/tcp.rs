@@ -36,6 +36,12 @@ pub trait VirtualTcpSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     fn transport_label(&self) -> Option<&str> {
         None
     }
+
+    /// Configure the underlying TCP stream so dropping it sends an abortive
+    /// TCP `RST` (e.g. `SO_LINGER(Some(Duration::ZERO))`) instead of a graceful
+    /// `FIN`. Used when an upstream multiplexed stream terminates abnormally so
+    /// the local application observes `ECONNRESET` rather than silent EOF.
+    fn set_abortive_close(&mut self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +216,33 @@ pub trait VirtualTcpSocketFactory: Send + Sync + 'static {
     type Socket: VirtualTcpSocket;
 
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket>;
+
+    /// Returns `true` when [`Self::connect_tcp_with_local_callback`] binds the
+    /// local socket and invokes `on_bound` **before** transmitting the initial
+    /// TCP `SYN` even when `local_addr` requests an ephemeral port (`0`).
+    fn supports_pre_connect_local_bind(&self) -> bool {
+        false
+    }
+
+    /// Connect a TCP socket while invoking `on_bound` with the local bound
+    /// socket address **before** transmitting the first TCP `SYN` whenever the
+    /// underlying host runtime supports pre-connect binding. Returning `false`
+    /// from `on_bound` aborts the dial before connecting.
+    async fn connect_tcp_with_local_callback(
+        &self,
+        options: TcpConnectOptions,
+        on_bound: Box<dyn FnOnce(SocketAddr) -> bool + Send>,
+    ) -> anyhow::Result<Self::Socket> {
+        let Some(addr) = options.bind.local_addr.filter(|a| a.port() != 0) else {
+            anyhow::bail!(
+                "VirtualTcpSocketFactory does not support pre-connect ephemeral local port callback"
+            );
+        };
+        if !on_bound(addr) {
+            anyhow::bail!("tcp pre-connect local callback rejected {addr}");
+        }
+        self.connect_tcp(options).await
+    }
 }
 
 #[async_trait]

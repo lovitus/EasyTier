@@ -198,6 +198,20 @@ where
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
         self.sockets.connect_tcp(options).await
     }
+
+    fn supports_pre_connect_local_bind(&self) -> bool {
+        self.sockets.supports_pre_connect_local_bind()
+    }
+
+    async fn connect_tcp_with_local_callback(
+        &self,
+        options: TcpConnectOptions,
+        on_bound: Box<dyn FnOnce(SocketAddr) -> bool + Send>,
+    ) -> anyhow::Result<Self::Socket> {
+        self.sockets
+            .connect_tcp_with_local_callback(options, on_bound)
+            .await
+    }
 }
 
 #[async_trait]
@@ -584,5 +598,132 @@ mod tests {
         adapter_b.udp_session_drops_counter().unwrap().add(2);
         assert_eq!(counter_a.get(), 1);
         assert_eq!(counter_b.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn connector_host_adapter_forwards_connect_tcp_with_local_callback_pre_connect() {
+        use std::{
+            io,
+            pin::Pin,
+            sync::atomic::AtomicBool,
+            task::{Context, Poll},
+        };
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct DummyTcpSocket {
+            local_addr: SocketAddr,
+            peer_addr: SocketAddr,
+        }
+
+        impl AsyncRead for DummyTcpSocket {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for DummyTcpSocket {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl crate::socket::tcp::VirtualTcpSocket for DummyTcpSocket {
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.local_addr)
+            }
+
+            fn peer_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.peer_addr)
+            }
+        }
+
+        struct PreConnectCallbackFactory {
+            bound_before_connect: Arc<AtomicBool>,
+            connect_started: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for PreConnectCallbackFactory {
+            type Socket = DummyTcpSocket;
+
+            fn supports_pre_connect_local_bind(&self) -> bool {
+                true
+            }
+
+            async fn connect_tcp(
+                &self,
+                _options: TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                self.connect_started.store(true, Ordering::SeqCst);
+                anyhow::bail!("default connect_tcp fallback must not be used")
+            }
+
+            async fn connect_tcp_with_local_callback(
+                &self,
+                options: TcpConnectOptions,
+                on_bound: Box<dyn FnOnce(SocketAddr) -> bool + Send>,
+            ) -> anyhow::Result<Self::Socket> {
+                let bound_addr: SocketAddr = "198.51.100.2:41234".parse().unwrap();
+                assert!(
+                    !self.connect_started.load(Ordering::SeqCst),
+                    "pre-connect callback must execute before connect starts"
+                );
+                assert!(on_bound(bound_addr));
+                self.bound_before_connect.store(true, Ordering::SeqCst);
+                Ok(DummyTcpSocket {
+                    local_addr: bound_addr,
+                    peer_addr: options.remote_addr,
+                })
+            }
+        }
+
+        let bound_before_connect = Arc::new(AtomicBool::new(false));
+        let connect_started = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(PreConnectCallbackFactory {
+            bound_before_connect: bound_before_connect.clone(),
+            connect_started: connect_started.clone(),
+        });
+        let adapter = ConnectorHostAdapter::new(inner, Arc::new(()));
+        assert!(adapter.supports_pre_connect_local_bind());
+
+        let observed_addr = Arc::new(std::sync::Mutex::new(None));
+        let observed_clone = observed_addr.clone();
+        let sock = adapter
+            .connect_tcp_with_local_callback(
+                TcpConnectOptions::proxy_nat("198.51.100.254:49152".parse().unwrap()),
+                Box::new(move |addr| {
+                    *observed_clone.lock().unwrap() = Some(addr);
+                    true
+                }),
+            )
+            .await
+            .expect("adapter must forward connect_tcp_with_local_callback");
+
+        assert!(bound_before_connect.load(Ordering::SeqCst));
+        assert!(!connect_started.load(Ordering::SeqCst));
+        assert_eq!(
+            *observed_addr.lock().unwrap(),
+            Some("198.51.100.2:41234".parse().unwrap())
+        );
+        assert_eq!(
+            crate::socket::tcp::VirtualTcpSocket::local_addr(&sock).unwrap(),
+            "198.51.100.2:41234".parse().unwrap()
+        );
     }
 }

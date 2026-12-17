@@ -129,6 +129,8 @@ const TUN_READ_ALLOC_STEP: usize = 16 * 1024;
 #[cfg(unix)]
 const UNIX_TUN_SINK_BUFFER_CAP: usize = 64;
 const PEERS_TO_NIC_BATCH_LIMIT: usize = 64;
+const NIC_SHUTDOWN_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const NIC_SHUTDOWN_FLUSH_MAX_PACKETS: usize = 8_192;
 
 fn max_tun_read_len_for_mtu(mtu: u32) -> usize {
     (mtu as usize).max(DEFAULT_TUN_MAX_READ_LEN)
@@ -1440,6 +1442,19 @@ impl NicBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NicFlushOutcome {
+    Flushed,
+    WriteFailed,
+    TimedOut,
+    ChannelClosed,
+}
+
+struct NicFlushRequest {
+    max_wait: std::time::Duration,
+    ack_tx: tokio::sync::oneshot::Sender<NicFlushOutcome>,
+}
+
 pub struct NicCtx {
     global_ctx: ArcGlobalCtx,
     packet_plane: Arc<CorePacketPlane>,
@@ -1449,6 +1464,8 @@ pub struct NicCtx {
 
     backend: NicBackend,
     tasks: JoinSet<()>,
+    peers_to_nic_flush_tx: Option<tokio::sync::mpsc::Sender<NicFlushRequest>>,
+    shutdown_flush_timeout: std::time::Duration,
 
     #[cfg(target_os = "windows")]
     windows_udp_broadcast_relay: Option<AbortOnDropHandle<()>>,
@@ -1495,6 +1512,8 @@ impl NicCtx {
 
             backend,
             tasks: JoinSet::new(),
+            peers_to_nic_flush_tx: None,
+            shutdown_flush_timeout: NIC_SHUTDOWN_FLUSH_TIMEOUT,
 
             #[cfg(target_os = "windows")]
             windows_udp_broadcast_relay: None,
@@ -1540,7 +1559,49 @@ impl NicCtx {
         self.backend.ifname().await
     }
 
+    pub(crate) async fn flush_peers_to_nic(
+        &self,
+        max_wait: std::time::Duration,
+    ) -> NicFlushOutcome {
+        let Some(flush_tx) = self.peers_to_nic_flush_tx.as_ref().cloned() else {
+            return NicFlushOutcome::Flushed;
+        };
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        tokio::time::timeout(max_wait, async move {
+            if flush_tx
+                .send(NicFlushRequest { max_wait, ack_tx })
+                .await
+                .is_err()
+            {
+                return NicFlushOutcome::ChannelClosed;
+            }
+            ack_rx.await.unwrap_or(NicFlushOutcome::ChannelClosed)
+        })
+        .await
+        .unwrap_or(NicFlushOutcome::TimedOut)
+    }
+
     pub(crate) async fn shutdown(&mut self) {
+        match self.flush_peers_to_nic(self.shutdown_flush_timeout).await {
+            NicFlushOutcome::Flushed => {}
+            NicFlushOutcome::WriteFailed => {
+                tracing::warn!(
+                    "native NIC egress flush barrier observed sink write/flush failure during shutdown"
+                );
+            }
+            NicFlushOutcome::TimedOut => {
+                tracing::debug!(
+                    timeout = ?self.shutdown_flush_timeout,
+                    "native NIC egress flush barrier timed out before shutdown cancellation"
+                );
+            }
+            NicFlushOutcome::ChannelClosed => {
+                tracing::debug!(
+                    "native NIC egress writer exited before completing shutdown flush barrier"
+                );
+            }
+        }
+        self.peers_to_nic_flush_tx = None;
         // The forwarding tasks own the TUN stream and sink. Wait until both
         // release the device before another NIC with the same name is created.
         self.tasks.shutdown().await;
@@ -1660,28 +1721,81 @@ impl NicCtx {
     }
 
     fn do_forward_peers_to_nic(&mut self, mut sink: Pin<Box<dyn ZCPacketSink>>) {
+        let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel::<NicFlushRequest>(4);
+        self.peers_to_nic_flush_tx = Some(flush_tx);
+        let shared_member = match &self.backend {
+            NicBackend::Shared(member) => Some(member.clone()),
+            NicBackend::Dedicated(_) => None,
+        };
         let channel = self.peer_packet_receiver.clone();
         let close_notifier = self.close_notifier.clone();
         self.tasks.spawn(async move {
             // unlock until coroutine finished
             let mut channel = channel.lock().await;
             let mut batch = Vec::with_capacity(PEERS_TO_NIC_BATCH_LIMIT);
-            while channel
-                .recv_many(&mut batch, PEERS_TO_NIC_BATCH_LIMIT)
-                .await
-                > 0
-            {
-                for packet in batch.drain(..) {
-                    tracing::trace!(
-                        "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
-                        packet
-                    );
-                    if let Err(ret) = sink.feed(packet.into_tun_packet()).await {
-                        tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
+            let mut flush_open = true;
+            let mut sink_write_failed = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    req = flush_rx.recv(), if flush_open => {
+                        match req {
+                            Some(NicFlushRequest { max_wait, ack_tx }) => {
+                                let flush_started = std::time::Instant::now();
+                                let mut drained = 0usize;
+                                while drained < NIC_SHUTDOWN_FLUSH_MAX_PACKETS {
+                                    let Ok(packet) = channel.try_recv() else {
+                                        break;
+                                    };
+                                    drained += 1;
+                                    tracing::trace!(
+                                        "[USER_PACKET] forward packet from peers to nic (flush). packet: {:?}",
+                                        packet
+                                    );
+                                    if let Err(ret) = sink.feed(packet.into_tun_packet()).await {
+                                        sink_write_failed = true;
+                                        tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
+                                    }
+                                }
+                                if let Err(ret) = sink.flush().await {
+                                    sink_write_failed = true;
+                                    tracing::error!(?ret, "do_forward_tunnel_to_nic flush error");
+                                }
+                                let outcome = if sink_write_failed {
+                                    NicFlushOutcome::WriteFailed
+                                } else if let Some(shared_member) = &shared_member {
+                                    let remaining =
+                                        max_wait.saturating_sub(flush_started.elapsed());
+                                    shared_member.flush_to_tun(remaining).await
+                                } else {
+                                    NicFlushOutcome::Flushed
+                                };
+                                let _ = ack_tx.send(outcome);
+                            }
+                            None => {
+                                flush_open = false;
+                            }
+                        }
                     }
-                }
-                if let Err(ret) = sink.flush().await {
-                    tracing::error!(?ret, "do_forward_tunnel_to_nic flush error");
+                    count = channel.recv_many(&mut batch, PEERS_TO_NIC_BATCH_LIMIT) => {
+                        if count == 0 {
+                            break;
+                        }
+                        for packet in batch.drain(..) {
+                            tracing::trace!(
+                                "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
+                                packet
+                            );
+                            if let Err(ret) = sink.feed(packet.into_tun_packet()).await {
+                                sink_write_failed = true;
+                                tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
+                            }
+                        }
+                        if let Err(ret) = sink.flush().await {
+                            sink_write_failed = true;
+                            tracing::error!(?ret, "do_forward_tunnel_to_nic flush error");
+                        }
+                    }
                 }
             }
             close_notifier.notify_one();
@@ -2144,7 +2258,7 @@ impl NicCtx {
 mod tests {
     use crate::common::{error::Error, global_ctx::tests::get_mock_global_ctx};
 
-    use super::{NicCtx, VirtualNic};
+    use super::{NicCtx, NicFlushOutcome, VirtualNic};
 
     #[test]
     fn udp_fec_mtu_reserves_overhead_once() {
@@ -2612,5 +2726,673 @@ mod tests {
             easytier_core::tunnel::TunnelError::IOError(_)
         ));
         assert!(writes.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn virtual_nic_shutdown_flushes_queued_reset_behind_gated_sink_before_cancelling_writer()
+    {
+        use std::{
+            pin::Pin,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            task::{Context, Poll, Waker},
+            time::Duration,
+        };
+
+        use crate::proto::common::TunnelInfo;
+        use easytier_core::{
+            config::toml::TomlConfig,
+            host::packet::{HostPacket, HostPacketReceiver},
+            packet::ZCPacket,
+            process_runtime::CoreProcessRuntime,
+            tunnel::{StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
+        };
+        use futures::{Sink, Stream};
+        use parking_lot::Mutex as SyncMutex;
+        use tokio::sync::{Mutex, Notify, mpsc};
+
+        use super::{NicBackend, NicCtx, VirtualNic, VirtualNicConfig};
+        use crate::{
+            common::{global_ctx::GlobalCtx, netns::NetNS},
+            instance::test_instance::TestInstance,
+        };
+
+        struct PendingStream;
+        impl Stream for PendingStream {
+            type Item = StreamItem;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+
+        struct GatedNativeSink {
+            pending: Vec<Vec<u8>>,
+            fed: Arc<SyncMutex<Vec<Vec<u8>>>>,
+            flushed: Arc<SyncMutex<Vec<Vec<u8>>>>,
+            gate_armed: Arc<AtomicBool>,
+            fail_flush: Arc<AtomicBool>,
+            flush_entered: Arc<Notify>,
+            flush_waker: Arc<SyncMutex<Option<Waker>>>,
+        }
+
+        impl Sink<ZCPacket> for GatedNativeSink {
+            type Error = TunnelError;
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, item: ZCPacket) -> Result<(), Self::Error> {
+                let bytes = item.payload().to_vec();
+                self.fed.lock().push(bytes.clone());
+                self.pending.push(bytes);
+                Ok(())
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                let this = self.get_mut();
+                if !this.pending.is_empty() && this.gate_armed.load(Ordering::Acquire) {
+                    *this.flush_waker.lock() = Some(cx.waker().clone());
+                    this.flush_entered.notify_one();
+                    return Poll::Pending;
+                }
+                if !this.pending.is_empty() {
+                    if this.fail_flush.load(Ordering::Acquire) {
+                        this.pending.clear();
+                        return Poll::Ready(Err(TunnelError::IOError(std::io::Error::other(
+                            "fatal tun write failure",
+                        ))));
+                    }
+                    let mut flushed = this.flushed.lock();
+                    flushed.extend(this.pending.drain(..));
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        struct GatedTunnel {
+            sink: SyncMutex<Option<GatedNativeSink>>,
+        }
+
+        impl Tunnel for GatedTunnel {
+            fn split(&self) -> (Pin<Box<dyn ZCPacketStream>>, Pin<Box<dyn ZCPacketSink>>) {
+                let sink = self.sink.lock().take().expect("gated sink already taken");
+                (Box::pin(PendingStream), Box::pin(sink))
+            }
+
+            fn info(&self) -> Option<TunnelInfo> {
+                None
+            }
+        }
+
+        let test_inst = TestInstance::new_with_process_runtime(
+            TomlConfig::default(),
+            CoreProcessRuntime::new(),
+        );
+        let packet_plane = test_inst.get_core_instance().packet_plane();
+        let global_ctx = Arc::new(GlobalCtx::new(TomlConfig::default()));
+        let (host_tx, host_rx) = mpsc::channel(16);
+        let receiver = Arc::new(Mutex::new(HostPacketReceiver::new(host_rx)));
+        let close_notifier = Arc::new(Notify::new());
+        let backend = NicBackend::Dedicated(Arc::new(Mutex::new(VirtualNic::new(
+            VirtualNicConfig::new(String::new(), 1380, NetNS::new(None)),
+        ))));
+
+        let mut nic =
+            NicCtx::new_with_backend(global_ctx, packet_plane, receiver, close_notifier, backend);
+        nic.shutdown_flush_timeout = Duration::from_secs(2);
+
+        let fed = Arc::new(SyncMutex::new(Vec::new()));
+        let flushed = Arc::new(SyncMutex::new(Vec::new()));
+        let gate_armed = Arc::new(AtomicBool::new(true));
+        let fail_flush = Arc::new(AtomicBool::new(false));
+        let flush_entered = Arc::new(Notify::new());
+        let flush_waker = Arc::new(SyncMutex::new(None::<Waker>));
+        let tunnel = GatedTunnel {
+            sink: SyncMutex::new(Some(GatedNativeSink {
+                pending: Vec::new(),
+                fed: fed.clone(),
+                flushed: flushed.clone(),
+                gate_armed: gate_armed.clone(),
+                fail_flush: fail_flush.clone(),
+                flush_entered: flush_entered.clone(),
+                flush_waker: flush_waker.clone(),
+            })),
+        };
+        nic.start_tunnel_forwarding(Box::new(tunnel)).unwrap();
+
+        // 1. Send packet 1 and wait until the native sink blocks inside poll_flush.
+        let entered_fut = flush_entered.notified();
+        host_tx
+            .try_send(HostPacket::copy_from_payload(b"stalled-data"))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_fut)
+            .await
+            .expect("gated native sink must enter poll_flush on packet 1");
+        assert!(flushed.lock().is_empty());
+
+        // 2. While the sink is stalled, enqueue the synthetic RST into the still-writable
+        //    host MPSC channel (mirroring DeliveryReceipt confirming channel insertion).
+        host_tx
+            .try_send(HostPacket::copy_from_payload(b"queued-rst"))
+            .expect("host channel must still have writable capacity");
+
+        // 3. Begin NicCtx::shutdown() — it MUST wait on the flush barrier instead of
+        //    cancelling the writer task while queued-rst sits un-flushed in channel/sink.
+        let mut shutdown_task = tokio::spawn(async move {
+            nic.shutdown().await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut shutdown_task)
+                .await
+                .is_err(),
+            "NicCtx::shutdown must wait for native sink flush barrier before cancelling writer"
+        );
+        assert!(flushed.lock().is_empty());
+
+        // 4. Release the native sink gate and verify shutdown finishes ONLY after BOTH
+        //    stalled-data and queued-rst have been fed and flushed.
+        gate_armed.store(false, Ordering::Release);
+        if let Some(waker) = flush_waker.lock().take() {
+            waker.wake();
+        }
+        tokio::time::timeout(Duration::from_secs(2), shutdown_task)
+            .await
+            .expect("NicCtx::shutdown must complete promptly once sink flushes")
+            .unwrap();
+
+        assert_eq!(
+            fed.lock().as_slice(),
+            &[b"stalled-data".to_vec(), b"queued-rst".to_vec()]
+        );
+        assert_eq!(
+            flushed.lock().as_slice(),
+            &[b"stalled-data".to_vec(), b"queued-rst".to_vec()],
+            "native NIC shutdown barrier must flush preceding queued RST before writer cancellation"
+        );
+
+        // Subcase B (Pending -> Err): a fatal sink write/flush error in the preceding active
+        // batch MUST propagate NicFlushOutcome::WriteFailed rather than falsely reporting Flushed.
+        let (err_host_tx, err_host_rx) = mpsc::channel(16);
+        let err_receiver = Arc::new(Mutex::new(HostPacketReceiver::new(err_host_rx)));
+        let err_close = Arc::new(Notify::new());
+        let err_backend = NicBackend::Dedicated(Arc::new(Mutex::new(VirtualNic::new(
+            VirtualNicConfig::new(String::new(), 1380, NetNS::new(None)),
+        ))));
+        let mut err_nic = NicCtx::new_with_backend(
+            Arc::new(GlobalCtx::new(TomlConfig::default())),
+            test_inst.get_core_instance().packet_plane(),
+            err_receiver,
+            err_close,
+            err_backend,
+        );
+        err_nic.shutdown_flush_timeout = Duration::from_secs(2);
+
+        let err_fed = Arc::new(SyncMutex::new(Vec::new()));
+        let err_flushed = Arc::new(SyncMutex::new(Vec::new()));
+        let err_gate = Arc::new(AtomicBool::new(true));
+        let err_fail = Arc::new(AtomicBool::new(true));
+        let err_entered = Arc::new(Notify::new());
+        let err_waker = Arc::new(SyncMutex::new(None::<Waker>));
+        let err_tunnel = GatedTunnel {
+            sink: SyncMutex::new(Some(GatedNativeSink {
+                pending: Vec::new(),
+                fed: err_fed.clone(),
+                flushed: err_flushed.clone(),
+                gate_armed: err_gate.clone(),
+                fail_flush: err_fail.clone(),
+                flush_entered: err_entered.clone(),
+                flush_waker: err_waker.clone(),
+            })),
+        };
+        err_nic
+            .start_tunnel_forwarding(Box::new(err_tunnel))
+            .unwrap();
+
+        let err_entered_fut = err_entered.notified();
+        err_host_tx
+            .try_send(HostPacket::copy_from_payload(b"err-stalled-data"))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), err_entered_fut)
+            .await
+            .expect("error gated sink must enter poll_flush");
+        err_host_tx
+            .try_send(HostPacket::copy_from_payload(b"err-queued-rst"))
+            .unwrap();
+
+        let outcome = {
+            let flush_fut = err_nic.flush_peers_to_nic(Duration::from_secs(2));
+            tokio::pin!(flush_fut);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), &mut flush_fut)
+                    .await
+                    .is_err(),
+                "flush barrier must wait while preceding batch is stalled"
+            );
+            err_gate.store(false, Ordering::Release);
+            if let Some(waker) = err_waker.lock().take() {
+                waker.wake();
+            }
+            tokio::time::timeout(Duration::from_secs(2), &mut flush_fut)
+                .await
+                .expect("flush barrier must finish once gated sink fails")
+        };
+        assert_eq!(
+            outcome,
+            NicFlushOutcome::WriteFailed,
+            "fatal sink flush error must report WriteFailed instead of Flushed or TimedOut"
+        );
+        assert!(err_flushed.lock().is_empty());
+        err_nic.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_virtual_nic_shutdown_flushes_queued_rst_across_dispatcher_and_reports_write_failure()
+     {
+        use std::{
+            net::Ipv4Addr,
+            pin::Pin,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            task::{Context, Poll, Waker},
+            time::Duration,
+        };
+
+        use crate::proto::common::TunnelInfo;
+        use easytier_core::{
+            config::toml::TomlConfig,
+            host::packet::{HostPacket, HostPacketReceiver},
+            packet::ZCPacket,
+            process_runtime::CoreProcessRuntime,
+            tunnel::{StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
+        };
+        use futures::{Sink, SinkExt, Stream};
+        use parking_lot::Mutex as SyncMutex;
+        use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
+        use tokio::sync::{Mutex, Notify, mpsc};
+
+        use super::{NicBackend, NicCtx, NicFlushOutcome, VirtualNicConfig};
+        use crate::{
+            common::{global_ctx::GlobalCtx, netns::NetNS},
+            instance::{shared_virtual_nic::SharedVirtualNicRegistry, test_instance::TestInstance},
+        };
+
+        struct PendingStream;
+        impl Stream for PendingStream {
+            type Item = StreamItem;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+
+        struct GatedPhysicalSink {
+            pending: Vec<Vec<u8>>,
+            flushed: Arc<SyncMutex<Vec<Vec<u8>>>>,
+            gate_armed: Arc<AtomicBool>,
+            fail_flush: Arc<AtomicBool>,
+            flush_entered: Arc<Notify>,
+            flush_waker: Arc<SyncMutex<Option<Waker>>>,
+        }
+
+        impl Sink<ZCPacket> for GatedPhysicalSink {
+            type Error = TunnelError;
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, item: ZCPacket) -> Result<(), Self::Error> {
+                self.pending.push(item.payload().to_vec());
+                Ok(())
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                let this = self.get_mut();
+                if !this.pending.is_empty() && this.gate_armed.load(Ordering::Acquire) {
+                    *this.flush_waker.lock() = Some(cx.waker().clone());
+                    this.flush_entered.notify_one();
+                    return Poll::Pending;
+                }
+                if !this.pending.is_empty() {
+                    if this.fail_flush.load(Ordering::Acquire) {
+                        this.pending.clear();
+                        return Poll::Ready(Err(TunnelError::IOError(std::io::Error::other(
+                            "fatal shared tun write failure",
+                        ))));
+                    }
+                    let mut flushed = this.flushed.lock();
+                    flushed.extend(this.pending.drain(..));
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        struct GatedPhysicalTunnel {
+            sink: SyncMutex<Option<GatedPhysicalSink>>,
+        }
+
+        impl Tunnel for GatedPhysicalTunnel {
+            fn split(&self) -> (Pin<Box<dyn ZCPacketStream>>, Pin<Box<dyn ZCPacketSink>>) {
+                let sink = self.sink.lock().take().expect("gated sink already taken");
+                (Box::pin(PendingStream), Box::pin(sink))
+            }
+
+            fn info(&self) -> Option<TunnelInfo> {
+                None
+            }
+        }
+
+        fn make_ipv4_tcp_packet(rst: bool, seq: i32) -> Vec<u8> {
+            let src = Ipv4Addr::new(198, 51, 100, 2);
+            let dst = Ipv4Addr::new(198, 51, 100, 1);
+            let mut raw = vec![0u8; 40];
+            {
+                let mut ip = Ipv4Packet::new_unchecked(&mut raw[..]);
+                ip.set_version(4);
+                ip.set_header_len(20);
+                ip.set_total_len(40);
+                ip.set_hop_limit(64);
+                ip.set_next_header(IpProtocol::Tcp);
+                ip.set_src_addr(src);
+                ip.set_dst_addr(dst);
+                {
+                    let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+                    tcp.set_src_port(8080);
+                    tcp.set_dst_port(45_000);
+                    tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(seq));
+                    tcp.set_header_len(20);
+                    tcp.set_rst(rst);
+                    tcp.set_ack(!rst);
+                    tcp.fill_checksum(&IpAddress::Ipv4(src), &IpAddress::Ipv4(dst));
+                }
+                ip.fill_checksum();
+            }
+            raw
+        }
+
+        let data_pkt = make_ipv4_tcp_packet(false, 100);
+        let rst_pkt = make_ipv4_tcp_packet(true, 101);
+        let test_inst = TestInstance::new_with_process_runtime(
+            TomlConfig::default(),
+            CoreProcessRuntime::new(),
+        );
+
+        // Subcase A: Real NicCtx + NicBackend::Shared + SharedVirtualNicDispatcher + GatedPhysicalSink.
+        // NicCtx::shutdown() MUST block until the physical TUN sink flushes queued-rst (not return
+        // early when member RingSink::flush() returns Ok).
+        {
+            let flushed = Arc::new(SyncMutex::new(Vec::new()));
+            let gate_armed = Arc::new(AtomicBool::new(true));
+            let fail_flush = Arc::new(AtomicBool::new(false));
+            let flush_entered = Arc::new(Notify::new());
+            let flush_waker = Arc::new(SyncMutex::new(None::<Waker>));
+            let physical_tun = Box::new(GatedPhysicalTunnel {
+                sink: SyncMutex::new(Some(GatedPhysicalSink {
+                    pending: Vec::new(),
+                    flushed: flushed.clone(),
+                    gate_armed: gate_armed.clone(),
+                    fail_flush,
+                    flush_entered: flush_entered.clone(),
+                    flush_waker: flush_waker.clone(),
+                })),
+            });
+
+            let mut registry = SharedVirtualNicRegistry::default();
+            let dev_name = format!("shared-flush-a-{}", uuid::Uuid::new_v4());
+            let close_notifier = Arc::new(Notify::new());
+            let member = registry.create_member(
+                dev_name,
+                VirtualNicConfig::new(String::new(), 1380, NetNS::new(None)),
+                uuid::Uuid::new_v4(),
+                close_notifier.clone(),
+            );
+            member
+                .shared_nic()
+                .lock()
+                .await
+                .install_dispatcher_tunnel_for_test(physical_tun);
+            let member_tunnel = member.register_tunnel_for_test().unwrap();
+
+            let (host_tx, host_rx) = mpsc::channel(16);
+            let mut nic = NicCtx::new_with_backend(
+                Arc::new(GlobalCtx::new(TomlConfig::default())),
+                test_inst.get_core_instance().packet_plane(),
+                Arc::new(Mutex::new(HostPacketReceiver::new(host_rx))),
+                close_notifier,
+                NicBackend::Shared(member),
+            );
+            nic.shutdown_flush_timeout = Duration::from_secs(2);
+            nic.start_tunnel_forwarding(member_tunnel).unwrap();
+
+            let entered_fut = flush_entered.notified();
+            host_tx
+                .try_send(HostPacket::copy_from_payload(&data_pkt))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), entered_fut)
+                .await
+                .expect("shared physical sink must enter poll_flush on packet 1");
+            assert!(flushed.lock().is_empty());
+
+            host_tx
+                .try_send(HostPacket::copy_from_payload(&rst_pkt))
+                .unwrap();
+
+            let mut shutdown_task = tokio::spawn(async move {
+                nic.shutdown().await;
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut shutdown_task)
+                    .await
+                    .is_err(),
+                "shared NicCtx::shutdown must wait for physical TUN sink flush barrier"
+            );
+            assert!(flushed.lock().is_empty());
+
+            gate_armed.store(false, Ordering::Release);
+            if let Some(waker) = flush_waker.lock().take() {
+                waker.wake();
+            }
+            tokio::time::timeout(Duration::from_secs(2), shutdown_task)
+                .await
+                .expect("shared NicCtx::shutdown must finish once physical sink flushes")
+                .unwrap();
+            assert_eq!(
+                flushed.lock().as_slice(),
+                &[data_pkt.clone(), rst_pkt.clone()],
+                "shared-TUN shutdown barrier must deliver queued RST through dispatcher"
+            );
+        }
+
+        // Subcase B: Concurrent unregister + RingSink drop while physical sink is gated and RST
+        // sits unread in the member ring MUST defer removal until physical sink flushes watermark.
+        {
+            let flushed = Arc::new(SyncMutex::new(Vec::new()));
+            let gate_armed = Arc::new(AtomicBool::new(true));
+            let fail_flush = Arc::new(AtomicBool::new(false));
+            let flush_entered = Arc::new(Notify::new());
+            let flush_waker = Arc::new(SyncMutex::new(None::<Waker>));
+            let physical_tun = Box::new(GatedPhysicalTunnel {
+                sink: SyncMutex::new(Some(GatedPhysicalSink {
+                    pending: Vec::new(),
+                    flushed: flushed.clone(),
+                    gate_armed: gate_armed.clone(),
+                    fail_flush,
+                    flush_entered: flush_entered.clone(),
+                    flush_waker: flush_waker.clone(),
+                })),
+            });
+
+            let mut registry = SharedVirtualNicRegistry::default();
+            let dev_name = format!("shared-flush-b-{}", uuid::Uuid::new_v4());
+            let member = registry.create_member(
+                dev_name,
+                VirtualNicConfig::new(String::new(), 1380, NetNS::new(None)),
+                uuid::Uuid::new_v4(),
+                Arc::new(Notify::new()),
+            );
+            member
+                .shared_nic()
+                .lock()
+                .await
+                .install_dispatcher_tunnel_for_test(physical_tun);
+            let member_tunnel = member.register_tunnel_for_test().unwrap();
+            let (_member_stream, mut member_sink) = member_tunnel.split();
+
+            let entered_fut = flush_entered.notified();
+            member_sink
+                .send(ZCPacket::new_with_payload(&data_pkt))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), entered_fut)
+                .await
+                .expect("physical sink must block on packet 1");
+
+            // Push RST into member ring, start flush barrier, then concurrently close
+            // member_sink and enqueue registration Unregister WHILE physical sink is still gated.
+            member_sink
+                .send(ZCPacket::new_with_payload(&rst_pkt))
+                .await
+                .unwrap();
+            let flush_handle = {
+                let member_for_flush = member.clone();
+                tokio::spawn(
+                    async move { member_for_flush.flush_to_tun(Duration::from_secs(2)).await },
+                )
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            member.trigger_unregister_for_test();
+            drop(member_sink);
+            drop(member);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!flush_handle.is_finished());
+
+            gate_armed.store(false, Ordering::Release);
+            if let Some(waker) = flush_waker.lock().take() {
+                waker.wake();
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(2), flush_handle)
+                .await
+                .expect("flush barrier must finish after physical sink unblocks")
+                .unwrap();
+            assert_eq!(outcome, NicFlushOutcome::Flushed);
+            assert_eq!(
+                flushed.lock().as_slice(),
+                &[data_pkt.clone(), rst_pkt.clone()],
+                "concurrent unregister must not discard queued RST prior to flush watermark"
+            );
+        }
+
+        // Subcase C: Physical TUN sink write/flush failure on shared backend MUST propagate
+        // NicFlushOutcome::WriteFailed rather than reporting Flushed.
+        {
+            let flushed = Arc::new(SyncMutex::new(Vec::new()));
+            let gate_armed = Arc::new(AtomicBool::new(true));
+            let fail_flush = Arc::new(AtomicBool::new(true));
+            let flush_entered = Arc::new(Notify::new());
+            let flush_waker = Arc::new(SyncMutex::new(None::<Waker>));
+            let physical_tun = Box::new(GatedPhysicalTunnel {
+                sink: SyncMutex::new(Some(GatedPhysicalSink {
+                    pending: Vec::new(),
+                    flushed: flushed.clone(),
+                    gate_armed: gate_armed.clone(),
+                    fail_flush,
+                    flush_entered: flush_entered.clone(),
+                    flush_waker: flush_waker.clone(),
+                })),
+            });
+
+            let mut registry = SharedVirtualNicRegistry::default();
+            let dev_name = format!("shared-flush-c-{}", uuid::Uuid::new_v4());
+            let close_notifier = Arc::new(Notify::new());
+            let member = registry.create_member(
+                dev_name,
+                VirtualNicConfig::new(String::new(), 1380, NetNS::new(None)),
+                uuid::Uuid::new_v4(),
+                close_notifier.clone(),
+            );
+            member
+                .shared_nic()
+                .lock()
+                .await
+                .install_dispatcher_tunnel_for_test(physical_tun);
+            let member_tunnel = member.register_tunnel_for_test().unwrap();
+
+            let (host_tx, host_rx) = mpsc::channel(16);
+            let mut nic = NicCtx::new_with_backend(
+                Arc::new(GlobalCtx::new(TomlConfig::default())),
+                test_inst.get_core_instance().packet_plane(),
+                Arc::new(Mutex::new(HostPacketReceiver::new(host_rx))),
+                close_notifier,
+                NicBackend::Shared(member),
+            );
+            nic.shutdown_flush_timeout = Duration::from_secs(2);
+            nic.start_tunnel_forwarding(member_tunnel).unwrap();
+
+            let entered_fut = flush_entered.notified();
+            host_tx
+                .try_send(HostPacket::copy_from_payload(&data_pkt))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), entered_fut)
+                .await
+                .expect("failing shared physical sink must enter poll_flush");
+            host_tx
+                .try_send(HostPacket::copy_from_payload(&rst_pkt))
+                .unwrap();
+
+            let outcome = {
+                let flush_fut = nic.flush_peers_to_nic(Duration::from_secs(2));
+                tokio::pin!(flush_fut);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(30), &mut flush_fut)
+                        .await
+                        .is_err(),
+                    "shared flush barrier must wait while physical sink is stalled"
+                );
+                gate_armed.store(false, Ordering::Release);
+                if let Some(waker) = flush_waker.lock().take() {
+                    waker.wake();
+                }
+                tokio::time::timeout(Duration::from_secs(2), &mut flush_fut)
+                    .await
+                    .expect("shared flush barrier must return once physical sink fails")
+            };
+            assert_eq!(
+                outcome,
+                NicFlushOutcome::WriteFailed,
+                "physical TUN write failure on shared backend must report WriteFailed"
+            );
+            assert!(flushed.lock().is_empty());
+            nic.shutdown().await;
+        }
     }
 }

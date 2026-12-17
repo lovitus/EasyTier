@@ -11,6 +11,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+use atomic_shim::AtomicU64;
 use cidr::{Inet, Ipv4Inet, Ipv6Inet};
 use futures::{Sink, SinkExt, Stream, StreamExt, future::poll_fn, task::noop_waker_ref};
 use smoltcp::wire::{
@@ -23,13 +24,15 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::common::error::Error;
+use crate::instance::virtual_nic::NicFlushOutcome;
 #[cfg(any(mobile, all(test, unix)))]
 use crate::instance::virtual_nic::VirtualNic;
 use easytier_core::{
     packet::ZCPacket,
     tunnel::{
-        Tunnel, ZCPacketSink, ZCPacketStream,
+        Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
         ring::{RingSink, RingStream, RingTunnel, create_ring_socket_pair, split_ring_socket},
+        wrapper::TunnelWrapper,
     },
 };
 
@@ -63,6 +66,14 @@ enum SharedVirtualNicControl {
         member_id: SharedVirtualNicMemberId,
         registration_id: SharedVirtualNicMemberRegistrationId,
     },
+    FlushMember {
+        member_id: SharedVirtualNicMemberId,
+        registration_id: SharedVirtualNicMemberRegistrationId,
+        target_seq: u64,
+        deadline: Instant,
+        tracker: Option<Arc<MemberRegistrationFlushTracker>>,
+        ack: oneshot::Sender<NicFlushOutcome>,
+    },
     UpdateSources {
         member_id: SharedVirtualNicMemberId,
         sources: SharedVirtualNicMemberSources,
@@ -74,9 +85,106 @@ enum SharedVirtualNicControl {
     },
 }
 
+fn atomic_fetch_max_u64(cell: &AtomicU64, value: u64) {
+    let mut current = cell.load(Ordering::Acquire);
+    while value > current {
+        match cell.compare_exchange_weak(current, value, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+struct MemberRegistrationFlushTracker {
+    created_at: Instant,
+    enqueued_seq: AtomicU64,
+    flushed_seq: AtomicU64,
+    flush_requested_seq: AtomicU64,
+    flush_deadline_nanos: AtomicU64,
+}
+
+impl MemberRegistrationFlushTracker {
+    fn new() -> Self {
+        Self {
+            created_at: Instant::now(),
+            enqueued_seq: AtomicU64::new(0),
+            flushed_seq: AtomicU64::new(0),
+            flush_requested_seq: AtomicU64::new(0),
+            flush_deadline_nanos: AtomicU64::new(0),
+        }
+    }
+
+    fn record_enqueued(&self) {
+        self.enqueued_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn record_flushed(&self, flushed_seq: u64) {
+        atomic_fetch_max_u64(&self.flushed_seq, flushed_seq);
+    }
+
+    fn request_flush(&self, target_seq: u64, max_wait: Duration) -> Instant {
+        let deadline = Instant::now() + max_wait;
+        let nanos = deadline
+            .saturating_duration_since(self.created_at)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        atomic_fetch_max_u64(&self.flush_deadline_nanos, nanos.max(1));
+        atomic_fetch_max_u64(&self.flush_requested_seq, target_seq);
+        deadline
+    }
+
+    fn requested_deadline(&self) -> Option<Instant> {
+        let nanos = self.flush_deadline_nanos.load(Ordering::Acquire);
+        (nanos > 0).then(|| self.created_at + Duration::from_nanos(nanos))
+    }
+}
+
+struct TrackedMemberRingSink {
+    inner: Pin<Box<dyn ZCPacketSink>>,
+    tracker: Arc<MemberRegistrationFlushTracker>,
+}
+
+impl Sink<ZCPacket> for TrackedMemberRingSink {
+    type Error = TunnelError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.as_mut().poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: ZCPacket) -> Result<(), Self::Error> {
+        self.inner.as_mut().start_send(item)?;
+        self.tracker.record_enqueued();
+        Ok(())
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.as_mut().poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.as_mut().poll_close(cx)
+    }
+}
+
+struct PendingMemberFlushBarrier {
+    target_seq: u64,
+    deadline: Instant,
+    ack: oneshot::Sender<NicFlushOutcome>,
+}
+
+type MemberFlushTrackerMap = HashMap<
+    (
+        SharedVirtualNicMemberId,
+        SharedVirtualNicMemberRegistrationId,
+    ),
+    Arc<MemberRegistrationFlushTracker>,
+>;
+
 #[derive(Clone, Default)]
 pub(super) struct SharedVirtualNicMemberTunnelTable {
     control_sender: Arc<StdMutex<Option<mpsc::UnboundedSender<SharedVirtualNicControl>>>>,
+    trackers: Arc<StdMutex<MemberFlushTrackerMap>>,
+    terminal_flush_outcome: Arc<StdMutex<Option<NicFlushOutcome>>>,
 }
 
 struct SharedVirtualNicMemberTunnelEntry {
@@ -84,15 +192,39 @@ struct SharedVirtualNicMemberTunnelEntry {
     stream: RingStream,
     sink: RingSink,
     close_notifier: Arc<Notify>,
+    flush_tracker: Arc<MemberRegistrationFlushTracker>,
+    consumed_seq: u64,
+    flushed_seq: u64,
+    stream_closed: bool,
+    close_notified: bool,
+    deferred_unregister: bool,
+    pending_flushes: Vec<PendingMemberFlushBarrier>,
 }
 
 impl SharedVirtualNicMemberTunnelTable {
     fn attach_dispatcher(&self, control_sender: mpsc::UnboundedSender<SharedVirtualNicControl>) {
+        *self.terminal_flush_outcome.lock().unwrap() = None;
         *self.control_sender.lock().unwrap() = Some(control_sender);
+    }
+
+    fn set_terminal_flush_outcome(&self, outcome: NicFlushOutcome) {
+        *self.terminal_flush_outcome.lock().unwrap() = Some(outcome);
     }
 
     pub(super) fn detach_dispatcher(&self) {
         self.control_sender.lock().unwrap().take();
+        self.trackers.lock().unwrap().clear();
+    }
+
+    fn remove_tracker(
+        &self,
+        member_id: SharedVirtualNicMemberId,
+        registration_id: SharedVirtualNicMemberRegistrationId,
+    ) {
+        self.trackers
+            .lock()
+            .unwrap()
+            .remove(&(member_id, registration_id));
     }
 
     pub(super) fn register(
@@ -106,16 +238,41 @@ impl SharedVirtualNicMemberTunnelTable {
             .ok_or_else(|| anyhow::anyhow!("shared virtual nic dispatcher is not running"))?;
         let (member_socket, dispatcher_socket) = create_ring_socket_pair(MEMBER_TUNNEL_BUFFER_SIZE);
         let (stream, sink) = split_ring_socket(dispatcher_socket);
+        let flush_tracker = Arc::new(MemberRegistrationFlushTracker::new());
         let entry = SharedVirtualNicMemberTunnelEntry {
             registration_id,
             stream,
             sink,
             close_notifier,
+            flush_tracker: flush_tracker.clone(),
+            consumed_seq: 0,
+            flushed_seq: 0,
+            stream_closed: false,
+            close_notified: false,
+            deferred_unregister: false,
+            pending_flushes: Vec::new(),
         };
-        control_sender
+        self.trackers
+            .lock()
+            .unwrap()
+            .insert((member_id, registration_id), flush_tracker.clone());
+        if control_sender
             .send(SharedVirtualNicControl::Register { member_id, entry })
-            .map_err(|_| anyhow::anyhow!("shared virtual nic dispatcher is not running"))?;
-        Ok(Box::new(RingTunnel::new(member_socket, None)))
+            .is_err()
+        {
+            self.remove_tracker(member_id, registration_id);
+            return Err(anyhow::anyhow!("shared virtual nic dispatcher is not running").into());
+        }
+        let ring_tunnel = RingTunnel::new(member_socket, None);
+        let (member_stream, member_sink) = ring_tunnel.split();
+        Ok(Box::new(TunnelWrapper::new(
+            member_stream,
+            TrackedMemberRingSink {
+                inner: member_sink,
+                tracker: flush_tracker,
+            },
+            None,
+        )))
     }
 
     pub(super) fn unregister(
@@ -128,6 +285,71 @@ impl SharedVirtualNicMemberTunnelTable {
                 member_id,
                 registration_id,
             });
+        } else {
+            self.remove_tracker(member_id, registration_id);
+        }
+    }
+
+    pub(super) async fn flush_member(
+        &self,
+        member_id: SharedVirtualNicMemberId,
+        registration_id: SharedVirtualNicMemberRegistrationId,
+        max_wait: Duration,
+    ) -> NicFlushOutcome {
+        let tracker = self
+            .trackers
+            .lock()
+            .unwrap()
+            .get(&(member_id, registration_id))
+            .cloned();
+        let target_seq = tracker
+            .as_ref()
+            .map_or(0, |t| t.enqueued_seq.load(Ordering::Acquire));
+        let Some(control_sender) = self.control_sender() else {
+            if let Some(outcome) = *self.terminal_flush_outcome.lock().unwrap() {
+                return outcome;
+            }
+            return if target_seq == 0 {
+                NicFlushOutcome::Flushed
+            } else {
+                NicFlushOutcome::ChannelClosed
+            };
+        };
+        let deadline = if let Some(tracker) = &tracker {
+            if target_seq > 0 {
+                tracker.request_flush(target_seq, max_wait)
+            } else {
+                Instant::now() + max_wait
+            }
+        } else {
+            Instant::now() + max_wait
+        };
+        let (ack, rx) = oneshot::channel();
+        if control_sender
+            .send(SharedVirtualNicControl::FlushMember {
+                member_id,
+                registration_id,
+                target_seq,
+                deadline,
+                tracker,
+                ack,
+            })
+            .is_err()
+        {
+            return self
+                .terminal_flush_outcome
+                .lock()
+                .unwrap()
+                .unwrap_or(NicFlushOutcome::ChannelClosed);
+        }
+        match tokio::time::timeout(max_wait, rx).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => self
+                .terminal_flush_outcome
+                .lock()
+                .unwrap()
+                .unwrap_or(NicFlushOutcome::ChannelClosed),
+            Err(_) => NicFlushOutcome::TimedOut,
         }
     }
 
@@ -525,6 +747,7 @@ impl SharedVirtualNicDispatcher {
         let (control_sender, control_receiver) = mpsc::unbounded_channel();
         member_tunnel_table.attach_dispatcher(control_sender.clone());
 
+        let state_member_tunnel_table = member_tunnel_table.clone();
         let task = SharedVirtualNicDispatcherTask {
             tun_stream: Some(tun_stream),
             tun_sink: Some(tun_sink),
@@ -534,7 +757,11 @@ impl SharedVirtualNicDispatcher {
             member_tunnel_table,
             valid,
             ipv4_addresses,
-            state: SharedVirtualNicDispatcherState::default(),
+            last_tun_write_outcome: None,
+            state: SharedVirtualNicDispatcherState {
+                member_tunnel_table: state_member_tunnel_table,
+                ..Default::default()
+            },
         };
 
         Self {
@@ -561,10 +788,12 @@ impl SharedVirtualNicDispatcher {
             tun_sink: None,
             mobile: Some(SharedVirtualNicMobileTun { nic, tun_fd }),
             control_receiver,
-            member_tunnel_table: task_member_tunnel_table,
+            member_tunnel_table: task_member_tunnel_table.clone(),
             valid,
             ipv4_addresses,
+            last_tun_write_outcome: None,
             state: SharedVirtualNicDispatcherState {
+                member_tunnel_table: task_member_tunnel_table,
                 translate_unknown_sources: true,
                 ..Default::default()
             },
@@ -668,6 +897,7 @@ struct SharedVirtualNicDispatcherTask {
     member_tunnel_table: SharedVirtualNicMemberTunnelTable,
     valid: Arc<AtomicBool>,
     ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
+    last_tun_write_outcome: Option<NicFlushOutcome>,
     state: SharedVirtualNicDispatcherState,
 }
 
@@ -682,6 +912,7 @@ impl SharedVirtualNicDispatcherTask {
         loop {
             // Ring polling is synchronous, including packets dropped before TUN I/O.
             tokio::task::consume_budget().await;
+            let next_flush_deadline = self.state.next_flush_deadline();
             tokio::select! {
                 control = self.control_receiver.recv() => {
                     match control {
@@ -700,10 +931,25 @@ impl SharedVirtualNicDispatcherTask {
                         None => break,
                     }
                 }
+                _ = async {
+                    match next_flush_deadline {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.state.expire_overdue_flushes(Instant::now());
+                }
                 (member_id, packet) = self.state.next_member_packet() => {
                     let mut pending_batch = Vec::with_capacity(DISPATCHER_BATCH_LIMIT);
+                    let mut touched: Vec<(SharedVirtualNicMemberId, SharedVirtualNicMemberRegistrationId, u64)> =
+                        Vec::with_capacity(DISPATCHER_BATCH_LIMIT);
                     let mut processed = 1usize;
                     if let Some(packet) = packet {
+                        if let Some((reg_id, consumed_seq)) = self.state.member_consumed_watermark(member_id) {
+                            touched.push((member_id, reg_id, consumed_seq));
+                        }
                         if let Some(prepared) = self.state.prepare_member_packet_to_tun(member_id, packet) {
                             pending_batch.push(prepared);
                         }
@@ -716,6 +962,9 @@ impl SharedVirtualNicDispatcherTask {
                         };
                         processed += 1;
                         if let Some(next_packet) = next_packet {
+                            if let Some((reg_id, consumed_seq)) = self.state.member_consumed_watermark(next_member_id) {
+                                touched.push((next_member_id, reg_id, consumed_seq));
+                            }
                             if let Some(prepared) = self
                                 .state
                                 .prepare_member_packet_to_tun(next_member_id, next_packet)
@@ -726,8 +975,13 @@ impl SharedVirtualNicDispatcherTask {
                             self.state.close_member(next_member_id);
                         }
                     }
-                    if !pending_batch.is_empty() {
+                    if pending_batch.is_empty() {
+                        if !touched.is_empty() {
+                            self.state.on_batch_flushed(&touched, Instant::now());
+                        }
+                    } else {
                         let Some(sink) = self.tun_sink.as_mut() else {
+                            self.last_tun_write_outcome = Some(NicFlushOutcome::WriteFailed);
                             break;
                         };
                         match tokio::time::timeout(DISPATCHER_TUN_WRITE_TIMEOUT, async {
@@ -739,12 +993,16 @@ impl SharedVirtualNicDispatcherTask {
                         })
                         .await
                         {
-                            Ok(Ok(())) => {}
+                            Ok(Ok(())) => {
+                                self.state.on_batch_flushed(&touched, Instant::now());
+                            }
                             Ok(Err(err)) => {
+                                self.last_tun_write_outcome = Some(NicFlushOutcome::WriteFailed);
                                 tracing::error!(?err, "shared virtual nic write to tun failed");
                                 break;
                             }
                             Err(err) => {
+                                self.last_tun_write_outcome = Some(NicFlushOutcome::TimedOut);
                                 tracing::error!(?err, "shared virtual nic write to tun timed out");
                                 break;
                             }
@@ -867,6 +1125,7 @@ impl SharedVirtualNicDispatcherTask {
             }
             Err(err) => {
                 tracing::error!(fd = update.tun_fd, ?err, "failed to replace mobile tun");
+                self.last_tun_write_outcome = Some(NicFlushOutcome::WriteFailed);
                 self.cleanup(true);
                 let _ = update.ack.send(Err(err));
                 false
@@ -881,8 +1140,20 @@ impl SharedVirtualNicDispatcherTask {
             self.valid.store(false, Ordering::Release);
             self.ipv4_addresses.store(Arc::new(BTreeSet::new()));
         }
+        let outcome = self
+            .last_tun_write_outcome
+            .unwrap_or(NicFlushOutcome::ChannelClosed);
+        if let Some(terminal) = self.last_tun_write_outcome {
+            self.member_tunnel_table
+                .set_terminal_flush_outcome(terminal);
+        }
         self.member_tunnel_table.detach_dispatcher();
-        self.state.close_all();
+        self.state.close_all_with_outcome(outcome);
+        while let Ok(control) = self.control_receiver.try_recv() {
+            if let SharedVirtualNicControl::FlushMember { ack, .. } = control {
+                let _ = ack.send(outcome);
+            }
+        }
     }
 }
 
@@ -898,6 +1169,7 @@ async fn await_mobile_open(receiver: oneshot::Receiver<Result<(), Error>>) -> Re
 #[derive(Default)]
 struct SharedVirtualNicDispatcherState {
     members: BTreeMap<SharedVirtualNicMemberId, SharedVirtualNicMemberTunnelEntry>,
+    member_tunnel_table: SharedVirtualNicMemberTunnelTable,
     last_polled_member: SharedVirtualNicMemberId,
     nat_table: SharedVirtualNicNatTable,
     source_table: SharedVirtualNicSourceTable,
@@ -918,6 +1190,23 @@ impl SharedVirtualNicDispatcherState {
                 registration_id,
             } => {
                 self.unregister(member_id, registration_id);
+            }
+            SharedVirtualNicControl::FlushMember {
+                member_id,
+                registration_id,
+                target_seq,
+                deadline,
+                tracker,
+                ack,
+            } => {
+                self.handle_flush_member(
+                    member_id,
+                    registration_id,
+                    target_seq,
+                    deadline,
+                    tracker,
+                    ack,
+                );
             }
             SharedVirtualNicControl::UpdateSources {
                 member_id,
@@ -940,22 +1229,86 @@ impl SharedVirtualNicDispatcherState {
         }
     }
 
+    fn member_consumed_watermark(
+        &self,
+        member_id: SharedVirtualNicMemberId,
+    ) -> Option<(SharedVirtualNicMemberRegistrationId, u64)> {
+        self.members
+            .get(&member_id)
+            .map(|entry| (entry.registration_id, entry.consumed_seq))
+    }
+
+    fn handle_flush_member(
+        &mut self,
+        member_id: SharedVirtualNicMemberId,
+        registration_id: SharedVirtualNicMemberRegistrationId,
+        target_seq: u64,
+        deadline: Instant,
+        tracker: Option<Arc<MemberRegistrationFlushTracker>>,
+        ack: oneshot::Sender<NicFlushOutcome>,
+    ) {
+        let now = Instant::now();
+        let Some(entry) = self
+            .members
+            .get_mut(&member_id)
+            .filter(|e| e.registration_id == registration_id)
+        else {
+            let already_flushed = target_seq == 0
+                || tracker
+                    .as_ref()
+                    .is_some_and(|t| t.flushed_seq.load(Ordering::Acquire) >= target_seq);
+            let outcome = if already_flushed {
+                NicFlushOutcome::Flushed
+            } else {
+                NicFlushOutcome::ChannelClosed
+            };
+            let _ = ack.send(outcome);
+            return;
+        };
+        if entry.flushed_seq >= target_seq {
+            let _ = ack.send(NicFlushOutcome::Flushed);
+            self.maybe_finalize_member(member_id, now);
+            return;
+        }
+        if entry.stream_closed && entry.flushed_seq == entry.consumed_seq {
+            let _ = ack.send(NicFlushOutcome::ChannelClosed);
+            self.maybe_finalize_member(member_id, now);
+            return;
+        }
+        if now >= deadline {
+            let _ = ack.send(NicFlushOutcome::TimedOut);
+            self.maybe_finalize_member(member_id, now);
+            return;
+        }
+        entry.pending_flushes.push(PendingMemberFlushBarrier {
+            target_seq,
+            deadline,
+            ack,
+        });
+    }
+
     fn register(
         &mut self,
         member_id: SharedVirtualNicMemberId,
         entry: SharedVirtualNicMemberTunnelEntry,
     ) {
         let old_entry = self.members.insert(member_id, entry);
-        if old_entry.is_some() {
+        if let Some(mut old_entry) = old_entry {
+            for barrier in old_entry.pending_flushes.drain(..) {
+                let _ = barrier.ack.send(NicFlushOutcome::ChannelClosed);
+            }
+            self.member_tunnel_table
+                .remove_tracker(member_id, old_entry.registration_id);
             self.nat_table.remove_member(member_id);
+            drop(old_entry);
         }
-        drop(old_entry);
     }
 
-    fn unregister(
+    fn finalize_remove_member(
         &mut self,
         member_id: SharedVirtualNicMemberId,
         registration_id: SharedVirtualNicMemberRegistrationId,
+        pending_outcome: NicFlushOutcome,
     ) {
         if self
             .members
@@ -965,18 +1318,211 @@ impl SharedVirtualNicDispatcherState {
         {
             return;
         }
-
-        let entry = self.members.remove(&member_id);
-        drop(entry);
+        if let Some(mut entry) = self.members.remove(&member_id) {
+            for barrier in entry.pending_flushes.drain(..) {
+                let outcome = if entry.flushed_seq >= barrier.target_seq {
+                    NicFlushOutcome::Flushed
+                } else {
+                    pending_outcome
+                };
+                let _ = barrier.ack.send(outcome);
+            }
+            drop(entry);
+        }
+        self.member_tunnel_table
+            .remove_tracker(member_id, registration_id);
         self.nat_table.remove_member(member_id);
         self.source_table.remove_owner(member_id);
     }
 
-    fn close_member(&mut self, member_id: SharedVirtualNicMemberId) {
-        if let Some(entry) = self.members.get(&member_id) {
-            entry.close_notifier.notify_one();
-            self.unregister(member_id, entry.registration_id);
+    fn maybe_finalize_member(&mut self, member_id: SharedVirtualNicMemberId, now: Instant) {
+        let finalize_info = self.members.get(&member_id).and_then(|entry| {
+            if !entry.deferred_unregister {
+                return None;
+            }
+            let required_seq = entry
+                .flush_tracker
+                .flush_requested_seq
+                .load(Ordering::Acquire)
+                .max(
+                    entry
+                        .pending_flushes
+                        .iter()
+                        .map(|b| b.target_seq)
+                        .max()
+                        .unwrap_or(0),
+                );
+            if entry.flushed_seq >= required_seq && entry.pending_flushes.is_empty() {
+                return Some((entry.registration_id, NicFlushOutcome::Flushed));
+            }
+            if entry.stream_closed && entry.flushed_seq == entry.consumed_seq {
+                return Some((entry.registration_id, NicFlushOutcome::ChannelClosed));
+            }
+            let unexpired_barrier = entry.pending_flushes.iter().any(|b| now < b.deadline)
+                || (entry.flushed_seq < required_seq
+                    && entry
+                        .flush_tracker
+                        .requested_deadline()
+                        .is_some_and(|d| now < d));
+            if !unexpired_barrier && entry.flushed_seq == entry.consumed_seq {
+                return Some((entry.registration_id, NicFlushOutcome::TimedOut));
+            }
+            None
+        });
+        if let Some((registration_id, outcome)) = finalize_info {
+            self.finalize_remove_member(member_id, registration_id, outcome);
         }
+    }
+
+    fn on_batch_flushed(
+        &mut self,
+        touched: &[(
+            SharedVirtualNicMemberId,
+            SharedVirtualNicMemberRegistrationId,
+            u64,
+        )],
+        now: Instant,
+    ) {
+        let mut touched_ids = BTreeSet::new();
+        for &(member_id, registration_id, consumed_watermark) in touched {
+            if let Some(entry) = self
+                .members
+                .get_mut(&member_id)
+                .filter(|e| e.registration_id == registration_id)
+            {
+                entry.flushed_seq = entry.flushed_seq.max(consumed_watermark);
+                entry.flush_tracker.record_flushed(entry.flushed_seq);
+                let mut remaining = Vec::new();
+                for barrier in entry.pending_flushes.drain(..) {
+                    if entry.flushed_seq >= barrier.target_seq {
+                        let _ = barrier.ack.send(NicFlushOutcome::Flushed);
+                    } else if entry.stream_closed && entry.flushed_seq == entry.consumed_seq {
+                        let _ = barrier.ack.send(NicFlushOutcome::ChannelClosed);
+                    } else if now >= barrier.deadline {
+                        let _ = barrier.ack.send(NicFlushOutcome::TimedOut);
+                    } else {
+                        remaining.push(barrier);
+                    }
+                }
+                entry.pending_flushes = remaining;
+                touched_ids.insert(member_id);
+            }
+        }
+        for member_id in touched_ids {
+            self.maybe_finalize_member(member_id, now);
+        }
+    }
+
+    fn next_flush_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for entry in self.members.values() {
+            for barrier in &entry.pending_flushes {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(barrier.deadline),
+                    None => barrier.deadline,
+                });
+            }
+            if entry.deferred_unregister {
+                let required_seq = entry
+                    .flush_tracker
+                    .flush_requested_seq
+                    .load(Ordering::Acquire);
+                if entry.flushed_seq < required_seq
+                    && let Some(deadline) = entry.flush_tracker.requested_deadline()
+                {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(deadline),
+                        None => deadline,
+                    });
+                }
+            }
+        }
+        earliest
+    }
+
+    fn expire_overdue_flushes(&mut self, now: Instant) {
+        let member_ids: Vec<SharedVirtualNicMemberId> = self.members.keys().copied().collect();
+        for member_id in member_ids {
+            if let Some(entry) = self.members.get_mut(&member_id) {
+                let mut remaining = Vec::new();
+                for barrier in entry.pending_flushes.drain(..) {
+                    if entry.flushed_seq >= barrier.target_seq {
+                        let _ = barrier.ack.send(NicFlushOutcome::Flushed);
+                    } else if now >= barrier.deadline {
+                        let _ = barrier.ack.send(NicFlushOutcome::TimedOut);
+                    } else {
+                        remaining.push(barrier);
+                    }
+                }
+                entry.pending_flushes = remaining;
+            }
+            self.maybe_finalize_member(member_id, now);
+        }
+    }
+
+    fn unregister(
+        &mut self,
+        member_id: SharedVirtualNicMemberId,
+        registration_id: SharedVirtualNicMemberRegistrationId,
+    ) {
+        let now = Instant::now();
+        let should_defer = {
+            let Some(entry) = self.members.get_mut(&member_id) else {
+                return;
+            };
+            if entry.registration_id != registration_id {
+                return;
+            }
+            let required_seq = entry
+                .flush_tracker
+                .flush_requested_seq
+                .load(Ordering::Acquire)
+                .max(
+                    entry
+                        .pending_flushes
+                        .iter()
+                        .map(|b| b.target_seq)
+                        .max()
+                        .unwrap_or(0),
+                );
+            let unexpired = entry.pending_flushes.iter().any(|b| now < b.deadline)
+                || (entry.flushed_seq < required_seq
+                    && entry
+                        .flush_tracker
+                        .requested_deadline()
+                        .is_some_and(|d| now < d));
+            let has_in_flight_batch_for_barrier = entry.flushed_seq < entry.consumed_seq
+                && (!entry.pending_flushes.is_empty() || entry.flushed_seq < required_seq);
+            if has_in_flight_batch_for_barrier
+                || ((entry.flushed_seq < required_seq || !entry.pending_flushes.is_empty())
+                    && unexpired
+                    && !(entry.stream_closed && entry.flushed_seq == entry.consumed_seq))
+            {
+                entry.deferred_unregister = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_defer {
+            return;
+        }
+        self.finalize_remove_member(member_id, registration_id, NicFlushOutcome::ChannelClosed);
+    }
+
+    fn close_member(&mut self, member_id: SharedVirtualNicMemberId) {
+        let reg_id = {
+            let Some(entry) = self.members.get_mut(&member_id) else {
+                return;
+            };
+            entry.stream_closed = true;
+            if !entry.close_notified {
+                entry.close_notified = true;
+                entry.close_notifier.notify_one();
+            }
+            entry.registration_id
+        };
+        self.unregister(member_id, reg_id);
     }
 
     fn poll_next_member_packet(
@@ -986,15 +1532,33 @@ impl SharedVirtualNicDispatcherState {
         // Resume after the last ready member, wrapping once to keep busy members fair.
         let last = self.last_polled_member;
         for (member_id, entry) in self.members.range_mut((Excluded(last), Unbounded)) {
+            if entry.stream_closed {
+                continue;
+            }
             if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(cx) {
                 self.last_polled_member = *member_id;
-                return Poll::Ready((*member_id, packet.and_then(Result::ok)));
+                let packet = packet.and_then(Result::ok);
+                if packet.is_some() {
+                    entry.consumed_seq = entry.consumed_seq.saturating_add(1);
+                } else {
+                    entry.stream_closed = true;
+                }
+                return Poll::Ready((*member_id, packet));
             }
         }
         for (member_id, entry) in self.members.range_mut((Unbounded, Included(last))) {
+            if entry.stream_closed {
+                continue;
+            }
             if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(cx) {
                 self.last_polled_member = *member_id;
-                return Poll::Ready((*member_id, packet.and_then(Result::ok)));
+                let packet = packet.and_then(Result::ok);
+                if packet.is_some() {
+                    entry.consumed_seq = entry.consumed_seq.saturating_add(1);
+                } else {
+                    entry.stream_closed = true;
+                }
+                return Poll::Ready((*member_id, packet));
             }
         }
         Poll::Pending
@@ -1027,13 +1591,18 @@ impl SharedVirtualNicDispatcherState {
         }
     }
 
-    fn close_all(&mut self) {
+    fn close_all_with_outcome(&mut self, outcome: NicFlushOutcome) {
         let members = std::mem::take(&mut self.members);
         self.nat_table.clear();
         self.source_table.clear();
 
-        for entry in members.into_values() {
-            entry.close_notifier.notify_one();
+        for mut entry in members.into_values() {
+            for barrier in entry.pending_flushes.drain(..) {
+                let _ = barrier.ack.send(outcome);
+            }
+            if !entry.close_notified {
+                entry.close_notifier.notify_one();
+            }
         }
     }
 
@@ -1066,8 +1635,13 @@ impl SharedVirtualNicDispatcherState {
 
     fn send_packet(&mut self, packet: ZCPacket) -> bool {
         let source_owner = self.source_table.owner_of_source(&packet, &self.members);
-        if self.members.len() == 1 {
-            let member_id = *self.members.keys().next().unwrap();
+        let mut active_members = self
+            .members
+            .iter()
+            .filter_map(|(id, entry)| (!entry.deferred_unregister).then_some(*id));
+        if let Some(member_id) = active_members.next()
+            && active_members.next().is_none()
+        {
             // Keep native flow reservations for later members, without creating
             // translations while this member has exclusive use of the TUN.
             let source_owner = source_owner
@@ -1123,7 +1697,11 @@ impl SharedVirtualNicDispatcherState {
         mut packet: ZCPacket,
         translate_source: bool,
     ) -> bool {
-        let Some(entry) = self.members.get_mut(&member_id) else {
+        let Some(entry) = self
+            .members
+            .get_mut(&member_id)
+            .filter(|e| !e.deferred_unregister)
+        else {
             return false;
         };
         // Check queue capacity before allocating a flow, and never await a slow member.
@@ -1483,7 +2061,10 @@ impl SharedVirtualNicSourceTable {
         for (member_id, sources) in &self.member_sources {
             if sources.owns_source(source) {
                 found = true;
-                if active_members.contains_key(member_id) {
+                if active_members
+                    .get(member_id)
+                    .is_some_and(|entry| !entry.deferred_unregister)
+                {
                     return SourceOwner::Active(*member_id);
                 }
             }
@@ -1505,7 +2086,11 @@ impl SharedVirtualNicSourceTable {
 
         let mut first = None;
         for (member_id, sources) in &self.member_sources {
-            if !active_members.contains_key(member_id) || !sources.has_destination(dst) {
+            if active_members
+                .get(member_id)
+                .is_none_or(|entry| entry.deferred_unregister)
+                || !sources.has_destination(dst)
+            {
                 continue;
             }
             if Some(*member_id) == preferred_member {
@@ -1635,9 +2220,7 @@ mod tests {
 
     use super::SharedVirtualNicFlowAddr as FlowAddr;
     use super::*;
-    use easytier_core::tunnel::{
-        TunnelError, ring::create_ring_tunnel_pair, wrapper::TunnelWrapper,
-    };
+    use easytier_core::tunnel::ring::create_ring_tunnel_pair;
     use futures::FutureExt;
     const IPV4_HEADER_MIN_LEN: usize = 20;
     const IPV6_HEADER_LEN: usize = 40;
@@ -1972,6 +2555,13 @@ mod tests {
                 stream,
                 sink,
                 close_notifier: Arc::new(Notify::new()),
+                flush_tracker: Arc::new(MemberRegistrationFlushTracker::new()),
+                consumed_seq: 0,
+                flushed_seq: 0,
+                stream_closed: false,
+                close_notified: false,
+                deferred_unregister: false,
+                pending_flushes: Vec::new(),
             },
             TestMember {
                 stream: member_stream,
@@ -2078,6 +2668,7 @@ mod tests {
             member_tunnel_table: SharedVirtualNicMemberTunnelTable::default(),
             valid: Arc::new(AtomicBool::new(true)),
             ipv4_addresses: Arc::default(),
+            last_tun_write_outcome: None,
             state,
         };
         let handle = tokio::spawn(task.run());
@@ -2121,6 +2712,7 @@ mod tests {
         let (tun_stream, tun_sink) = tunnel.split();
         let (control_sender, control_receiver) = mpsc::unbounded_channel();
         member_tunnel_table.attach_dispatcher(control_sender.clone());
+        let state_member_tunnel_table = member_tunnel_table.clone();
         let task = SharedVirtualNicDispatcherTask {
             mobile: Some(SharedVirtualNicMobileTun {
                 nic: Arc::new(Mutex::new(VirtualNic::new(VirtualNicConfig::new(
@@ -2136,7 +2728,9 @@ mod tests {
             member_tunnel_table,
             valid,
             ipv4_addresses: Arc::default(),
+            last_tun_write_outcome: None,
             state: SharedVirtualNicDispatcherState {
+                member_tunnel_table: state_member_tunnel_table,
                 translate_unknown_sources: true,
                 ..Default::default()
             },

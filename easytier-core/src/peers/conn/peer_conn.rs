@@ -66,6 +66,7 @@ pub type PeerConnId = uuid::Uuid;
 
 pub const TLS_AUTH_V1_FEATURE: &str = "et-tls-auth-v1";
 pub const BRUTAL_RX_BPS_FEATURE_PREFIX: &str = "et-brutal-rx-bps=";
+pub const L4_MUX_TUN_V1_FEATURE: &str = "et-l4-mux-tun-v1";
 
 const MAGIC: u32 = 0xd1e1a5e1;
 const VERSION: u32 = 1;
@@ -381,6 +382,7 @@ pub struct PeerConn {
     established_at: TimeInstant,
     transport_authenticated_aead: Arc<AtomicBool>,
     peer_brutal_rx_bps: Arc<AtomicU64>,
+    remote_supports_l4_mux_tun: Arc<AtomicBool>,
 
     peer_session_store: Arc<PeerSessionStore>,
     my_encrypt_algo: String,
@@ -429,6 +431,7 @@ impl PeerConn {
         let secure_mode_cfg = context.secure_mode();
         let transport_authenticated_aead = Arc::new(AtomicBool::new(false));
         let peer_brutal_rx_bps = Arc::new(AtomicU64::new(0));
+        let remote_supports_l4_mux_tun = Arc::new(AtomicBool::new(false));
         let session_filter = PeerSessionTunnelFilter::new_with_peer_and_transport_auth(
             my_peer_id,
             secure_mode_cfg
@@ -526,6 +529,7 @@ impl PeerConn {
             established_at: TimeInstant::now(),
             transport_authenticated_aead,
             peer_brutal_rx_bps,
+            remote_supports_l4_mux_tun,
 
             peer_session_store,
             my_encrypt_algo,
@@ -569,13 +573,25 @@ impl PeerConn {
         self.peer_brutal_rx_bps.load(Ordering::Acquire)
     }
 
+    pub(crate) fn remote_supports_l4_mux_tun(&self) -> bool {
+        self.remote_supports_l4_mux_tun.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_hybrid_stream_conn(&self) -> bool {
+        self.tunnel_scheme().eq_ignore_ascii_case("quic-hy2")
+            && is_hybrid_stream_tunnel(self.tunnel_info.as_ref(), &self.context.flags())
+    }
+
     fn apply_negotiated_transport_features(&mut self, remote_features: &[String]) {
         self.established_at = TimeInstant::now();
         let mut negotiated_brutal_rx_bps = 0u64;
         let mut remote_has_tls_auth_v1 = false;
+        let mut remote_has_l4_mux_tun_v1 = false;
         for feature in remote_features {
             if feature == TLS_AUTH_V1_FEATURE {
                 remote_has_tls_auth_v1 = true;
+            } else if feature == L4_MUX_TUN_V1_FEATURE {
+                remote_has_l4_mux_tun_v1 = true;
             } else if let Some(raw_bps) = feature.strip_prefix(BRUTAL_RX_BPS_FEATURE_PREFIX)
                 && let Ok(bps) = raw_bps.parse::<u64>()
             {
@@ -584,6 +600,8 @@ impl PeerConn {
         }
         self.peer_brutal_rx_bps
             .store(negotiated_brutal_rx_bps, Ordering::Release);
+        self.remote_supports_l4_mux_tun
+            .store(remote_has_l4_mux_tun_v1, Ordering::Release);
 
         let local_identity = self.context.network_identity();
         let same_network = self
@@ -626,6 +644,14 @@ impl PeerConn {
             .is_some_and(|secret| !secret.is_empty());
         if self.is_transport_authenticated_tunnel() && has_non_empty_secret {
             features.push(TLS_AUTH_V1_FEATURE.to_owned());
+        }
+        if cfg!(feature = "proxy-smoltcp-stack")
+            && self.context.feature_flags().l4_mux
+            && self.context.supports_pre_connect_local_bind()
+            && !self.context.no_tun()
+            && !self.context.force_smoltcp()
+        {
+            features.push(L4_MUX_TUN_V1_FEATURE.to_owned());
         }
         features
     }

@@ -160,6 +160,19 @@ where
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
         self.sockets.connect_tcp(options).await
     }
+
+    fn supports_pre_connect_local_bind(&self) -> bool {
+        VirtualTcpSocketFactory::supports_pre_connect_local_bind(&self.sockets)
+    }
+
+    async fn connect_tcp_with_local_callback(
+        &self,
+        options: TcpConnectOptions,
+        on_bound: Box<dyn FnOnce(SocketAddr) -> bool + Send>,
+    ) -> anyhow::Result<Self::Socket> {
+        VirtualTcpSocketFactory::connect_tcp_with_local_callback(&self.sockets, options, on_bound)
+            .await
+    }
 }
 
 #[async_trait]

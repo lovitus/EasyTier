@@ -146,6 +146,7 @@ fn derive_hash_for_pm_header(
     if packet_type == PacketType::Data as u8
         || packet_type == PacketType::DataWithKcpSrcModified as u8
         || packet_type == PacketType::DataWithQuicSrcModified as u8
+        || packet_type == PacketType::DataWithL4MuxSrcModified as u8
     {
         if !hdr.is_encrypted()
             && !hdr.is_compressed()

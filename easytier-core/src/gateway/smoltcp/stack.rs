@@ -1,8 +1,19 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
 
-use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::{Mutex, mpsc},
+};
 
 use crate::packet::{PAYLOAD_OFFSET_FOR_NIC_PACKET, ZCPacket};
 
@@ -162,6 +173,13 @@ impl SmolTcpStack {
             .map_err(|err| anyhow::anyhow!("send to smoltcp ingress failed: {:?}", err))
     }
 
+    pub fn try_send_ingress(
+        &self,
+        packet: ZCPacket,
+    ) -> Result<(), mpsc::error::TrySendError<ZCPacket>> {
+        self.ingress_tx.try_send(packet)
+    }
+
     pub async fn take_output_rx(&self) -> anyhow::Result<mpsc::Receiver<bytes::BytesMut>> {
         self.output_rx
             .lock()
@@ -170,7 +188,15 @@ impl SmolTcpStack {
             .ok_or_else(|| anyhow::anyhow!("smoltcp output receiver already taken"))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn accept(&self) -> anyhow::Result<(SocketAddr, Box<dyn TcpProxyStream>)> {
+        let (src, stream, _abort) = self.accept_abortable().await?;
+        Ok((src, stream))
+    }
+
+    pub async fn accept_abortable(
+        &self,
+    ) -> anyhow::Result<(SocketAddr, Box<dyn TcpProxyStream>, Arc<AtomicBool>)> {
         let (stream, src) = self
             .listener
             .lock()
@@ -183,7 +209,56 @@ impl SmolTcpStack {
             ?src,
             "smol tcp listener accepted"
         );
-        Ok((src, Box::new(stream)))
+        let abort_on_drop = Arc::new(AtomicBool::new(false));
+        Ok((
+            src,
+            Box::new(AbortableSmolTcpStream {
+                inner: stream,
+                abort_on_drop: abort_on_drop.clone(),
+            }),
+            abort_on_drop,
+        ))
+    }
+}
+
+struct AbortableSmolTcpStream {
+    inner: super::tokio_smoltcp::TcpStream,
+    abort_on_drop: Arc<AtomicBool>,
+}
+
+impl Drop for AbortableSmolTcpStream {
+    fn drop(&mut self) {
+        if self.abort_on_drop.load(Ordering::Acquire) {
+            self.inner.set_abort_on_drop(true);
+        }
+    }
+}
+
+impl AsyncRead for AbortableSmolTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for AbortableSmolTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 

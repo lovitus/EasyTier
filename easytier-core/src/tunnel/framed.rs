@@ -147,7 +147,16 @@ where
             unsafe { this.buf.advance_mut(len) };
 
             match ret {
-                Ok(_) if len == 0 => return Poll::Ready(None),
+                Ok(_) if len == 0 => {
+                    if !this.buf.is_empty() {
+                        this.buf.clear();
+                        return Poll::Ready(Some(Err(TunnelError::IOError(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF with partial frame in FramedReader",
+                        )))));
+                    }
+                    return Poll::Ready(None);
+                }
                 Ok(_) => {}
                 Err(error) => return Poll::Ready(Some(Err(TunnelError::IOError(error)))),
             }
@@ -601,5 +610,43 @@ mod tests {
             matches!(err, TunnelError::InvalidPacket(ref msg) if msg == "body too long"),
             "unexpected error for 65_537-byte frame: {err:?}"
         );
+
+        // 4. EOF with partial header or partial body must yield UnexpectedEof, never clean None.
+        let mut partial_header_reader = FramedReader::new(
+            SplitChunkReader {
+                chunks: VecDeque::from([Bytes::from_static(&[0x10, 0x00])]),
+            },
+            65_536,
+        );
+        let hdr_err = partial_header_reader
+            .next()
+            .await
+            .expect("partial header EOF must yield an error")
+            .unwrap_err();
+        assert!(
+            matches!(hdr_err, TunnelError::IOError(ref ioe) if ioe.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof for partial header, got {hdr_err:?}"
+        );
+        assert!(partial_header_reader.next().await.is_none());
+
+        let mut truncated_body = BytesMut::with_capacity(TCP_TUNNEL_HEADER_SIZE + 8);
+        truncated_body.put_u32_le(64);
+        truncated_body.extend_from_slice(&[0xaa; 8]);
+        let mut partial_body_reader = FramedReader::new(
+            SplitChunkReader {
+                chunks: VecDeque::from([truncated_body.freeze()]),
+            },
+            65_536,
+        );
+        let body_err = partial_body_reader
+            .next()
+            .await
+            .expect("partial body EOF must yield an error")
+            .unwrap_err();
+        assert!(
+            matches!(body_err, TunnelError::IOError(ref ioe) if ioe.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof for partial body, got {body_err:?}"
+        );
+        assert!(partial_body_reader.next().await.is_none());
     }
 }

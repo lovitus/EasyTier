@@ -2,15 +2,17 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use atomic_shim::AtomicU64;
 use cidr::Ipv4Inet;
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::{DashMap, mapref::entry::Entry};
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
+use tokio::sync::Notify;
 
 use crate::packet::{PacketType, ZCPacket};
 
@@ -23,6 +25,7 @@ pub(crate) enum TcpProxyMode {
     Tcp,
     KcpSrc,
     QuicSrc,
+    L4MuxSrc,
 }
 
 impl TcpProxyMode {
@@ -31,6 +34,7 @@ impl TcpProxyMode {
             Self::Tcp => 8899,
             Self::KcpSrc => 8900,
             Self::QuicSrc => 8901,
+            Self::L4MuxSrc => 8902,
         }
     }
 }
@@ -60,24 +64,47 @@ struct TcpNatFlowKey {
     mapped_dst: SocketAddr,
 }
 
+const CLAIM_UNCLAIMED: u8 = 0;
+const CLAIM_CLAIMED: u8 = 1;
+const CLAIM_ABORTED: u8 = 2;
+
 #[derive(Debug)]
 pub(crate) struct TcpNatEntry {
     id: TcpNatEntryId,
     flow: TcpNatFlowKey,
     translated_src: SocketAddr,
+    local_src_rewritten: bool,
+    local_client: bool,
     real_dst: SocketAddr,
+    admission_generation: u64,
+    claim_state: AtomicU8,
+    client_rst_aborted: AtomicBool,
+    client_rst_notify: Notify,
     start_time: Instant,
     start_time_unix_secs: u64,
     state: AtomicCell<TcpNatEntryState>,
 }
 
 impl TcpNatEntry {
-    fn new(flow: TcpNatFlowKey, translated_src: SocketAddr, real_dst: SocketAddr) -> Self {
+    fn new(
+        flow: TcpNatFlowKey,
+        translated_src: SocketAddr,
+        local_src_rewritten: bool,
+        local_client: bool,
+        real_dst: SocketAddr,
+        admission_generation: u64,
+    ) -> Self {
         Self {
             id: uuid::Uuid::new_v4(),
             flow,
             translated_src,
+            local_src_rewritten,
+            local_client,
             real_dst,
+            admission_generation,
+            claim_state: AtomicU8::new(CLAIM_UNCLAIMED),
+            client_rst_aborted: AtomicBool::new(false),
+            client_rst_notify: Notify::new(),
             start_time: Instant::now(),
             start_time_unix_secs: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -103,12 +130,31 @@ impl TcpNatEntry {
         self.flow.mapped_dst
     }
 
+    pub fn admission_generation(&self) -> u64 {
+        self.admission_generation
+    }
+
     pub fn state(&self) -> TcpNatEntryState {
         self.state.load()
     }
 
     pub fn set_state(&self, state: TcpNatEntryState) {
         self.state.store(state);
+    }
+
+    pub(crate) fn signal_client_rst(&self) {
+        self.client_rst_aborted.store(true, Ordering::Release);
+        self.client_rst_notify.notify_waiters();
+    }
+
+    pub(crate) async fn wait_client_rst(&self) {
+        loop {
+            let notified = self.client_rst_notify.notified();
+            if self.client_rst_aborted.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn snapshot(&self) -> TcpNatEntrySnapshot {
@@ -126,6 +172,7 @@ impl TcpNatEntry {
 pub(crate) struct TcpProxyPeerContext {
     pub local_inet: Option<Ipv4Inet>,
     pub virtual_ipv4: Option<Ipv4Addr>,
+    pub fake_local_ipv4: Option<Ipv4Addr>,
     pub local_port: u16,
     pub enable_exit_node: bool,
     pub no_tun: bool,
@@ -137,7 +184,6 @@ pub(crate) struct TcpProxyNicContext {
     pub local_inet: Option<Ipv4Inet>,
     pub local_port: u16,
     pub my_peer_id: u32,
-    pub smoltcp_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +201,7 @@ pub(crate) struct TcpProxyEngine {
     flow_map: DashMap<TcpNatFlowKey, Arc<TcpNatEntry>>,
     translated_src_map: DashMap<SocketAddr, Arc<TcpNatEntry>>,
     conn_map: DashMap<uuid::Uuid, Arc<TcpNatEntry>>,
+    abortive_src_teardowns: AtomicU64,
 }
 
 impl TcpProxyEngine {
@@ -166,7 +213,26 @@ impl TcpProxyEngine {
             flow_map: DashMap::new(),
             translated_src_map: DashMap::new(),
             conn_map: DashMap::new(),
+            abortive_src_teardowns: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn record_abortive_src_teardown(&self) {
+        self.abortive_src_teardowns.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn active_connected_and_aborted_counts(&self) -> (usize, u64) {
+        let active = self
+            .flow_map
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.value().state(),
+                    TcpNatEntryState::ConnectingDst | TcpNatEntryState::Connected
+                )
+            })
+            .count();
+        (active, self.abortive_src_teardowns.load(Ordering::Acquire))
     }
 
     pub fn set_local_port(&self, port: u16) {
@@ -177,10 +243,14 @@ impl TcpProxyEngine {
         self.local_port.load(Ordering::Relaxed)
     }
 
-    fn allocate_entry(
+    fn allocate_entry_with_src(
         &self,
         flow: TcpNatFlowKey,
+        translated_src_ip: IpAddr,
+        local_src_rewritten: bool,
+        local_client: bool,
         real_dst: SocketAddr,
+        admission_generation: u64,
     ) -> Option<Arc<TcpNatEntry>> {
         let local_port = self.local_port();
         for _ in 0..u16::MAX {
@@ -193,43 +263,105 @@ impl TcpProxyEngine {
             if translated_port == local_port {
                 continue;
             }
-            let translated_src = SocketAddr::new(flow.src.ip(), translated_port);
+            let translated_src = SocketAddr::new(translated_src_ip, translated_port);
             let Entry::Vacant(slot) = self.translated_src_map.entry(translated_src) else {
                 continue;
             };
-            let entry = Arc::new(TcpNatEntry::new(flow, translated_src, real_dst));
+            let entry = Arc::new(TcpNatEntry::new(
+                flow,
+                translated_src,
+                local_src_rewritten,
+                local_client,
+                real_dst,
+                admission_generation,
+            ));
             slot.insert(entry.clone());
             return Some(entry);
         }
         None
     }
 
+    #[cfg(test)]
+    fn allocate_entry(
+        &self,
+        flow: TcpNatFlowKey,
+        real_dst: SocketAddr,
+    ) -> Option<Arc<TcpNatEntry>> {
+        self.allocate_entry_with_src(flow, flow.src.ip(), false, false, real_dst, 0)
+    }
+
+    fn entry_for_syn_with_src(
+        &self,
+        flow: TcpNatFlowKey,
+        translated_src_ip: IpAddr,
+        local_src_rewritten: bool,
+        local_client: bool,
+        real_dst: SocketAddr,
+        admission_generation: u64,
+    ) -> Option<(Arc<TcpNatEntry>, bool)> {
+        match self.flow_map.entry(flow) {
+            Entry::Occupied(mut slot) => {
+                let entry = slot.get();
+                if admission_generation != 0
+                    && entry.admission_generation != 0
+                    && admission_generation < entry.admission_generation
+                {
+                    return None;
+                }
+                let superseded_syn_generation = admission_generation != 0
+                    && entry.admission_generation != 0
+                    && admission_generation > entry.admission_generation
+                    && entry.state() == TcpNatEntryState::SynReceived;
+                if !superseded_syn_generation
+                    && !matches!(
+                        entry.state(),
+                        TcpNatEntryState::ClosingSrc
+                            | TcpNatEntryState::ClosingDst
+                            | TcpNatEntryState::Closed
+                    )
+                {
+                    return Some((entry.clone(), false));
+                }
+                if superseded_syn_generation {
+                    let old_id = entry.id();
+                    let old_translated = entry.translated_src;
+                    entry.set_state(TcpNatEntryState::Closed);
+                    self.translated_src_map
+                        .remove_if(&old_translated, |_, cur| cur.id == old_id);
+                }
+                let entry = self.allocate_entry_with_src(
+                    flow,
+                    translated_src_ip,
+                    local_src_rewritten,
+                    local_client,
+                    real_dst,
+                    admission_generation,
+                )?;
+                slot.insert(entry.clone());
+                Some((entry, true))
+            }
+            Entry::Vacant(slot) => {
+                let entry = self.allocate_entry_with_src(
+                    flow,
+                    translated_src_ip,
+                    local_src_rewritten,
+                    local_client,
+                    real_dst,
+                    admission_generation,
+                )?;
+                slot.insert(entry.clone());
+                Some((entry, true))
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn entry_for_syn(
         &self,
         flow: TcpNatFlowKey,
         real_dst: SocketAddr,
     ) -> Option<(Arc<TcpNatEntry>, bool)> {
-        match self.flow_map.entry(flow) {
-            Entry::Occupied(mut slot) => {
-                let entry = slot.get();
-                if !matches!(
-                    entry.state(),
-                    TcpNatEntryState::ClosingSrc
-                        | TcpNatEntryState::ClosingDst
-                        | TcpNatEntryState::Closed
-                ) {
-                    return Some((entry.clone(), false));
-                }
-                let entry = self.allocate_entry(flow, real_dst)?;
-                slot.insert(entry.clone());
-                Some((entry, true))
-            }
-            Entry::Vacant(slot) => {
-                let entry = self.allocate_entry(flow, real_dst)?;
-                slot.insert(entry.clone());
-                Some((entry, true))
-            }
-        }
+        self.entry_for_syn_with_src(flow, flow.src.ip(), false, false, real_dst, 0)
     }
 
     pub fn check_packet_from_peer_fast(
@@ -239,7 +371,7 @@ impl TcpProxyEngine {
     ) -> bool {
         match mode {
             TcpProxyMode::Tcp => !self.cidr_table.is_empty() || ctx.enable_exit_node || ctx.no_tun,
-            TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => true,
+            TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc | TcpProxyMode::L4MuxSrc => true,
         }
     }
 
@@ -274,47 +406,84 @@ impl TcpProxyEngine {
                 hdr.packet_type == PacketType::DataWithQuicSrcModified as u8
                     && hdr.from_peer_id == hdr.to_peer_id
             }
+            TcpProxyMode::L4MuxSrc => {
+                hdr.packet_type == PacketType::DataWithL4MuxSrcModified as u8
+                    && hdr.from_peer_id == hdr.to_peer_id
+            }
         };
         if !allowed_packet_type {
             return TcpProxyPacketAction::Pass;
         }
 
-        let Ok(ip_packet) = Ipv4Packet::new_checked(packet.payload()) else {
-            return TcpProxyPacketAction::Pass;
+        let (source_ip, source_port, dest_ip, dest_port, is_syn, is_rst) = {
+            let Ok(ip_packet) = Ipv4Packet::new_checked(packet.payload()) else {
+                return TcpProxyPacketAction::Pass;
+            };
+            if ip_packet.version() != 4
+                || ip_packet.next_header() != IpProtocol::Tcp
+                || ip_packet.more_frags()
+                || ip_packet.frag_offset() != 0
+            {
+                return TcpProxyPacketAction::Pass;
+            }
+            let Ok(tcp_packet) = TcpPacket::new_checked(ip_packet.payload()) else {
+                return TcpProxyPacketAction::Pass;
+            };
+            (
+                ip_packet.src_addr(),
+                tcp_packet.src_port(),
+                ip_packet.dst_addr(),
+                tcp_packet.dst_port(),
+                tcp_packet.syn() && !tcp_packet.ack(),
+                tcp_packet.rst(),
+            )
         };
-        if ip_packet.version() != 4 || ip_packet.next_header() != IpProtocol::Tcp {
-            return TcpProxyPacketAction::Pass;
-        }
-        let origin_ip = ip_packet.dst_addr();
 
-        let Some(real_dst_ip) =
-            self.real_dst_ip_for_mode(mode, origin_ip, hdr.is_exit_node(), &ctx)
+        let Some(real_dst_ip) = self.real_dst_ip_for_mode(mode, dest_ip, hdr.is_exit_node(), &ctx)
         else {
             return TcpProxyPacketAction::Pass;
         };
 
-        let hdr = packet
-            .mut_peer_manager_header()
-            .expect("peer manager header");
-        hdr.packet_type = PacketType::Data as u8;
-
-        let payload_bytes = packet.mut_payload();
-        let ip_packet = Ipv4Packet::new_checked(&payload_bytes[..]).expect("checked ipv4 packet");
-        let tcp_packet = TcpPacket::new_checked(ip_packet.payload()).expect("checked tcp packet");
-
-        let source_ip = ip_packet.src_addr();
-        let source_port = tcp_packet.src_port();
-        let dest_ip = ip_packet.dst_addr();
-        let dest_port = tcp_packet.dst_port();
         let flow = TcpNatFlowKey {
             src: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
             mapped_dst: SocketAddr::V4(SocketAddrV4::new(dest_ip, dest_port)),
         };
 
-        let is_syn = tcp_packet.syn() && !tcp_packet.ack();
         let (entry, new_syn) = if is_syn {
+            let local_src_rewritten = !ctx.smoltcp_enabled && source_ip == local_ip;
+            let authorized_source_mode = matches!(
+                mode,
+                TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc | TcpProxyMode::L4MuxSrc
+            );
+            let local_client = local_src_rewritten
+                || (authorized_source_mode
+                    && (ctx.virtual_ipv4 == Some(source_ip) || source_ip == local_ip));
+            let translated_src_ip = if local_src_rewritten {
+                let Some(fake_ip) = ctx.fake_local_ipv4 else {
+                    return if mode == TcpProxyMode::Tcp {
+                        TcpProxyPacketAction::Pass
+                    } else {
+                        TcpProxyPacketAction::Drop
+                    };
+                };
+                IpAddr::V4(fake_ip)
+            } else {
+                IpAddr::V4(source_ip)
+            };
             let real_dst = SocketAddr::V4(SocketAddrV4::new(real_dst_ip, dest_port));
-            let Some(entry) = self.entry_for_syn(flow, real_dst) else {
+            let admission_generation = if mode == TcpProxyMode::L4MuxSrc {
+                packet.l4_mux_tun_generation().unwrap_or(0)
+            } else {
+                0
+            };
+            let Some(entry) = self.entry_for_syn_with_src(
+                flow,
+                translated_src_ip,
+                local_src_rewritten,
+                local_client,
+                real_dst,
+                admission_generation,
+            ) else {
                 tracing::error!(?flow, "tcp proxy translated source ports exhausted");
                 return TcpProxyPacketAction::Drop;
             };
@@ -323,8 +492,26 @@ impl TcpProxyEngine {
             let Some(entry) = self.flow_map.get(&flow) else {
                 return TcpProxyPacketAction::Pass;
             };
-            (entry.clone(), false)
+            let entry = entry.clone();
+            if mode == TcpProxyMode::L4MuxSrc
+                && packet.l4_mux_tun_generation().unwrap_or(0) != entry.admission_generation
+            {
+                return TcpProxyPacketAction::Drop;
+            }
+            if mode == TcpProxyMode::L4MuxSrc && is_rst {
+                entry.signal_client_rst();
+            }
+            (entry, false)
         };
+
+        let IpAddr::V4(translated_src_v4) = entry.translated_src.ip() else {
+            return TcpProxyPacketAction::Drop;
+        };
+
+        let hdr = packet
+            .mut_peer_manager_header()
+            .expect("peer manager header");
+        hdr.packet_type = PacketType::Data as u8;
 
         if new_syn {
             tracing::info!(
@@ -336,9 +523,10 @@ impl TcpProxyEngine {
             );
         }
 
+        let payload_bytes = packet.mut_payload();
         let mut ip_packet = Ipv4Packet::new_checked(payload_bytes).expect("checked ipv4 packet");
-        if !ctx.smoltcp_enabled && source_ip == local_ip {
-            ip_packet.set_src_addr(Self::fake_local_ipv4(&local_inet));
+        if entry.local_src_rewritten {
+            ip_packet.set_src_addr(translated_src_v4);
         }
         ip_packet.set_dst_addr(local_ip);
         let source = ip_packet.src_addr();
@@ -372,6 +560,8 @@ impl TcpProxyEngine {
         if ip_packet.version() != 4
             || ip_packet.src_addr() != local_ip
             || ip_packet.next_header() != IpProtocol::Tcp
+            || ip_packet.more_frags()
+            || ip_packet.frag_offset() != 0
         {
             return false;
         }
@@ -383,16 +573,10 @@ impl TcpProxyEngine {
             return false;
         }
 
-        let mut dst_addr = SocketAddr::V4(SocketAddrV4::new(
+        let dst_addr = SocketAddr::V4(SocketAddrV4::new(
             ip_packet.dst_addr(),
             tcp_packet.dst_port(),
         ));
-        let mut need_transform_dst = false;
-
-        if !ctx.smoltcp_enabled && dst_addr.ip() == Self::fake_local_ipv4(&local_inet) {
-            dst_addr.set_ip(IpAddr::V4(local_ip));
-            need_transform_dst = true;
-        }
 
         tracing::trace!(?dst_addr, "tcp packet try find entry");
         let Some(entry) = self.translated_src_map.get(&dst_addr) else {
@@ -404,20 +588,26 @@ impl TcpProxyEngine {
         let IpAddr::V4(mapped_dst_ip) = entry.mapped_dst().ip() else {
             panic!("v4 nat entry src ip is not v4");
         };
+        let IpAddr::V4(orig_src_ip) = entry.src().ip() else {
+            panic!("v4 nat entry orig src ip is not v4");
+        };
+        let need_transform_dst = entry.local_src_rewritten;
+        let is_local_client = entry.local_client;
 
         let hdr = zc_packet
             .mut_peer_manager_header()
             .expect("peer manager header");
         hdr.set_no_proxy(true);
-        if need_transform_dst {
+        if is_local_client {
             hdr.to_peer_id = ctx.my_peer_id.into();
+            zc_packet.set_local_synthetic_reply(true);
         }
 
         let mut ip_packet =
             Ipv4Packet::new_checked(zc_packet.mut_payload()).expect("checked ipv4 packet");
         ip_packet.set_src_addr(mapped_dst_ip);
         if need_transform_dst {
-            ip_packet.set_dst_addr(local_ip);
+            ip_packet.set_dst_addr(orig_src_ip);
         }
         let dst = ip_packet.dst_addr();
 
@@ -436,16 +626,9 @@ impl TcpProxyEngine {
 
     pub fn accept_connection(
         &self,
-        mut socket_addr: SocketAddr,
-        virtual_inet: Option<Ipv4Inet>,
+        socket_addr: SocketAddr,
+        _virtual_inet: Option<Ipv4Inet>,
     ) -> Option<Arc<TcpNatEntry>> {
-        if let Some(my_ip_inet) = virtual_inet {
-            let my_ip = my_ip_inet.address();
-            if socket_addr.ip() == Self::fake_local_ipv4(&my_ip_inet) {
-                socket_addr.set_ip(IpAddr::V4(my_ip));
-            }
-        }
-
         let entry = self.translated_src_map.get(&socket_addr)?.clone();
         if entry
             .state
@@ -524,6 +707,159 @@ impl TcpProxyEngine {
             .contains_key(&TcpNatFlowKey { src, mapped_dst })
     }
 
+    pub fn tcp_proxy_flow_generation(
+        &self,
+        src: SocketAddr,
+        mapped_dst: SocketAddr,
+    ) -> Option<u64> {
+        self.flow_map
+            .get(&TcpNatFlowKey { src, mapped_dst })
+            .map(|entry| entry.admission_generation)
+    }
+
+    /// Returns `true` only when a flow is actively establishing or established
+    /// (excluding `ClosingSrc`, `ClosingDst`, and `Closed` entries so a fresh
+    /// `SYN` reusing a closed 4-tuple enters normal admission instead of
+    /// bypassing deferred setup).
+    #[cfg(test)]
+    pub fn is_active_tcp_proxy_flow(&self, src: SocketAddr, mapped_dst: SocketAddr) -> bool {
+        self.active_tcp_proxy_flow_generation(src, mapped_dst)
+            .is_some()
+    }
+
+    pub fn active_tcp_proxy_flow_generation(
+        &self,
+        src: SocketAddr,
+        mapped_dst: SocketAddr,
+    ) -> Option<u64> {
+        self.flow_map
+            .get(&TcpNatFlowKey { src, mapped_dst })
+            .and_then(|entry| {
+                (!matches!(
+                    entry.state(),
+                    TcpNatEntryState::ClosingSrc
+                        | TcpNatEntryState::ClosingDst
+                        | TcpNatEntryState::Closed
+                ))
+                .then_some(entry.admission_generation)
+            })
+    }
+
+    /// Retires original-tuple forward-flow ownership (`flow_map`) for a
+    /// closing/closed entry so a replacement L3 connection reusing the same
+    /// 4-tuple within the teardown linger window is never captured, while
+    /// keeping `translated_src_map` intact for reverse-translating the old
+    /// synthetic listener's final teardown packets.
+    pub fn retire_closed_flow(&self, src: SocketAddr, mapped_dst: SocketAddr) -> bool {
+        self.flow_map
+            .remove_if(&TcpNatFlowKey { src, mapped_dst }, |_, entry| {
+                matches!(
+                    entry.state(),
+                    TcpNatEntryState::ClosingSrc
+                        | TcpNatEntryState::ClosingDst
+                        | TcpNatEntryState::Closed
+                )
+            })
+            .is_some()
+    }
+
+    pub fn has_flow_for_generation(
+        &self,
+        src: SocketAddr,
+        mapped_dst: SocketAddr,
+        generation: u64,
+    ) -> bool {
+        self.flow_map
+            .get(&TcpNatFlowKey { src, mapped_dst })
+            .is_some_and(|entry| {
+                entry.admission_generation == generation
+                    && entry.state() != TcpNatEntryState::Closed
+            })
+    }
+
+    pub fn mark_generation_claimed(
+        &self,
+        src: SocketAddr,
+        mapped_dst: SocketAddr,
+        generation: u64,
+    ) -> bool {
+        let Some(entry) = self.flow_map.get(&TcpNatFlowKey { src, mapped_dst }) else {
+            return false;
+        };
+        entry.admission_generation == generation
+            && entry.state() != TcpNatEntryState::Closed
+            && entry
+                .claim_state
+                .compare_exchange(
+                    CLAIM_UNCLAIMED,
+                    CLAIM_CLAIMED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+    }
+
+    pub fn abort_unclaimed_flow(
+        &self,
+        src: SocketAddr,
+        mapped_dst: SocketAddr,
+        generation: u64,
+    ) -> bool {
+        let Some((_, entry)) =
+            self.flow_map
+                .remove_if(&TcpNatFlowKey { src, mapped_dst }, |_, entry| {
+                    matches!(
+                        entry.state(),
+                        TcpNatEntryState::SynReceived | TcpNatEntryState::ConnectingDst
+                    ) && (generation == 0 || entry.admission_generation == generation)
+                        && entry
+                            .claim_state
+                            .compare_exchange(
+                                CLAIM_UNCLAIMED,
+                                CLAIM_ABORTED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                })
+        else {
+            return false;
+        };
+        if entry
+            .state
+            .compare_exchange(TcpNatEntryState::SynReceived, TcpNatEntryState::Closed)
+            .is_ok()
+        {
+            self.translated_src_map
+                .remove_if(&entry.translated_src, |_, cur| cur.id == entry.id);
+        }
+        true
+    }
+
+    pub fn retire_stale_unclaimed_flow(
+        &self,
+        src: SocketAddr,
+        mapped_dst: SocketAddr,
+        active_generation: Option<u64>,
+    ) -> bool {
+        let stale_gen = self
+            .flow_map
+            .get(&TcpNatFlowKey { src, mapped_dst })
+            .and_then(|entry| {
+                (matches!(
+                    entry.state(),
+                    TcpNatEntryState::SynReceived | TcpNatEntryState::ConnectingDst
+                ) && entry.admission_generation != 0
+                    && entry.claim_state.load(Ordering::Acquire) == CLAIM_UNCLAIMED
+                    && Some(entry.admission_generation) != active_generation)
+                    .then_some(entry.admission_generation)
+            });
+        match stale_gen {
+            Some(stale_generation) => self.abort_unclaimed_flow(src, mapped_dst, stale_generation),
+            None => false,
+        }
+    }
+
     pub fn list_entries(&self) -> Vec<TcpNatEntrySnapshot> {
         let mut entries = Vec::new();
         for entry in self.flow_map.iter() {
@@ -537,8 +873,40 @@ impl TcpProxyEngine {
         entries
     }
 
-    pub fn fake_local_ipv4(local_ip: &Ipv4Inet) -> Ipv4Addr {
-        local_ip.first_address()
+    pub fn supports_kernel_nat_local_inet(local_ip: &Ipv4Inet) -> bool {
+        local_ip.network_length() <= 30
+    }
+
+    /// Selects a usable non-network, non-broadcast, non-local, unclaimed IPv4 address inside
+    /// `local_ip`'s subnet for kernel-TUN NAT loopback. Scans downward from `last_address() - 1`
+    /// (up to 64 addresses) so network-zero (`.0`) is never used and claimed peers are avoided.
+    pub fn select_fake_local_ipv4(
+        local_ip: &Ipv4Inet,
+        is_excluded: impl Fn(Ipv4Addr) -> bool,
+    ) -> Option<Ipv4Addr> {
+        if !Self::supports_kernel_nat_local_inet(local_ip) {
+            return None;
+        }
+        let first = u32::from(local_ip.first_address());
+        let last = u32::from(local_ip.last_address());
+        let local = local_ip.address();
+        let start = last.checked_sub(1)?;
+        let min_host = first.checked_add(1)?;
+        if start < min_host {
+            return None;
+        }
+        let mut cursor = start;
+        for _ in 0..64 {
+            let candidate = Ipv4Addr::from(cursor);
+            if candidate != local && !is_excluded(candidate) {
+                return Some(candidate);
+            }
+            if cursor == min_host {
+                break;
+            }
+            cursor -= 1;
+        }
+        None
     }
 
     fn real_dst_ip_for_mode(
@@ -556,7 +924,9 @@ impl TcpProxyEngine {
                 let no_tun_local_virtual_ip = ctx.no_tun && Some(origin_ip) == ctx.virtual_ipv4;
                 (is_exit_node || no_tun_local_virtual_ip).then_some(origin_ip)
             }
-            TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => Some(origin_ip),
+            TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc | TcpProxyMode::L4MuxSrc => {
+                Some(origin_ip)
+            }
         }
     }
 }
@@ -613,6 +983,7 @@ mod tests {
         TcpProxyPeerContext {
             local_inet: Some("10.144.144.204/24".parse().unwrap()),
             virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
+            fake_local_ipv4: None,
             local_port: 8899,
             enable_exit_node: false,
             no_tun: false,
@@ -631,19 +1002,164 @@ mod tests {
             local_inet: Some("10.144.144.204/24".parse().unwrap()),
             local_port: 8899,
             my_peer_id: 2,
-            smoltcp_enabled: false,
         }
     }
 
     #[test]
     fn smoltcp_listener_ports_are_unique_per_proxy_mode() {
-        let tcp = TcpProxyMode::Tcp.smoltcp_listener_port();
-        let kcp = TcpProxyMode::KcpSrc.smoltcp_listener_port();
-        let quic = TcpProxyMode::QuicSrc.smoltcp_listener_port();
+        let ports = [
+            TcpProxyMode::Tcp.smoltcp_listener_port(),
+            TcpProxyMode::KcpSrc.smoltcp_listener_port(),
+            TcpProxyMode::QuicSrc.smoltcp_listener_port(),
+            TcpProxyMode::L4MuxSrc.smoltcp_listener_port(),
+        ];
+        for (idx, port) in ports.iter().enumerate() {
+            for other in &ports[idx + 1..] {
+                assert_ne!(port, other);
+            }
+        }
+    }
 
-        assert_ne!(tcp, kcp);
-        assert_ne!(tcp, quic);
-        assert_ne!(kcp, quic);
+    #[test]
+    fn select_fake_local_ipv4_avoids_subnet_zero_broadcast_local_and_claimed_peers() {
+        let inet_24: Ipv4Inet = "198.51.100.1/24".parse().unwrap();
+        assert_eq!(
+            TcpProxyEngine::select_fake_local_ipv4(&inet_24, |_| false),
+            Some("198.51.100.254".parse().unwrap())
+        );
+        assert_eq!(
+            TcpProxyEngine::select_fake_local_ipv4(&inet_24, |ip| {
+                ip == "198.51.100.254".parse::<Ipv4Addr>().unwrap()
+            }),
+            Some("198.51.100.253".parse().unwrap())
+        );
+
+        let inet_30: Ipv4Inet = "198.51.100.1/30".parse().unwrap();
+        assert_eq!(
+            TcpProxyEngine::select_fake_local_ipv4(&inet_30, |_| false),
+            Some("198.51.100.2".parse().unwrap())
+        );
+        assert_eq!(
+            TcpProxyEngine::select_fake_local_ipv4(&inet_30, |ip| {
+                ip == "198.51.100.2".parse::<Ipv4Addr>().unwrap()
+            }),
+            None
+        );
+
+        let inet_31: Ipv4Inet = "198.51.100.1/31".parse().unwrap();
+        assert!(!TcpProxyEngine::supports_kernel_nat_local_inet(&inet_31));
+        assert_eq!(
+            TcpProxyEngine::select_fake_local_ipv4(&inet_31, |_| false),
+            None
+        );
+        let inet_32: Ipv4Inet = "198.51.100.1/32".parse().unwrap();
+        assert!(!TcpProxyEngine::supports_kernel_nat_local_inet(&inet_32));
+        assert_eq!(
+            TcpProxyEngine::select_fake_local_ipv4(&inet_32, |_| false),
+            None
+        );
+    }
+
+    #[test]
+    fn local_source_translation_does_not_collide_with_real_peer_at_254_and_rejects_fragments() {
+        let engine =
+            TcpProxyEngine::new(Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
+                rules: vec![ProxyCidrRule {
+                    cidr: "127.0.0.0/24".parse().unwrap(),
+                    mapped_cidr: Some("203.0.113.0/24".parse().unwrap()),
+                }],
+            })));
+        let local_ip: Ipv4Addr = "198.51.100.204".parse().unwrap();
+        let peer_254: Ipv4Addr = "198.51.100.254".parse().unwrap();
+        let dst = SocketAddrV4::new("198.51.100.10".parse().unwrap(), 1111);
+
+        // 1. Local L4MuxSrc SYN avoids claimed .254 peer by choosing .253.
+        let local_ctx = TcpProxyPeerContext {
+            local_inet: Some("198.51.100.204/24".parse().unwrap()),
+            virtual_ipv4: Some(local_ip),
+            fake_local_ipv4: Some("198.51.100.253".parse().unwrap()),
+            local_port: 8899,
+            enable_exit_node: false,
+            no_tun: false,
+            smoltcp_enabled: false,
+        };
+        let local_nic_ctx = TcpProxyNicContext {
+            local_inet: Some("198.51.100.204/24".parse().unwrap()),
+            local_port: 8899,
+            my_peer_id: 2,
+        };
+        let local_src = SocketAddrV4::new(local_ip, 50001);
+        let mut local_syn = build_tcp_packet(local_src, dst, true, false);
+        local_syn.fill_peer_manager_hdr(2, 2, PacketType::DataWithL4MuxSrcModified as u8);
+        assert_eq!(
+            engine.try_handle_peer_packet(TcpProxyMode::L4MuxSrc, &mut local_syn, local_ctx),
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+        let local_translated = packet_src(&local_syn);
+        assert_eq!(
+            *local_translated.ip(),
+            "198.51.100.253".parse::<Ipv4Addr>().unwrap()
+        );
+
+        // 2. Real remote peer at .254 keeps its own identity without colliding with local rewrite.
+        let peer_src = SocketAddrV4::new(peer_254, 50002);
+        let mapped_dst = SocketAddrV4::new("203.0.113.42".parse().unwrap(), 80);
+        let mut peer_syn = build_tcp_packet(peer_src, mapped_dst, true, false);
+        assert_eq!(
+            engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut peer_syn, local_ctx),
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+        let peer_translated = packet_src(&peer_syn);
+        assert_eq!(*peer_translated.ip(), peer_254);
+
+        let local_entry = engine
+            .accept_connection(SocketAddr::V4(local_translated), local_ctx.local_inet)
+            .unwrap();
+        let peer_entry = engine
+            .accept_connection(SocketAddr::V4(peer_translated), local_ctx.local_inet)
+            .unwrap();
+        assert_ne!(local_entry.id(), peer_entry.id());
+
+        // Verify NIC replies restore local_ip for local_entry and peer_254 for peer_entry.
+        let listener = SocketAddrV4::new(local_ip, 8899);
+        let mut local_reply = build_tcp_packet(listener, local_translated, false, true);
+        assert!(engine.try_process_packet_from_nic(&mut local_reply, local_nic_ctx));
+        assert_eq!(
+            Ipv4Packet::new_checked(local_reply.payload())
+                .unwrap()
+                .dst_addr(),
+            local_ip
+        );
+        assert_eq!(
+            local_reply.peer_manager_header().unwrap().to_peer_id.get(),
+            2
+        );
+
+        let mut peer_reply = build_tcp_packet(listener, peer_translated, false, true);
+        assert!(engine.try_process_packet_from_nic(&mut peer_reply, local_nic_ctx));
+        assert_eq!(
+            Ipv4Packet::new_checked(peer_reply.payload())
+                .unwrap()
+                .dst_addr(),
+            peer_254
+        );
+
+        // 3. Fragmented IPv4 TCP packet passes through untouched without mutating header.
+        let mut frag = build_tcp_packet(local_src, dst, true, false);
+        frag.fill_peer_manager_hdr(2, 2, PacketType::DataWithL4MuxSrcModified as u8);
+        {
+            let mut ip = Ipv4Packet::new_checked(frag.mut_payload()).unwrap();
+            ip.set_more_frags(true);
+            ip.fill_checksum();
+        }
+        assert_eq!(
+            engine.try_handle_peer_packet(TcpProxyMode::L4MuxSrc, &mut frag, local_ctx),
+            TcpProxyPacketAction::Pass
+        );
+        assert_eq!(
+            frag.peer_manager_header().unwrap().packet_type,
+            PacketType::DataWithL4MuxSrcModified as u8
+        );
     }
 
     #[test]
@@ -1085,5 +1601,47 @@ mod tests {
         assert_eq!(engine.flow_map.len(), 1);
         assert_eq!(engine.translated_src_map.len(), 1);
         assert_eq!(engine.conn_map.len(), 1);
+    }
+
+    #[test]
+    fn l4_mux_src_exhausted_fake_ip_drops_without_collision_and_active_flow_excludes_closed() {
+        let engine = tcp_engine();
+        engine.set_local_port(8902);
+        let local_inet: Ipv4Inet = "198.51.100.1/30".parse().unwrap();
+        let peer_ip: Ipv4Addr = "198.51.100.2".parse().unwrap();
+        // Fully occupied /30: select_fake_local_ipv4 returns None (only .1=local and .2=peer exist).
+        assert!(TcpProxyEngine::select_fake_local_ipv4(&local_inet, |ip| ip == peer_ip).is_none());
+
+        let src = SocketAddrV4::new(local_inet.address(), 52_000);
+        let dst = SocketAddrV4::new(peer_ip, 443);
+        let mut syn = build_tcp_packet(src, dst, true, false);
+        syn.fill_peer_manager_hdr(7, 7, PacketType::DataWithL4MuxSrcModified as u8);
+        let ctx = TcpProxyPeerContext {
+            local_inet: Some(local_inet),
+            virtual_ipv4: Some(local_inet.address()),
+            fake_local_ipv4: None,
+            local_port: 8902,
+            enable_exit_node: false,
+            no_tun: false,
+            smoltcp_enabled: false,
+        };
+        assert_eq!(
+            engine.try_handle_peer_packet(TcpProxyMode::L4MuxSrc, &mut syn, ctx),
+            TcpProxyPacketAction::Drop
+        );
+        assert!(!engine.is_tcp_proxy_flow(SocketAddr::V4(src), SocketAddr::V4(dst)));
+
+        // Verify is_active_tcp_proxy_flow excludes ClosingSrc / ClosingDst / Closed entries.
+        let flow = TcpNatFlowKey {
+            src: SocketAddr::V4(src),
+            mapped_dst: SocketAddr::V4(dst),
+        };
+        let (entry, _) = engine.entry_for_syn(flow, SocketAddr::V4(dst)).unwrap();
+        assert!(engine.is_active_tcp_proxy_flow(flow.src, flow.mapped_dst));
+        entry.set_state(TcpNatEntryState::ClosingSrc);
+        assert!(!engine.is_active_tcp_proxy_flow(flow.src, flow.mapped_dst));
+        assert!(engine.is_tcp_proxy_flow(flow.src, flow.mapped_dst));
+        entry.set_state(TcpNatEntryState::Closed);
+        assert!(!engine.is_active_tcp_proxy_flow(flow.src, flow.mapped_dst));
     }
 }

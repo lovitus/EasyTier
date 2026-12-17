@@ -134,7 +134,8 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
         udp_broadcast_enabled: cfg!(all(target_os = "windows", feature = "tun")),
         upnp_enabled: cfg!(feature = "upnp"),
         tcp_hole_punching_enabled: cfg!(feature = "tcp-hole-punch"),
-        l4_mux_enabled: parse_l4_mux_env_enabled(std::env::var_os("EASYTIER_L4_MUX").as_deref()),
+        l4_mux_enabled: cfg!(feature = "smoltcp")
+            && parse_l4_mux_env_enabled(std::env::var_os("EASYTIER_L4_MUX").as_deref()),
         ignore_unsupported_config: false,
         connectivity: CoreConnectivityMode::Full,
         easytier_version: EASYTIER_VERSION.to_owned(),

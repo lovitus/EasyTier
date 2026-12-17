@@ -49,13 +49,15 @@ fn test_gateway() -> Arc<DataPlaneRuntime<TestHost>> {
         runtime_tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
         packet_sender,
         packet_recv: Arc::new(Mutex::new(packet_recv)),
-        ingress_dropped_packets: AtomicU64::new(0),
+        ingress_overflow: DataPlaneIngressOverflow::new(),
+        ingress_dropped_packets: Arc::new(AtomicU64::new(0)),
         ingress_backpressure_events: AtomicU64::new(0),
         net: Arc::new(Mutex::new(None)),
         entries: Arc::new(FlowTable::default()),
         udp_fragments: Arc::new(std::sync::Mutex::new(UdpFragments::default())),
         l4_mux,
         l4_mux_pipeline_guard: Mutex::new(None),
+        l4_mux_tun_source: Mutex::new(None),
         data_plane_consumers: Arc::new(DataPlaneConsumers::new()),
         data_plane_net_ready: tokio::sync::watch::channel(false).0,
         pipeline_guard: Mutex::new(None),
@@ -942,6 +944,7 @@ async fn data_plane_consumes_modified_data_when_entry_matches() {
     for packet_type in [
         PacketType::DataWithKcpSrcModified,
         PacketType::DataWithQuicSrcModified,
+        PacketType::DataWithL4MuxSrcModified,
     ] {
         let mut packet = ZCPacket::new_with_payload(&build_tcp_packet(remote, local));
         packet.fill_peer_manager_hdr(1, 1, packet_type as u8);
@@ -1088,6 +1091,8 @@ async fn data_plane_only_buffers_eligible_local_udp_fragments() {
         (UDP_LOCAL_IP, PacketType::DataWithKcpSrcModified, 2, false),
         (UDP_LOCAL_IP, PacketType::DataWithQuicSrcModified, 1, true),
         (UDP_LOCAL_IP, PacketType::DataWithQuicSrcModified, 2, false),
+        (UDP_LOCAL_IP, PacketType::DataWithL4MuxSrcModified, 1, true),
+        (UDP_LOCAL_IP, PacketType::DataWithL4MuxSrcModified, 2, false),
     ] {
         let [_, mut tail] = build_udp_fragments();
         let mut ip = Ipv4Packet::new_unchecked(tail.mut_payload());
@@ -1273,4 +1278,112 @@ async fn test_dataplane_burst_no_silent_drop() {
         }
     }
     assert_eq!(delivered, cap);
+}
+
+#[tokio::test]
+async fn test_dataplane_saturated_ingress_preserves_local_synthetic_rst() {
+    use smoltcp::wire::{IPV4_HEADER_LEN, TCP_HEADER_LEN};
+
+    let endpoint = data_plane_endpoint(
+        Arc::new(TestHost::default()),
+        "198.51.100.1/24".parse().unwrap(),
+    );
+    let gateway = &endpoint.gateway;
+
+    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 40_123);
+    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), 8080);
+    gateway.entries.insert(
+        FlowKey {
+            src: local,
+            dst: remote,
+            kind: TCP_ENTRY,
+        },
+        FlowData::Tcp {
+            _reservation: Arc::new(()),
+        },
+    );
+
+    let cap = DATAPLANE_PACKET_CHANNEL_CAP;
+    let template = build_tcp_packet(remote, local);
+    for _ in 0..cap {
+        let mut packet = ZCPacket::new_with_payload(&template);
+        packet.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+        assert!(matches!(
+            gateway.try_process_packet_from_peer(packet).await,
+            PeerPacketFilterResult::Consumed
+        ));
+    }
+    assert_eq!(gateway.ingress_dropped_packets(), 0);
+
+    // An ordinary remote packet on a saturated channel drops immediately.
+    let mut excess = ZCPacket::new_with_payload(&template);
+    excess.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+    assert!(matches!(
+        gateway.try_process_packet_from_peer(excess).await,
+        PeerPacketFilterResult::Consumed
+    ));
+    assert_eq!(gateway.ingress_dropped_packets(), 1);
+
+    // A locally-provenanced restored synthetic RST MUST enter the bounded FIFO teardown
+    // reserve without incrementing ingress_dropped_packets and arrive after queued packets.
+    let mut rst_raw = vec![0u8; IPV4_HEADER_LEN + TCP_HEADER_LEN];
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut rst_raw[..]);
+        ip.set_version(4);
+        ip.set_header_len(IPV4_HEADER_LEN as u8);
+        ip.set_total_len((IPV4_HEADER_LEN + TCP_HEADER_LEN) as u16);
+        ip.set_hop_limit(64);
+        ip.set_next_header(IpProtocol::Tcp);
+        ip.set_src_addr(Ipv4Addr::new(198, 51, 100, 2));
+        ip.set_dst_addr(Ipv4Addr::new(198, 51, 100, 1));
+        {
+            let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+            tcp.set_src_port(remote.port());
+            tcp.set_dst_port(local.port());
+            tcp.set_header_len(TCP_HEADER_LEN as u8);
+            tcp.set_rst(true);
+            tcp.fill_checksum(
+                &IpAddress::Ipv4(Ipv4Addr::new(198, 51, 100, 2)),
+                &IpAddress::Ipv4(Ipv4Addr::new(198, 51, 100, 1)),
+            );
+        }
+        ip.fill_checksum();
+    }
+    let mut synthetic_rst = ZCPacket::new_with_payload(&rst_raw);
+    synthetic_rst.fill_peer_manager_hdr(1, 1, PacketType::Data as u8);
+    synthetic_rst
+        .mut_peer_manager_header()
+        .unwrap()
+        .set_no_proxy(true);
+    synthetic_rst.set_local_synthetic_reply(true);
+
+    assert!(matches!(
+        gateway.try_process_packet_from_peer(synthetic_rst).await,
+        PeerPacketFilterResult::Consumed
+    ));
+    assert_eq!(
+        gateway.ingress_dropped_packets(),
+        1,
+        "local synthetic RST must be preserved in ingress_overflow instead of dropped"
+    );
+
+    // Resume consumption of packet_recv and verify all `cap` ordinary packets arrive
+    // followed by the preserved synthetic RST in strict FIFO order.
+    let mut receiver = gateway.packet_recv.lock().await;
+    for _ in 0..cap {
+        let pkt = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = Ipv4Packet::new_checked(pkt.payload()).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(!tcp.rst());
+    }
+    let delivered_rst = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("local synthetic RST must drain from DataPlaneIngressOverflow")
+        .unwrap();
+    let ip = Ipv4Packet::new_checked(delivered_rst.payload()).unwrap();
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    assert!(tcp.rst());
 }

@@ -3,6 +3,9 @@ use super::codec::{
     read_address,
 };
 use crate::foundation::time::{Duration, Instant};
+use crate::gateway::proxy::traits::{
+    BoxLifecycleFuture, PostFinDrainSignal, ProgressTrackedStream, wait_post_fin_drain_stall,
+};
 use anyhow::Context;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -187,6 +190,15 @@ pub(crate) trait AsyncTcpConnector {
     type S: AsyncRead + AsyncWrite + Unpin + Send;
 
     async fn tcp_connect(&self, addr: SocketAddr, timeout_s: u64) -> Result<Self::S>;
+
+    fn take_outbound_lifecycle(
+        &self,
+        _stream: &mut Self::S,
+    ) -> (Option<BoxLifecycleFuture>, Option<PostFinDrainSignal>) {
+        (None, None)
+    }
+
+    fn on_transfer_aborted(&self, _stream: &Self::S) {}
 }
 
 #[async_trait::async_trait]
@@ -690,7 +702,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
                 }
             }
         }
-        let outbound = match outbound {
+        let mut outbound = match outbound {
             Some(stream) => stream,
             None => {
                 return Err(last_err.unwrap_or_else(|| ReplyError::ConnectionTimeout.into()));
@@ -715,7 +727,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
 
         debug!("Wrote success");
 
-        transfer(&mut self.inner, outbound).await
+        let (reset_waiter, post_fin_drain) =
+            self.tcp_connector.take_outbound_lifecycle(&mut outbound);
+        let aborted = transfer(&mut self.inner, &mut outbound, reset_waiter, post_fin_drain).await;
+        if aborted {
+            self.tcp_connector.on_transfer_aborted(&outbound);
+        }
+        Ok(())
     }
 
     /// Bind to a random UDP port, wait for the traffic from
@@ -779,19 +797,42 @@ where
 
 /// Copy data between two peers
 /// Using 2 different generators, because they could be different structs with same traits.
-async fn transfer<I, O>(mut inbound: I, mut outbound: O) -> Result<()>
+/// Returns `true` when transfer terminated abnormally (copy error, mux reset, or stalled drain).
+async fn transfer<I, O>(
+    inbound: I,
+    outbound: &mut O,
+    reset_waiter: Option<BoxLifecycleFuture>,
+    post_fin_drain: Option<PostFinDrainSignal>,
+) -> bool
 where
     I: AsyncRead + AsyncWrite + Unpin,
     O: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::io::copy_bidirectional_with_sizes(&mut inbound, &mut outbound, 65_536, 65_536)
-        .await
-    {
-        Ok(res) => info!("transfer closed ({}, {})", res.0, res.1),
-        Err(err) => error!("transfer error: {:?}", err),
+    let (mut tracked_inbound, progress) = ProgressTrackedStream::new(inbound);
+    let reset_fut = async move {
+        match reset_waiter {
+            Some(waiter) => waiter.await,
+            None => std::future::pending().await,
+        }
     };
-
-    Ok(())
+    let copy_res = tokio::select! {
+        res = tokio::io::copy_bidirectional_with_sizes(&mut tracked_inbound, outbound, 65_536, 65_536) => res,
+        () = reset_fut => Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "destination L4Mux stream reset while SOCKS5 transfer backpressured",
+        )),
+        err = wait_post_fin_drain_stall(post_fin_drain, progress) => Err(err),
+    };
+    match copy_res {
+        Ok(res) => {
+            info!("transfer closed ({}, {})", res.0, res.1);
+            false
+        }
+        Err(err) => {
+            error!("transfer error: {:?}", err);
+            true
+        }
+    }
 }
 
 // Fixes the issue "cannot borrow data in dereference of `Pin<&mut >` as mutable"

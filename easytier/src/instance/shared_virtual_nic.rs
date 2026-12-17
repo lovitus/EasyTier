@@ -366,6 +366,16 @@ impl SharedVirtualNic {
         self.valid.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_dispatcher_tunnel_for_test(&mut self, tunnel: Box<dyn Tunnel>) {
+        self.dispatcher = Some(SharedVirtualNicDispatcher::start(
+            tunnel,
+            self.member_tunnel_table.clone(),
+            self.valid.clone(),
+            self.ipv4_addresses.clone(),
+        ));
+    }
+
     async fn ensure_dispatcher(&mut self) -> Result<(), Error> {
         self.ensure_valid()?;
 
@@ -527,6 +537,15 @@ impl SharedVirtualNicMemberRegistration {
         self.member_tunnel_table
             .register(self.member_id, self.registration_id, close_notifier)
     }
+
+    async fn flush_tunnel(
+        &self,
+        max_wait: std::time::Duration,
+    ) -> crate::instance::virtual_nic::NicFlushOutcome {
+        self.member_tunnel_table
+            .flush_member(self.member_id, self.registration_id, max_wait)
+            .await
+    }
 }
 
 impl Drop for SharedVirtualNicMemberRegistration {
@@ -625,6 +644,27 @@ impl SharedVirtualNicMember {
     /// Reads committed addresses without keeping this member registration alive.
     pub(crate) async fn ipv4_addresses(&self) -> Arc<ArcSwap<BTreeSet<Ipv4Inet>>> {
         self.shared_nic.lock().await.ipv4_addresses.clone()
+    }
+
+    pub(crate) async fn flush_to_tun(
+        &self,
+        max_wait: std::time::Duration,
+    ) -> crate::instance::virtual_nic::NicFlushOutcome {
+        self.registration.flush_tunnel(max_wait).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_tunnel_for_test(&self) -> Result<Box<dyn Tunnel>, Error> {
+        self.registration
+            .register_tunnel(self.close_notifier.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_unregister_for_test(&self) {
+        self.registration.member_tunnel_table.unregister(
+            self.registration.member_id,
+            self.registration.registration_id,
+        );
     }
 
     pub async fn create_dev(&self) -> Result<Box<dyn Tunnel>, Error> {

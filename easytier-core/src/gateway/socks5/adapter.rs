@@ -24,6 +24,7 @@ use crate::{
             DataPlaneTcpStream, DataPlaneUdpSocket,
         },
         l4_mux::L4MuxUdpSocketHandle,
+        proxy::traits::{AbortableVirtualTcpStream, BoxLifecycleFuture, PostFinDrainSignal},
     },
     host::dns::DnsResolver,
     process_runtime::{ProtectedTcpPortLease, ProtectedTcpPortRegistry},
@@ -178,6 +179,7 @@ where
 {
     data_plane: Arc<DataPlaneRuntime<H>>,
     source_addr: SocketAddr,
+    inbound_abort: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -199,6 +201,18 @@ where
             )
             .await
             .map_err(map_data_plane_error)
+    }
+
+    fn take_outbound_lifecycle(
+        &self,
+        stream: &mut Self::S,
+    ) -> (Option<BoxLifecycleFuture>, Option<PostFinDrainSignal>) {
+        stream.take_l4_mux_lifecycle()
+    }
+
+    fn on_transfer_aborted(&self, stream: &Self::S) {
+        self.inbound_abort.store(true, Ordering::Release);
+        stream.mark_abort_on_drop();
     }
 }
 
@@ -242,9 +256,12 @@ async fn handle_socks5_stream<H, S>(
     S: VirtualTcpSocket,
 {
     let reply_ip = resolve_udp_reply_ip(stream.local_addr().ok(), bind_addr);
+    let inbound_abort = Arc::new(AtomicBool::new(false));
+    let stream = AbortableVirtualTcpStream::new(stream, inbound_abort.clone());
     let connector = Socks5DataPlaneConnector {
         data_plane,
         source_addr,
+        inbound_abort,
     };
 
     let result = if let Some(auth) = socks5_auth {

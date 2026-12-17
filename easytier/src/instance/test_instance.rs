@@ -39,6 +39,24 @@ impl TestInstance {
         )
     }
 
+    pub fn new_with_process_runtime_and_host_config_override(
+        config: TomlConfig,
+        process_runtime: Arc<CoreProcessRuntime>,
+        customize: impl FnOnce(
+            &mut easytier_core::instance::CoreHostAdapters<
+                crate::instance::host::NativeInstanceHost,
+            >,
+        ),
+    ) -> Self {
+        Self::compose(
+            config,
+            process_runtime,
+            #[cfg(feature = "tun")]
+            Arc::new(Mutex::new(SharedVirtualNicRegistry::new())),
+            customize,
+        )
+    }
+
     #[cfg(feature = "tun")]
     pub fn new_with_process_runtime_and_shared_virtual_nic_registry(
         config: TomlConfig,

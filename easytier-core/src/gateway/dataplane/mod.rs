@@ -15,10 +15,11 @@
 
 use std::{
     any::Any,
+    collections::VecDeque,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -37,7 +38,7 @@ use crate::{
     gateway::{
         l4_mux::{
             L4MuxConnectError, L4MuxMetricsSnapshot, L4MuxPacketFilter, L4MuxRuntime,
-            L4MuxRuntimeOptions, runtime::L4_MUX_FAST_FALLBACK_BUDGET,
+            L4MuxRuntimeOptions, L4MuxTunSource, runtime::L4_MUX_FAST_FALLBACK_BUDGET,
         },
         proxy::{
             traits::TcpProxyStream,
@@ -183,6 +184,197 @@ const TCP_LISTEN_ENTRY: FlowKind = FlowKind::TcpListen;
 #[allow(dead_code)]
 pub(super) const DATAPLANE_PACKET_CHANNEL_CAP: usize =
     crate::gateway::smoltcp::DATAPLANE_CHANNEL_CAP;
+const DATAPLANE_OVERFLOW_DATA_CAP: usize = 256;
+const DATAPLANE_OVERFLOW_SYNTHETIC_FIN_CAP: usize = 1_024;
+const DATAPLANE_OVERFLOW_SYNTHETIC_RST_CAP: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataPlaneOverflowClass {
+    Ordinary,
+    LocalSyntheticFin,
+    LocalSyntheticRst,
+}
+
+struct QueuedDataPlanePacket {
+    packet: ZCPacket,
+    class: DataPlaneOverflowClass,
+}
+
+struct DataPlaneIngressOverflowBuf {
+    queue: VecDeque<QueuedDataPlanePacket>,
+    ordinary_count: usize,
+    fin_count: usize,
+    rst_count: usize,
+    open: bool,
+}
+
+pub(super) struct DataPlaneIngressOverflow {
+    buf: Arc<parking_lot::Mutex<DataPlaneIngressOverflowBuf>>,
+    in_flight: Arc<AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+    drainer_started: AtomicBool,
+    drainer: parking_lot::Mutex<Option<tokio_util::task::AbortOnDropHandle<()>>>,
+}
+
+impl DataPlaneIngressOverflow {
+    pub(super) fn new() -> Self {
+        Self {
+            buf: Arc::new(parking_lot::Mutex::new(DataPlaneIngressOverflowBuf {
+                queue: VecDeque::new(),
+                ordinary_count: 0,
+                fin_count: 0,
+                rst_count: 0,
+                open: true,
+            })),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            drainer_started: AtomicBool::new(false),
+            drainer: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn ensure_drainer(
+        &self,
+        sender: &mpsc::Sender<ZCPacket>,
+        dropped_counter: &Arc<AtomicU64>,
+    ) -> bool {
+        if self.drainer_started.load(Ordering::Acquire) {
+            return self.buf.lock().open;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let mut slot = self.drainer.lock();
+        if self.drainer_started.load(Ordering::Acquire) {
+            return self.buf.lock().open;
+        }
+        if !self.buf.lock().open {
+            return false;
+        }
+        let sender = sender.clone();
+        let dropped_counter = dropped_counter.clone();
+        let buf = self.buf.clone();
+        let in_flight = self.in_flight.clone();
+        let notify = self.notify.clone();
+        let task = tokio_util::task::AbortOnDropHandle::new(handle.spawn(async move {
+            loop {
+                let notified = notify.notified();
+                let next = {
+                    let mut g = buf.lock();
+                    if let Some(item) = g.queue.pop_front() {
+                        match item.class {
+                            DataPlaneOverflowClass::Ordinary => {
+                                g.ordinary_count = g.ordinary_count.saturating_sub(1);
+                            }
+                            DataPlaneOverflowClass::LocalSyntheticFin => {
+                                g.fin_count = g.fin_count.saturating_sub(1);
+                            }
+                            DataPlaneOverflowClass::LocalSyntheticRst => {
+                                g.rst_count = g.rst_count.saturating_sub(1);
+                            }
+                        }
+                        Some(item.packet)
+                    } else if !g.open {
+                        break;
+                    } else {
+                        None
+                    }
+                };
+                if let Some(packet) = next {
+                    if sender.send(packet).await.is_err() {
+                        dropped_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                } else {
+                    notified.await;
+                }
+            }
+        }));
+        slot.replace(task);
+        self.drainer_started.store(true, Ordering::Release);
+        true
+    }
+
+    fn enqueue(
+        &self,
+        sender: &mpsc::Sender<ZCPacket>,
+        dropped_counter: &Arc<AtomicU64>,
+        packet: ZCPacket,
+        class: DataPlaneOverflowClass,
+    ) -> bool {
+        if !self.ensure_drainer(sender, dropped_counter) {
+            return false;
+        }
+        let admitted = {
+            let mut g = self.buf.lock();
+            if !g.open {
+                false
+            } else {
+                match class {
+                    DataPlaneOverflowClass::LocalSyntheticRst => {
+                        if g.rst_count < DATAPLANE_OVERFLOW_SYNTHETIC_RST_CAP {
+                            g.rst_count += 1;
+                            g.queue.push_back(QueuedDataPlanePacket { packet, class });
+                            self.in_flight.fetch_add(1, Ordering::AcqRel);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    DataPlaneOverflowClass::LocalSyntheticFin => {
+                        if g.fin_count < DATAPLANE_OVERFLOW_SYNTHETIC_FIN_CAP {
+                            g.fin_count += 1;
+                            g.queue.push_back(QueuedDataPlanePacket { packet, class });
+                            self.in_flight.fetch_add(1, Ordering::AcqRel);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    DataPlaneOverflowClass::Ordinary => {
+                        if g.ordinary_count < DATAPLANE_OVERFLOW_DATA_CAP {
+                            g.ordinary_count += 1;
+                            g.queue.push_back(QueuedDataPlanePacket { packet, class });
+                            self.in_flight.fetch_add(1, Ordering::AcqRel);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+        };
+        if admitted {
+            self.notify.notify_one();
+        }
+        admitted
+    }
+
+    fn stop(&self) {
+        {
+            let mut g = self.buf.lock();
+            g.open = false;
+            g.queue.clear();
+            g.ordinary_count = 0;
+            g.fin_count = 0;
+            g.rst_count = 0;
+        }
+        self.in_flight.store(0, Ordering::Release);
+        self.notify.notify_waiters();
+        self.drainer.lock().take();
+        self.drainer_started.store(false, Ordering::Release);
+    }
+
+    fn reopen(&self) {
+        self.buf.lock().open = true;
+    }
+}
+
+impl Drop for DataPlaneIngressOverflow {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 type FlowSet = Arc<FlowTable<FlowData>>;
 pub(super) enum DataPlaneTcpIo {
@@ -215,7 +407,8 @@ where
     pub(super) runtime_tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
     packet_sender: mpsc::Sender<ZCPacket>,
     packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
-    ingress_dropped_packets: AtomicU64,
+    ingress_overflow: DataPlaneIngressOverflow,
+    ingress_dropped_packets: Arc<AtomicU64>,
     ingress_backpressure_events: AtomicU64,
 
     net: Arc<Mutex<Option<SmoltcpPlane>>>,
@@ -223,6 +416,7 @@ where
     udp_fragments: Arc<std::sync::Mutex<UdpFragments>>,
     pub(super) l4_mux: Arc<L4MuxRuntime<H>>,
     l4_mux_pipeline_guard: Mutex<Option<PipelineRegistrationGuard>>,
+    l4_mux_tun_source: Mutex<Option<Arc<L4MuxTunSource<H>>>>,
 
     data_plane_consumers: Arc<DataPlaneConsumers>,
     // Tracks whether the smoltcp `net` is ready for data-plane callers.
@@ -244,6 +438,7 @@ where
                     x if x == PacketType::Data as u8
                         || x == PacketType::DataWithKcpSrcModified as u8
                         || x == PacketType::DataWithQuicSrcModified as u8
+                        || x == PacketType::DataWithL4MuxSrcModified as u8
                 )
             {
                 if let Ok(ipv4) = Ipv4Packet::new_checked(packet.payload()) {
@@ -325,35 +520,72 @@ where
             "data plane found entry for packet from peer"
         );
 
-        match self.packet_sender.try_send(packet) {
-            Ok(()) => tracing::trace!(
-                ?entry_key,
-                ?tcp_flags,
-                entry_count = self.entries.count(),
-                "data plane delivered packet from peer to smoltcp"
-            ),
-            Err(mpsc::error::TrySendError::Full(_)) => {
+        let overflow_class = match crate::packet::ip::classify_local_synthetic_tcp_teardown(&packet)
+        {
+            Some(crate::packet::ip::LocalSyntheticTeardownKind::Rst) => {
+                DataPlaneOverflowClass::LocalSyntheticRst
+            }
+            Some(crate::packet::ip::LocalSyntheticTeardownKind::Fin) => {
+                DataPlaneOverflowClass::LocalSyntheticFin
+            }
+            None => DataPlaneOverflowClass::Ordinary,
+        };
+        if self.ingress_overflow.in_flight.load(Ordering::Acquire) > 0 {
+            if !self.ingress_overflow.enqueue(
+                &self.packet_sender,
+                &self.ingress_dropped_packets,
+                packet,
+                overflow_class,
+            ) {
                 self.ingress_backpressure_events
                     .fetch_add(1, Ordering::Relaxed);
-                let dropped = self.ingress_dropped_packets.fetch_add(1, Ordering::Relaxed) + 1;
-                if dropped == 1 || dropped.is_power_of_two() {
-                    tracing::debug!(
-                        ?entry_key,
-                        ?tcp_flags,
-                        dropped,
-                        entry_count = self.entries.count(),
-                        "data plane ingress channel full; dropped packet from peer"
-                    );
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.ingress_dropped_packets.fetch_add(1, Ordering::Relaxed);
-                tracing::trace!(
+            }
+        } else {
+            match self.packet_sender.try_send(packet) {
+                Ok(()) => tracing::trace!(
                     ?entry_key,
                     ?tcp_flags,
                     entry_count = self.entries.count(),
-                    "data plane failed to deliver packet from peer to smoltcp: channel closed"
-                );
+                    "data plane delivered packet from peer to smoltcp"
+                ),
+                Err(mpsc::error::TrySendError::Full(packet)) => {
+                    if overflow_class != DataPlaneOverflowClass::Ordinary {
+                        if !self.ingress_overflow.enqueue(
+                            &self.packet_sender,
+                            &self.ingress_dropped_packets,
+                            packet,
+                            overflow_class,
+                        ) {
+                            self.ingress_backpressure_events
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.ingress_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        self.ingress_backpressure_events
+                            .fetch_add(1, Ordering::Relaxed);
+                        let dropped =
+                            self.ingress_dropped_packets.fetch_add(1, Ordering::Relaxed) + 1;
+                        if dropped == 1 || dropped.is_power_of_two() {
+                            tracing::debug!(
+                                ?entry_key,
+                                ?tcp_flags,
+                                dropped,
+                                entry_count = self.entries.count(),
+                                "data plane ingress channel full; dropped packet from peer"
+                            );
+                        }
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.ingress_dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    tracing::trace!(
+                        ?entry_key,
+                        ?tcp_flags,
+                        entry_count = self.entries.count(),
+                        "data plane failed to deliver packet from peer to smoltcp: channel closed"
+                    );
+                }
             }
         }
 
@@ -412,7 +644,8 @@ where
             runtime_tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
             packet_recv: Arc::new(Mutex::new(packet_recv)),
             packet_sender,
-            ingress_dropped_packets: AtomicU64::new(0),
+            ingress_overflow: DataPlaneIngressOverflow::new(),
+            ingress_dropped_packets: Arc::new(AtomicU64::new(0)),
             ingress_backpressure_events: AtomicU64::new(0),
 
             net: Arc::new(Mutex::new(None)),
@@ -420,6 +653,7 @@ where
             udp_fragments: Arc::new(std::sync::Mutex::new(UdpFragments::default())),
             l4_mux,
             l4_mux_pipeline_guard: Mutex::new(None),
+            l4_mux_tun_source: Mutex::new(None),
 
             data_plane_consumers: Arc::new(DataPlaneConsumers::new()),
             data_plane_net_ready: tokio::sync::watch::channel(false).0,
@@ -438,6 +672,13 @@ where
 
     pub fn l4_mux_metrics(&self) -> L4MuxMetricsSnapshot {
         self.l4_mux.metrics()
+    }
+
+    pub async fn l4_mux_tun_proxy_active_and_aborted_flows(&self) -> (usize, u64) {
+        let Some(source) = self.l4_mux_tun_source.lock().await.clone() else {
+            return (0, 0);
+        };
+        source.active_connected_and_aborted_flows()
     }
 
     fn runtime_ipv4(runtime_config: &CoreRuntimeConfigStore) -> Option<cidr::Ipv4Inet> {
@@ -616,6 +857,7 @@ where
         let Some(peer_manager) = self.peer_manager.upgrade() else {
             return Err(anyhow::anyhow!("peer manager is gone"));
         };
+        self.ingress_overflow.reopen();
         self.l4_mux.start().await;
         let l4_mux_guard = peer_manager
             .add_managed_packet_process_pipeline(Box::new(L4MuxPacketFilter::new(
@@ -626,6 +868,26 @@ where
             .lock()
             .await
             .replace(l4_mux_guard);
+        if !self.runtime_config.snapshot().services.proxy.no_tun && self.l4_mux.is_enabled() {
+            let tun_source = L4MuxTunSource::new(
+                peer_manager.clone(),
+                self.runtime_config.clone(),
+                self.l4_mux.clone(),
+                self.host.clone(),
+                self.socket_context.clone(),
+            );
+            match tun_source.start().await {
+                Ok(()) => {
+                    self.l4_mux_tun_source.lock().await.replace(tun_source);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        ?err,
+                        "L4Mux transparent TUN source unavailable on this host; retaining L3 datapath"
+                    );
+                }
+            }
+        }
         let guard = peer_manager
             .add_managed_packet_process_pipeline(Box::new(self.clone()))
             .await;
@@ -669,6 +931,9 @@ where
         self.runtime_started.store(false, Ordering::Release);
         self.runtime_guard
             .close(DataPlaneErrorKind::InstanceStopped);
+        if let Some(tun_source) = self.l4_mux_tun_source.lock().await.take() {
+            tun_source.stop().await;
+        }
         if let Some(guard) = self.l4_mux_pipeline_guard.lock().await.take() {
             guard.close();
         }
@@ -678,6 +943,7 @@ where
         if let Some(net) = self.net.lock().await.take() {
             net.close(DataPlaneErrorKind::InstanceStopped);
         }
+        self.ingress_overflow.stop();
         self.l4_mux.stop().await;
         let _ = self.data_plane_net_ready.send_replace(false);
         self.entries.clear();
@@ -983,13 +1249,23 @@ where
             .await?;
 
         match l4_result {
-            Ok(stream) => Ok(DataPlaneTcpStream::new(
-                DataPlaneTcpIo::External(Box::new(stream)),
-                src_addr,
-                None,
-                DataPlaneTcpStreamRoute::External,
-                self.runtime_guard.clone(),
-            )),
+            Ok(stream) => {
+                let abort_on_drop = Arc::new(AtomicBool::new(false));
+                let reset_waiter = stream.reset_waiter();
+                let post_fin_drain = (
+                    stream.lifecycle_closed_waiter(),
+                    self.l4_mux.post_fin_drain_idle_timeout(),
+                );
+                let stream = stream.with_abort_on_drop(abort_on_drop.clone());
+                Ok(DataPlaneTcpStream::new(
+                    DataPlaneTcpIo::External(Box::new(stream)),
+                    src_addr,
+                    None,
+                    DataPlaneTcpStreamRoute::External,
+                    self.runtime_guard.clone(),
+                )
+                .with_l4_mux_lifecycle(abort_on_drop, reset_waiter, post_fin_drain))
+            }
             Err(L4MuxConnectError::DeniedPolicy(msg)) => {
                 Err(DataPlaneError::new(DataPlaneErrorKind::Cancelled, msg))
             }

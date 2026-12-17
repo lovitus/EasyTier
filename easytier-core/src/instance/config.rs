@@ -284,7 +284,8 @@ impl CoreInstanceConfig {
                     MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK,
                 hmac_secret_digest: false,
             });
-        peer_snapshot.runtime.feature_flags.l4_mux = host.l4_mux_enabled;
+        peer_snapshot.runtime.feature_flags.l4_mux =
+            host.l4_mux_enabled && cfg!(feature = "proxy-smoltcp-stack");
         let peer = PortablePeerManagerConfig {
             snapshot: peer_snapshot,
             route_algo: RouteAlgoType::Ospf,
@@ -791,7 +792,10 @@ disable_p2p = true
         );
         assert!(!normalized.connectivity.startup_plan.gateway);
         assert!(normalized.connectivity.runtime.gateway.l4_mux_enabled);
-        assert!(normalized.peer.snapshot.runtime.feature_flags.l4_mux);
+        assert_eq!(
+            normalized.peer.snapshot.runtime.feature_flags.l4_mux,
+            cfg!(feature = "proxy-smoltcp-stack")
+        );
         assert!(!normalized.connectivity.manual.allow_interface_bind);
         assert!(!normalized.connectivity.direct.allow_interface_bind);
         assert_eq!(

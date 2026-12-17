@@ -11,7 +11,7 @@ test-threads = 32
 max-threads = 8
 
 [test-groups.high-bdp]
-max-threads = 4
+max-threads = 1
 
 [[profile.default.overrides]]
 filter = 'test(tests::three_node::subnet_proxy_three_node_test)'
@@ -33,6 +33,12 @@ priority = 100
 # These assertions require a reply within 100 ms, on the first ping, or a
 # minimum measured throughput. Competing tests can delay packet processing.
 [[profile.default.overrides]]
-filter = 'test(tests::three_node::p2p_only_test) | test(tests::three_node::relay_peer_e2e_encryption) | test(tests::three_node::whitelist_test) | test(relay_bps_limit_test) | test(instance_recv_bps_limit_test) | test(hybrid_stream_and_l4_mux_recover_promptly_under_sub_64_packet_loss) | test(tests::high_bdp_netns::netns_20mbps_150ms_loaded_latency_bounded)'
+filter = 'test(tests::three_node::p2p_only_test) | test(tests::three_node::relay_peer_e2e_encryption) | test(tests::three_node::whitelist_test) | test(relay_bps_limit_test) | test(instance_recv_bps_limit_test) | test(hybrid_stream_and_l4_mux_recover_promptly_under_sub_64_packet_loss) | test(tests::high_bdp_netns::netns_20mbps_150ms_loaded_latency_bounded) | test(tests::high_bdp_netns::quic_hy2_wan_lossy_tun_preserves_client_tuple_econnrefused_and_lan_stays_l3) | test(tests::high_bdp_netns::quic_hy2_wan_20pct_loss_bidir_and_reverse_reset) | test(tests::high_bdp_netns::quic_hy2_wan_half_close_and_asymmetric_smoltcp) | test(tests::high_bdp_netns::quic_hy2_wan_mixed_l4_mux_capability_falls_back_to_l3) | test(tests::high_bdp_netns::quic_hy2_wan_backpressured_download_disconnect_and_responder_shutdown)'
 threads-required = 'num-test-threads'
 priority = 100
+
+[[profile.default.overrides]]
+filter = 'test(tests::high_bdp_netns::quic_hy2_wan_20pct_directional_loss_multi_probe_rtt_bidir)'
+threads-required = 'num-test-threads'
+priority = 100
+slow-timeout = { period = "90s", terminate-after = 2 }
