@@ -60,6 +60,18 @@ Items intentionally deferred from active batches to keep changes minimal, zero-r
 - **Why Deferred**: Untestable locally or in Linux-only NetNS CI without a dedicated Windows Driver/Admin integration runner.
 - **Next Action When Scheduled**: Schedule dedicated Windows Admin CI/hardware validation before refactoring `windivert.rs` and `pnet.rs`.
 
+### 12. `quic-hy2` `PeerConn` `7s` `send_timeout` Kills the Tunnel Under Sustained `-P 4`+ WAN Saturation (Known Issue in `v4.0.0-11`)
+
+- **Status**: 待跟进（Pending Fix — deferred to next batch per author, 2026-12-17）
+- **Symptom (verified live on `v4.0.0-11` `deb0fd1b`, 37 trials)**: Under sustained 4+ parallel TCP flows saturating a high-throughput WAN `quic-hy2` path, the host logs `easytier_core::tunnel::mpsc: forward error e=Timeout(Elapsed(()))`, the `quic-hy2` `PeerConn` is torn down (`quic-hy2 connection lost` / `RouteError(None)`), and in-flight overlay TCP sessions on that tunnel receive `Connection reset by peer`. `quic-hy2` re-establishes within seconds.
+- **Scope & Frequency**:
+  - Reproduced on `-P 4` WAN saturation at `~20%–33%` per run across Linux `4.19`, `5.4`, and `6.7` hosts (not kernel-specific).
+  - **`0%` reproduction** on `-P 1` / `-P 2`, same-DC LAN, `tls-stealth`-only tunnels, and normal production traffic (`0` occurrences in the last 5,000 production journal lines per hub before stress testing).
+  - With default dual-tunnel peers (`quic-hy2,tls-stealth`) the node stays reachable (1–2 lost pings, worst case ~5 s); a `quic-hy2`-only peer loses the route for ~3–5 s until reconnect.
+- **Root Cause**: `easytier-core/src/peers/conn/peer_conn.rs` `is_reliable_transport` grants the `30s` `send_timeout` to `tcp` / `tls-stealth` / `quic`, but `quic-hy2` falls into the UDP branch with `7s`. When QUIC congestion control legitimately back-pressures the `MpscTunnel` sink for >7 s under saturation, `PeerConn` treats it as a dead link and closes it.
+- **Planned Minimal Fix (zero throughput risk)**: Add all `quic-hy2` profiles to `is_reliable_transport` so they use the same `30s` `send_timeout` as `tcp` / `tls-stealth` / `quic` (matching QUIC's `30s` idle timeout). **Do not** bundle `Hy2Bbr` changes or local TUN socket buffer caps (see rejected Item #11). Regression test: `quic_hy2_default_profile_peer_conn_tolerates_transient_backpressure_up_to_30s` (Red-verified on `deb0fd1b` in run `50015482673`; recreate it on the fix branch).
+- **Evidence**: Live record (unredacted, private) `/Users/fanli/.codex/private/easytier-v4-next/v4_0_0_11_disconnect_severity.json`.
+
 ## 已关闭（作者不考虑 / Won't Do）
 
 ### 4. Fork-Specific Adaptation of Upstream `docker.yml` & Scheduled `nightly*.yml`
