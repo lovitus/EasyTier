@@ -843,6 +843,60 @@ impl std::task::Wake for ShardFlushWaker {
     }
 }
 
+struct SendWindowSmoother {
+    min: u64,
+    lowat: u64,
+    max: u64,
+    last_send_window: u64,
+    smoothed_cwnd: u64,
+    last_cwnd_sample: Option<Instant>,
+}
+
+impl SendWindowSmoother {
+    // Decay slowly enough (100ms step, ~520ms half-life) that a normal ~600ms WAN ProbeRtt
+    // (`cwnd = 4*MTU`) does not collapse `conn.send_window` down to 512 KiB while megabytes
+    // are legitimately in flight, yet genuine sustained drops still converge within ~2s.
+    const DECAY_INTERVAL: Duration = Duration::from_millis(100);
+
+    fn new((min, lowat, max): (u64, u64, u64)) -> Self {
+        Self {
+            min,
+            lowat,
+            max,
+            last_send_window: 0,
+            smoothed_cwnd: 0,
+            last_cwnd_sample: None,
+        }
+    }
+
+    fn update(&mut self, cwnd: u64, now: Instant) -> Option<u64> {
+        if cwnd == 0 {
+            return None;
+        }
+        if cwnd >= self.smoothed_cwnd {
+            self.smoothed_cwnd = cwnd;
+            self.last_cwnd_sample = Some(now);
+        } else if self
+            .last_cwnd_sample
+            .is_none_or(|last| now.saturating_duration_since(last) >= Self::DECAY_INTERVAL)
+        {
+            self.smoothed_cwnd = (self.smoothed_cwnd.saturating_mul(7).saturating_add(cwnd)) / 8;
+            self.last_cwnd_sample = Some(now);
+        }
+        let target = self
+            .smoothed_cwnd
+            .saturating_mul(2)
+            .saturating_add(self.lowat)
+            .clamp(self.min, self.max);
+        if target.abs_diff(self.last_send_window) >= self.lowat / 2 {
+            self.last_send_window = target;
+            Some(target)
+        } else {
+            None
+        }
+    }
+}
+
 struct QuicHy2PacketSink {
     framed_writer: FramedWriter<SendStream, TcpZCPacketToBytes>,
     stream0_closed: bool,
@@ -857,12 +911,7 @@ struct QuicHy2PacketSink {
     shard_waker: std::task::Waker,
     pending_dgram: PendingDgramQueue,
     pending_shard_pkt: Option<(HybridShardTarget, ZCPacket)>,
-    send_window_min: u64,
-    send_window_lowat: u64,
-    send_window_max: u64,
-    last_send_window: u64,
-    smoothed_cwnd: u64,
-    last_cwnd_sample: Option<Instant>,
+    send_window: SendWindowSmoother,
     saturated_dgram_drops: u64,
     last_dgram_drop_warn: Option<Instant>,
 }
@@ -885,7 +934,6 @@ impl QuicHy2PacketSink {
         let l3_hybrid_shards = profile
             .is_hybrid_stream()
             .then(|| Box::new(std::array::from_fn(|_| HybridShard::Unopened)));
-        let (send_window_min, send_window_lowat, send_window_max) = SEND_WINDOW_BOUNDS;
         let shard_waker = std::task::Waker::from(Arc::new(ShardFlushWaker(flush_notifier)));
         Self {
             framed_writer: FramedWriter::new_with_associate_data(
@@ -904,12 +952,7 @@ impl QuicHy2PacketSink {
             shard_waker,
             pending_dgram: PendingDgramQueue::default(),
             pending_shard_pkt: None,
-            send_window_min,
-            send_window_lowat,
-            send_window_max,
-            last_send_window: 0,
-            smoothed_cwnd: 0,
-            last_cwnd_sample: None,
+            send_window: SendWindowSmoother::new(SEND_WINDOW_BOUNDS),
             saturated_dgram_drops: 0,
             last_dgram_drop_warn: None,
         }
@@ -939,28 +982,8 @@ impl QuicHy2PacketSink {
 
     fn sync_send_window(&mut self) {
         let cwnd = self.conn.stats().path.cwnd;
-        if cwnd == 0 {
-            return;
-        }
-        let now = Instant::now();
-        if cwnd >= self.smoothed_cwnd {
-            self.smoothed_cwnd = cwnd;
-            self.last_cwnd_sample = Some(now);
-        } else if self
-            .last_cwnd_sample
-            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(20))
-        {
-            self.smoothed_cwnd = (self.smoothed_cwnd.saturating_mul(7).saturating_add(cwnd)) / 8;
-            self.last_cwnd_sample = Some(now);
-        }
-        let target = self
-            .smoothed_cwnd
-            .saturating_mul(2)
-            .saturating_add(self.send_window_lowat)
-            .clamp(self.send_window_min, self.send_window_max);
-        if target.abs_diff(self.last_send_window) >= self.send_window_lowat / 2 {
+        if let Some(target) = self.send_window.update(cwnd, Instant::now()) {
             self.conn.set_send_window(target);
-            self.last_send_window = target;
         }
     }
 
@@ -5112,5 +5135,58 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn send_window_smoother_survives_probe_rtt_dip_and_decays_on_sustained_drop() {
+        let t0 = Instant::now();
+        let mut smoother = SendWindowSmoother::new(SEND_WINDOW_BOUNDS);
+        let peak_cwnd = 1_500_000u64;
+        let probe_rtt_cwnd = 4 * u64::from(brutal::IPV4_PMTU_UPPER_BOUND);
+
+        let initial = smoother
+            .update(peak_cwnd, t0)
+            .expect("initial cwnd must set send_window");
+        assert_eq!(initial, peak_cwnd * 2 + SEND_WINDOW_BOUNDS.1);
+
+        // Simulate a 600ms WAN ProbeRtt where cwnd drops to 4*MTU while polled every 10ms.
+        // The send_window must stay above 1.4 MiB instead of collapsing down to 512 KiB.
+        let mut now = t0;
+        let mut min_during_probe_rtt = smoother.last_send_window;
+        for _ in 0..60 {
+            now += Duration::from_millis(10);
+            if let Some(win) = smoother.update(probe_rtt_cwnd, now) {
+                min_during_probe_rtt = min_during_probe_rtt.min(win);
+            }
+        }
+        assert!(
+            min_during_probe_rtt >= 1_400_000,
+            "600ms ProbeRtt must not collapse send_window toward 512 KiB: min={min_during_probe_rtt}"
+        );
+
+        // Once ProbeRtt ends and cwnd recovers, send_window must snap back immediately.
+        now += Duration::from_millis(10);
+        let recovered = smoother
+            .update(peak_cwnd, now)
+            .expect("cwnd recovery must immediately restore send_window");
+        assert_eq!(recovered, initial);
+
+        // Under a genuine sustained 2.5s bottleneck drop (cwnd = 100 KB), smoothed_cwnd must
+        // converge toward 100 KB and send_window must converge within the lowat/2 hysteresis band
+        // of send_window_min (512 KiB).
+        for _ in 0..250 {
+            now += Duration::from_millis(10);
+            let _ = smoother.update(100_000, now);
+        }
+        assert!(
+            smoother.smoothed_cwnd <= 155_000,
+            "genuine sustained cwnd drop must decay smoothed_cwnd toward 100 KB, got {}",
+            smoother.smoothed_cwnd
+        );
+        assert!(
+            smoother.last_send_window <= SEND_WINDOW_BOUNDS.0 + SEND_WINDOW_BOUNDS.1 / 2,
+            "genuine sustained cwnd drop must converge send_window within lowat/2 of send_window_min: got {}",
+            smoother.last_send_window
+        );
     }
 }

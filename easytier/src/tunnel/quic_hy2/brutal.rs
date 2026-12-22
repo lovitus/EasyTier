@@ -783,7 +783,7 @@ pub struct Hy2BbrController {
     max_sent_pn: u64,
     max_acked_pn: u64,
     last_in_flight: u64,
-    round_count: u64,
+    bw_filter_round: u64,
     round_start_time: Option<Instant>,
     round_start_delivered: u64,
     round_end_pn: u64,
@@ -829,7 +829,7 @@ impl Hy2BbrController {
             max_sent_pn: 0,
             max_acked_pn: 0,
             last_in_flight: 0,
-            round_count: 0,
+            bw_filter_round: 0,
             round_start_time: None,
             round_start_delivered: 0,
             round_end_pn: 0,
@@ -885,7 +885,21 @@ impl Hy2BbrController {
             Hy2BbrMode::Startup => self.startup_cwnd,
             Hy2BbrMode::Drain => bdp,
             Hy2BbrMode::ProbeBw => {
-                (bdp as f64 * PROBE_BW_GAINS[self.probe_bw_idx] * self.loss_scale) as u64
+                let gain_cwnd =
+                    (bdp as f64 * PROBE_BW_GAINS[self.probe_bw_idx] * self.loss_scale) as u64;
+                if self.probe_bw_idx == 0 {
+                    // Prevent the 4*MTU packet-quantization absorbing state: when BDP is very
+                    // small (e.g. after a transient WAN blackout), 1.20 * 4*MTU = 4.8*MTU cannot
+                    // even emit a 5th full packet. Ensure ProbeUp probes at least +4*MTU up to
+                    // init_cwnd without altering normal/large-BDP `1.20 * bdp` sizing.
+                    let small_probe_floor = bdp
+                        .max(self.min_cwnd)
+                        .saturating_add(self.current_mtu.saturating_mul(4))
+                        .min(self.init_cwnd);
+                    gain_cwnd.max(small_probe_floor)
+                } else {
+                    gain_cwnd
+                }
             }
             Hy2BbrMode::ProbeRtt => self.min_cwnd,
         }
@@ -1088,18 +1102,22 @@ impl Controller for Hy2BbrController {
                 sample_bw
             };
 
+            let mostly_non_app_limited = self.round_non_app_limited_bytes > 0
+                && self.round_non_app_limited_bytes.saturating_mul(2) >= round_delivered;
             if self.mode != Hy2BbrMode::ProbeRtt
-                && (self.round_non_app_limited_bytes > 0
+                && (mostly_non_app_limited
                     || (recorded_bw > prev_max_bw && round_delivered >= self.init_cwnd / 2))
             {
-                self.bw_history.push_back((self.round_count, recorded_bw));
+                self.bw_history
+                    .push_back((self.bw_filter_round, recorded_bw));
                 while let Some((r, _)) = self.bw_history.front() {
-                    if self.round_count.saturating_sub(*r) >= BW_FILTER_ROUNDS {
+                    if self.bw_filter_round.saturating_sub(*r) >= BW_FILTER_ROUNDS {
                         self.bw_history.pop_front();
                     } else {
                         break;
                     }
                 }
+                self.bw_filter_round = self.bw_filter_round.saturating_add(1);
             }
 
             match self.mode {
@@ -1243,7 +1261,6 @@ impl Controller for Hy2BbrController {
                 Hy2BbrMode::ProbeRtt => {}
             }
 
-            self.round_count += 1;
             self.round_start_time = Some(now);
             self.round_end_pn = self.max_sent_pn;
             self.round_start_delivered = self.delivered_bytes;
@@ -1348,6 +1365,14 @@ impl Controller for Hy2BbrController {
                 self.probe_rtt_escape_at = None;
                 self.probe_rtt_last_at = Some(now);
                 self.drain_cwnd = 0;
+                // Reset round measurement on ProbeRtt exit so residual 4*MTU ProbeRtt ACKs
+                // never close a ProbeBw round or contaminate bw_history.
+                self.round_start_time = None;
+                self.round_start_delivered = self.delivered_bytes;
+                self.round_lost = 0;
+                self.saw_persistent_congestion = false;
+                self.round_non_app_limited_bytes = 0;
+                self.round_min_sample_rtt = Duration::MAX;
             }
         }
     }
@@ -2564,5 +2589,252 @@ mod tests {
                 "permanent route latency step 240ms -> 290ms must refresh min_rtt upward"
             );
         }
+    }
+
+    #[test]
+    fn hy2_bbr_post_idle_and_probe_rtt_preserve_bw_history() {
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mtu = u64::from(IPV4_PMTU_UPPER_BOUND);
+        let rtt = Duration::from_millis(175);
+        let true_bdp = 1_225_000u64; // ~7 MB/s on 175ms WAN
+
+        // Part A: Idle app-limited heartbeat/ICMP rounds and mostly-app-limited rounds must NOT
+        // age out bw_history so a small initial Round-2 burst cannot wipe Round-1 bandwidth.
+        {
+            let t0 = Instant::now();
+            let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+            let mut now = t0;
+            let mut pn = 0u64;
+
+            for _ in 0..4 {
+                pn += 40;
+                ctrl.on_sent(now, true_bdp, pn);
+                now += rtt;
+                ctrl.on_ack_sample(now, true_bdp, false, rtt, rtt);
+                ctrl.on_end_acks(now, true_bdp * 4 / 5, false, Some(pn));
+            }
+            assert_eq!(ctrl.mode, Hy2BbrMode::ProbeBw);
+            assert!(ctrl.bdp_bytes() >= true_bdp * 95 / 100);
+
+            // Simulate ~3.5s idle gap (> BW_FILTER_ROUNDS RTTs) with periodic app-limited
+            // heartbeats/ICMP pings.
+            for _ in 0..15 {
+                pn += 1;
+                ctrl.on_sent(now, 128, pn);
+                now += Duration::from_millis(200);
+                ctrl.on_ack_sample(now, 128, true, rtt, rtt);
+                ctrl.on_end_acks(now, 0, true, Some(pn));
+            }
+
+            // Simulate a mostly-app-limited round where only 1 stray MTU packet is !app_limited.
+            pn += 12;
+            ctrl.on_sent(now, 16_000 + mtu, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 16_000, true, rtt, rtt);
+            ctrl.on_ack_sample(now, mtu, false, rtt, rtt);
+            ctrl.on_end_acks(now, 0, true, Some(pn));
+
+            // Round 2 starts with a single small non-app-limited round (4*MTU).
+            pn += 4;
+            ctrl.on_sent(now, 4 * mtu, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 4 * mtu, false, rtt, rtt);
+            ctrl.on_end_acks(now, 4 * mtu, false, Some(pn));
+
+            assert!(
+                ctrl.bdp_bytes() >= true_bdp * 80 / 100,
+                "post-idle first burst must not wipe Round-1 bw_history: bdp={} < 80% of {true_bdp}",
+                ctrl.bdp_bytes()
+            );
+        }
+
+        // Part B: Exiting ProbeRtt must reset round tracking so residual 4*MTU ProbeRtt ACKs
+        // never close a ProbeBw round or pollute bw_history.
+        {
+            let t0 = Instant::now();
+            let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+            let mut now = t0;
+            let mut pn = 0u64;
+
+            for _ in 0..4 {
+                pn += 40;
+                ctrl.on_sent(now, true_bdp, pn);
+                now += rtt;
+                ctrl.on_ack_sample(now, true_bdp, false, rtt, rtt);
+                ctrl.on_end_acks(now, true_bdp * 4 / 5, false, Some(pn));
+            }
+            assert_eq!(ctrl.mode, Hy2BbrMode::ProbeBw);
+
+            // Advance past PROBE_RTT_INTERVAL (10s) to trigger ProbeRtt.
+            let mut entered_probe_rtt = false;
+            for _ in 0..70 {
+                pn += 40;
+                ctrl.on_sent(now, true_bdp, pn);
+                now += rtt;
+                ctrl.on_ack_sample(now, true_bdp, false, rtt, rtt);
+                ctrl.on_end_acks(now, true_bdp * 4 / 5, false, Some(pn));
+                if ctrl.mode == Hy2BbrMode::ProbeRtt {
+                    entered_probe_rtt = true;
+                    break;
+                }
+            }
+            assert!(entered_probe_rtt, "expected ProbeRtt after 10s");
+
+            // Drain in_flight to 4*MTU, complete one ProbeRtt round, and exit ProbeRtt.
+            ctrl.on_end_acks(now, 4 * mtu, false, None);
+            pn += 4;
+            ctrl.on_sent(now, 4 * mtu, pn);
+            now += PROBE_RTT_DURATION.max(rtt);
+            ctrl.on_ack_sample(now, 4 * mtu, false, rtt, rtt);
+            ctrl.on_end_acks(now, 4 * mtu, false, Some(pn));
+            assert_eq!(ctrl.mode, Hy2BbrMode::ProbeBw);
+            assert!(
+                ctrl.round_start_time.is_none(),
+                "exiting ProbeRtt must reset round_start_time so residual 4*MTU ACKs cannot close a ProbeBw round"
+            );
+
+            // Residual ACK arriving before first post-ProbeRtt send must not pollute bw_history.
+            now += rtt;
+            ctrl.on_ack_sample(now, 4 * mtu, false, rtt, rtt);
+            ctrl.on_end_acks(now, 0, false, Some(pn));
+            assert!(
+                ctrl.bw_history.iter().all(|(_, bw)| *bw >= 1_000_000),
+                "ProbeRtt residual ACK polluted bw_history: {:?}",
+                ctrl.bw_history
+            );
+            assert!(ctrl.bdp_bytes() >= true_bdp * 80 / 100);
+        }
+    }
+
+    #[test]
+    fn hy2_bbr_probe_up_escapes_four_mtu_quantization_trap() {
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let mtu = u64::from(IPV4_PMTU_UPPER_BOUND);
+        let rtt = Duration::from_millis(175);
+        let t0 = Instant::now();
+        let mut ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let mut now = t0;
+        let mut pn = 0u64;
+
+        // Enter ProbeBw and verify normal/large-BDP ProbeUp stays exact `1.20 * bdp`
+        // (small_probe_floor must not alter normal-BDP ProbeUp sizing).
+        for _ in 0..3 {
+            pn += 20;
+            ctrl.on_sent(now, 375_000, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 375_000, false, rtt, rtt);
+            ctrl.on_end_acks(now, 300_000, false, Some(pn));
+        }
+        assert_eq!(ctrl.mode, Hy2BbrMode::ProbeBw);
+        assert_eq!(ctrl.probe_bw_idx, 0);
+        assert_eq!(ctrl.window(), (ctrl.bdp_bytes() as f64 * 1.20) as u64);
+
+        // Simulate a sustained link blackout that genuinely lowers bw_history down to 4*MTU/RTT.
+        for _ in 0..(BW_FILTER_ROUNDS + 2) {
+            pn += 4;
+            ctrl.on_sent(now, 4 * mtu, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 4 * mtu, false, rtt, rtt);
+            ctrl.on_end_acks(now, 4 * mtu, false, Some(pn));
+        }
+        assert!(
+            ctrl.bdp_bytes() <= 4 * mtu + 16,
+            "precondition: bdp collapsed to ~4*MTU, got {}",
+            ctrl.bdp_bytes()
+        );
+
+        // Advance to ProbeUp (probe_bw_idx == 0) while still at ~4*MTU BDP and directly verify
+        // that small_probe_floor engages on the very first ProbeUp round (8*MTU instead of 4.8*MTU).
+        while ctrl.probe_bw_idx != 0 {
+            pn += 4;
+            ctrl.on_sent(now, 4 * mtu, pn);
+            now += rtt;
+            ctrl.on_ack_sample(now, 4 * mtu, false, rtt, rtt);
+            ctrl.on_end_acks(now, 4 * mtu, false, Some(pn));
+        }
+        let expected_floor = ctrl
+            .bdp_bytes()
+            .max(ctrl.min_cwnd)
+            .saturating_add(4 * mtu)
+            .min(init_cwnd);
+        assert_eq!(
+            ctrl.window(),
+            expected_floor,
+            "first ProbeUp at collapsed ~4*MTU BDP must directly engage the +4*MTU floor"
+        );
+
+        // Link recovers (500 KB/round available) with discrete MTU packetization and ~15%
+        // random packet loss. ProbeUp must escape 4*MTU (where floor(1.20 * 4*MTU / MTU) == 4
+        // packets would otherwise trap cwnd forever) and climb past init_cwnd.
+        let link_cap = 500_000u64;
+        for round in 0..60u64 {
+            let pkts = (ctrl.window().min(link_cap) / mtu).max(1);
+            let sent = pkts * mtu;
+            let lost_pkts = if pkts >= 7 {
+                pkts * 15 / 100
+            } else if round % 2 == 0 && pkts >= 4 {
+                1
+            } else {
+                0
+            };
+            let lost = lost_pkts * mtu;
+            let delivered = sent.saturating_sub(lost).max(mtu);
+            pn += pkts;
+            ctrl.on_sent(now, sent, pn);
+            now += rtt;
+            if lost > 0 {
+                ctrl.on_congestion_event(now, now - rtt, false, lost);
+            }
+            ctrl.on_ack_sample(now, delivered, false, rtt, rtt);
+            ctrl.on_end_acks(now, delivered, false, Some(pn));
+        }
+
+        assert!(
+            ctrl.bdp_bytes() >= init_cwnd,
+            "Hy2Bbr remained trapped near 4*MTU after link recovery: bdp={} < init_cwnd={init_cwnd}",
+            ctrl.bdp_bytes()
+        );
+
+        // Genuine low-capacity TBF bottleneck (~64 KB/s => 11.2 KB/round on 175ms RTT) after
+        // entering ProbeBw, with +40ms standing queue whenever sent exceeds the bottleneck:
+        // small_probe_floor must keep ProbeBw strictly bounded near tbf_cap + 4*MTU (<= init_cwnd)
+        // rather than inflating unboundedly.
+        let tbf_cap = 11_200u64;
+        let mut tbf_ctrl = Hy2BbrController::new(init_cwnd, t0, IPV4_PMTU_UPPER_BOUND);
+        let mut tbf_now = t0;
+        let mut tbf_pn = 0u64;
+        for _ in 0..3 {
+            tbf_pn += 20;
+            tbf_ctrl.on_sent(tbf_now, 375_000, tbf_pn);
+            tbf_now += rtt;
+            tbf_ctrl.on_ack_sample(tbf_now, 375_000, false, rtt, rtt);
+            tbf_ctrl.on_end_acks(tbf_now, 300_000, false, Some(tbf_pn));
+        }
+        assert_eq!(tbf_ctrl.mode, Hy2BbrMode::ProbeBw);
+        for _ in 0..40 {
+            let sent = tbf_ctrl.window();
+            let delivered = sent.min(tbf_cap);
+            let sample_rtt = if sent > tbf_cap {
+                rtt + Duration::from_millis(40)
+            } else {
+                rtt
+            };
+            tbf_pn += (sent / mtu).max(1);
+            tbf_ctrl.on_sent(tbf_now, sent, tbf_pn);
+            tbf_now += rtt;
+            tbf_ctrl.on_ack_sample(tbf_now, delivered, false, sample_rtt, rtt);
+            tbf_ctrl.on_end_acks(tbf_now, delivered, false, Some(tbf_pn));
+        }
+        assert_eq!(tbf_ctrl.mode, Hy2BbrMode::ProbeBw);
+        assert!(
+            tbf_ctrl.bdp_bytes() <= tbf_cap + 16,
+            "low-capacity TBF BDP must settle to bottleneck (~{tbf_cap}), got {}",
+            tbf_ctrl.bdp_bytes()
+        );
+        assert!(
+            tbf_ctrl.window() <= (tbf_cap + 4 * mtu + 16).min(init_cwnd),
+            "low-capacity TBF ProbeBw window must remain bounded near tbf_cap + 4*MTU, got {}",
+            tbf_ctrl.window()
+        );
     }
 }

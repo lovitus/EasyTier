@@ -468,10 +468,15 @@ impl PeerConn {
                     )
                 })
                 .unwrap_or_default();
-            let is_reliable_transport =
-                matches!(scheme, "tcp" | "tls-stealth" | "ws" | "wss" | "quic")
-                    || (scheme == "quic-hy2"
-                        && is_hybrid_stream_tunnel(tunnel_info.as_ref(), &flags));
+            // All `quic-hy2` profiles carry reliable Stream 0 control traffic alongside QUIC
+            // DATAGRAM (plus dedicated reliable L4MuxTcp uni shards on non-`Baseline` profiles
+            // when negotiated and supported), so align `send_timeout` to 30s (matching
+            // `tcp`/`tls-stealth`/`quic` and QUIC's 30s idle timeout) instead of the 7s raw UDP
+            // timeout that tore down active PeerConns under transient multi-stream backpressure.
+            let is_reliable_transport = matches!(
+                scheme,
+                "tcp" | "tls-stealth" | "ws" | "wss" | "quic" | "quic-hy2"
+            );
             let send_timeout = if is_reliable_transport {
                 Duration::from_secs(30)
             } else {
@@ -2298,5 +2303,93 @@ mod tests {
         let mut unauth_plain = ZCPacket::new_with_payload(b"plain-on-tcp");
         unauth_plain.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
         assert!(rx_filter.after_received(Ok(unauth_plain)).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quic_hy2_default_profile_peer_conn_tolerates_transient_backpressure_up_to_30s() {
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+        use futures::StreamExt as _;
+
+        // Default quic-hy2 (jitter-bbr, NO hybrid-stream query/flag) carries reliable 0x4d
+        // L4MuxTcp QUIC streams and Stream 0 control frames, so transient >7s backpressure
+        // MUST NOT kill the PeerConn prematurely (must match 30s reliable-transport timeout).
+        let (local, remote) = create_ring_socket_pair(1);
+        let tunnel_info = TunnelInfo {
+            tunnel_type: "quic-hy2".to_owned(),
+            local_addr: Some(
+                "quic-hy2://198.51.100.1:11014"
+                    .parse::<url::Url>()
+                    .unwrap()
+                    .into(),
+            ),
+            remote_addr: Some(
+                "quic-hy2://198.51.100.2:11014"
+                    .parse::<url::Url>()
+                    .unwrap()
+                    .into(),
+            ),
+            resolved_remote_addr: None,
+        };
+        let conn = PeerConn::new_with_peer_id_hint_and_origin(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            Box::new(RingTunnel::new(local, Some(tunnel_info))),
+            Some(2),
+            Arc::new(PeerSessionStore::new()),
+            PeerConnectionOrigin::Direct,
+        );
+        let mut remote_stream = RingTunnel::new(remote, None).split().0;
+
+        // RingSocket enforces a minimum physical capacity of RING_SOCKET_RESERVED_CAPACITY * 2 (8).
+        // Queue 16 packets without draining `remote_stream` so the 8 physical ring slots fill and
+        // MpscTunnel's forward task actively blocks on `sink.poll_ready` inside `timeout(send_timeout)`.
+        const QUEUED_PKTS: usize = 16;
+        for i in 0..QUEUED_PKTS {
+            let mut pkt = ZCPacket::new_with_payload(format!("pkt-{i}").as_bytes());
+            pkt.fill_peer_manager_hdr(1, 2, PacketType::L4MuxTcp as u8);
+            conn.send_msg(pkt).await.unwrap();
+        }
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        // Advance 10s (past the old buggy 7s unreliable timeout, well within 30s): PeerConn must
+        // stay alive and deliver all 16 queued packets once backpressure clears.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+
+        let mut received = 0usize;
+        while received < QUEUED_PKTS {
+            let pkt = tokio::time::timeout(Duration::from_secs(2), remote_stream.next())
+                .await
+                .expect("timed out draining packet after 10s backpressure")
+                .expect("quic-hy2 PeerConn must not close after 10s backpressure")
+                .unwrap();
+            assert_eq!(
+                pkt.peer_manager_header().unwrap().packet_type,
+                PacketType::L4MuxTcp as u8
+            );
+            received += 1;
+        }
+
+        // Verify the 30s upper bound is actually enforced on continuous unrecovered stall.
+        for i in 0..QUEUED_PKTS {
+            let mut pkt = ZCPacket::new_with_payload(format!("stall-{i}").as_bytes());
+            pkt.fill_peer_manager_hdr(1, 2, PacketType::L4MuxTcp as u8);
+            conn.send_msg(pkt).await.unwrap();
+        }
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let mut after_timeout = ZCPacket::new_with_payload(b"after-30s");
+        after_timeout.fill_peer_manager_hdr(1, 2, PacketType::L4MuxTcp as u8);
+        assert!(
+            conn.send_msg(after_timeout).await.is_err(),
+            "quic-hy2 PeerConn must still close when backpressure exceeds 30s"
+        );
     }
 }
