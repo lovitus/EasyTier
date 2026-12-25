@@ -5265,6 +5265,7 @@ mod tests {
             listener.listen().await.unwrap();
             let dial_url = listener.local_url();
 
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             let server_task = tokio::spawn(async move {
                 let server_tunnel = listener.accept().await.unwrap();
                 let (mut rx, mut tx) = server_tunnel.split();
@@ -5277,6 +5278,7 @@ mod tests {
                     .await
                     .unwrap();
                 tx.flush().await.unwrap();
+                let _ = done_rx.await;
                 payloads
             });
 
@@ -5307,7 +5309,7 @@ mod tests {
 
             // Open all 16 L4MuxTcp shards + 16 L3Hybrid shards + 1 H3 control stream = 33
             // concurrent uni-streams (> old 32 limit) without MAX_STREAMS deadlock.
-            for idx in 0..HYBRID_TCP_SHARD_COUNT {
+            for (idx, flow) in l3_flows.iter().enumerate() {
                 let mut l4_pkt = make_test_packet(
                     format!("l4mux-shard-{idx}").as_bytes(),
                     PacketType::L4MuxTcp,
@@ -5317,13 +5319,14 @@ mod tests {
 
                 let mut l3_pkt =
                     make_test_packet(format!("l3-shard-{idx}").as_bytes(), PacketType::Data);
-                l3_pkt.set_flow_key(l3_flows[idx]);
+                l3_pkt.set_flow_key(*flow);
                 tx.send(l3_pkt).await.unwrap();
             }
             tx.flush().await.unwrap();
 
             let ack = rx.next().await.unwrap().unwrap();
             assert_eq!(ack.payload(), b"all-32-shards-ok");
+            let _ = done_tx.send(());
             let received = server_task.await.unwrap();
             for idx in 0..HYBRID_TCP_SHARD_COUNT {
                 assert!(received.contains(&format!("l4mux-shard-{idx}").into_bytes()));
