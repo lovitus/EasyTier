@@ -1,6 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
-    hash::{Hash, Hasher},
+    collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     sync::{
@@ -124,23 +123,12 @@ pub(crate) struct L4MuxRuntimeOptions {
 }
 
 pub(crate) fn compute_l4_mux_shard_key(
-    peer_a: PeerId,
-    peer_b: PeerId,
+    _peer_a: PeerId,
+    _peer_b: PeerId,
     stream_id: u32,
     epoch: u32,
 ) -> u32 {
-    let (lo, hi) = if peer_a <= peer_b {
-        (peer_a, peer_b)
-    } else {
-        (peer_b, peer_a)
-    };
-    let mut hasher = DefaultHasher::new();
-    lo.hash(&mut hasher);
-    hi.hash(&mut hasher);
-    stream_id.hash(&mut hasher);
-    epoch.hash(&mut hasher);
-    let h = hasher.finish();
-    (h as u32) ^ ((h >> 32) as u32)
+    stream_id.wrapping_add(epoch)
 }
 
 fn matches_pinned_conn(expected: Option<PeerConnId>, actual: Option<PeerConnId>) -> bool {
@@ -6139,5 +6127,31 @@ mod tests {
         );
         assert_eq!(rt.metrics().active_streams, 0);
         assert!(rt.initiator_streams.is_empty());
+    }
+
+    #[test]
+    fn compute_l4_mux_shard_key_maps_sequential_streams_without_collisions() {
+        let mut buckets = std::collections::HashSet::new();
+        for stream_id in 1..=16u32 {
+            let key = compute_l4_mux_shard_key(101, 202, stream_id, 42);
+            buckets.insert(key % 16);
+        }
+        assert_eq!(
+            buckets.len(),
+            16,
+            "16 sequential stream_ids must map to 16 distinct buckets modulo 16"
+        );
+    }
+
+    #[test]
+    fn compute_l4_mux_shard_key_is_symmetric_and_deterministic_for_zero_epoch() {
+        let init_key = compute_l4_mux_shard_key(111, 222, 7, 99);
+        let resp_key = compute_l4_mux_shard_key(222, 111, 7, 99);
+        assert_eq!(init_key, resp_key);
+        assert_eq!(init_key, 7u32.wrapping_add(99));
+
+        assert_eq!(compute_l4_mux_shard_key(111, 222, 53, 0), 53);
+        assert_eq!(compute_l4_mux_shard_key(222, 111, 53, 0), 53);
+        assert_eq!(compute_l4_mux_shard_key(1, 2, u32::MAX, 1), 0);
     }
 }

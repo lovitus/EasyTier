@@ -144,9 +144,12 @@ core_clap:
   quic_rx_mbps:
     en: "advertised maximum quic-hy2 receive rate in Mbps communicated to peers during mutual handshake to bound remote Brutal senders (0 means unlimited)"
     zh-CN: "在双向握手中向对端通告的 quic-hy2 最大接收速率（Mbps），用于限制远端 Brutal 发送速率（0 表示不限制）"
+  quic_accept_peer_rx_mbps:
+    en: "local opt-in ceiling in Mbps allowing peers advertising --quic-rx-mbps to dynamically switch this node's Hy2Bbr downlink sender into Brutal congestion control (0 disables remote-initiated upgrades, default; >0 caps accepted rate; also configurable per tunnel via ?accept_peer_rx_mbps=)"
+    zh-CN: "本地允许对端 --quic-rx-mbps 触发己方下行发送端从 Hy2Bbr 动态切换至 Brutal 拥塞控制的速率上限（Mbps）：默认 0 禁用远端触发的切换；大于 0 时启用并作为安全上限（也可通过隧道 URL 参数 ?accept_peer_rx_mbps= 覆盖）"
   quic_hy2_profile:
-    en: "quic-hy2 transport optimization profile: '' / 'auto' / 'jitter-bbr' (default, reordering-tolerant BBR + 1200..PMTU DPLPMTUD), 'baseline' (legacy defaults), 'jitter-bbr-fixed-mtu' (pinned upper-bound MTU), 'jitter-cubic', 'jitter-brutal', or 'hybrid-stream' (TCP flows on 8 sharded reliable uni-streams, UDP/FEC on QUIC DATAGRAM)"
-    zh-CN: "quic-hy2 传输优化配置档位：'' / 'auto' / 'jitter-bbr'（默认，抗乱序 BBR 与 1200..PMTU 探测）、'baseline'（原始默认参数）、'jitter-bbr-fixed-mtu'（固定上限 MTU）、'jitter-cubic'、'jitter-brutal' 或 'hybrid-stream'（TCP 流走 8 分片可靠单向流，UDP/FEC 走 QUIC DATAGRAM）"
+    en: "quic-hy2 transport optimization profile: '' / 'auto' / 'jitter-bbr' (default, reordering-tolerant BBR + 1200..PMTU DPLPMTUD), 'baseline' (legacy defaults), 'jitter-bbr-fixed-mtu' (pinned upper-bound MTU), 'jitter-cubic', 'jitter-brutal', or 'hybrid-stream' (TCP flows on 16 sharded reliable uni-streams, UDP/FEC on QUIC DATAGRAM)"
+    zh-CN: "quic-hy2 传输优化配置档位：'' / 'auto' / 'jitter-bbr'（默认，抗乱序 BBR 与 1200..PMTU 探测）、'baseline'（原始默认参数）、'jitter-bbr-fixed-mtu'（固定上限 MTU）、'jitter-cubic'、'jitter-brutal' 或 'hybrid-stream'（TCP 流走 16 分片可靠单向流，UDP/FEC 走 QUIC DATAGRAM）"
   enable_encryption:
     en: "encrypt traffic between peers (enabled by default); peers must use the same setting"
     zh-CN: "加密对等节点之间的流量（默认启用）；各节点的设置必须一致"

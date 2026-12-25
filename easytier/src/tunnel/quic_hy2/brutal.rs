@@ -296,19 +296,27 @@ impl BrutalSharedState {
         Self::new(mbps_to_bytes_per_sec(tx_mbps), active_endpoint_conns)
     }
 
-    pub fn from_mbps_with_pool(
-        tx_mbps: u32,
+    pub fn new_with_pool(
+        local_tx_bps: u64,
         active_endpoint_conns: Arc<AtomicUsize>,
         pool: Arc<BrutalActivityPool>,
     ) -> Arc<Self> {
         let slot = pool.register();
         Arc::new(Self {
-            local_tx_bps: AtomicU64::new(mbps_to_bytes_per_sec(tx_mbps)),
+            local_tx_bps: AtomicU64::new(local_tx_bps),
             negotiated_peer_rx_bps: AtomicU64::new(0),
             active_endpoint_conns,
             activity_lease: Some((pool, slot)),
             tx_sec_state: AtomicU64::new(0),
         })
+    }
+
+    pub fn from_mbps_with_pool(
+        tx_mbps: u32,
+        active_endpoint_conns: Arc<AtomicUsize>,
+        pool: Arc<BrutalActivityPool>,
+    ) -> Arc<Self> {
+        Self::new_with_pool(mbps_to_bytes_per_sec(tx_mbps), active_endpoint_conns, pool)
     }
 
     /// Sets the peer's advertised RX cap in **bytes/sec** (matching `AuthOutcome::peer_rx_bps`).
@@ -367,21 +375,23 @@ impl BrutalSharedState {
         }
     }
 
-    /// Computes `min(local_tx_bps, negotiated_peer_rx_bps) / active_sending_conns.max(1)`.
+    /// Computes `(local_tx_bps / active_sending_conns.max(1)).min(negotiated_peer_rx_bps)`
+    /// (or `local_tx_bps / active_sending_conns.max(1)` when `negotiated_peer_rx_bps == 0`).
     pub fn effective_bps_at(&self, now: Instant) -> u64 {
         let local = self.local_tx_bps.load(Ordering::Relaxed);
         let peer_rx = self.negotiated_peer_rx_bps.load(Ordering::Relaxed);
-        let capped = if peer_rx > 0 {
-            local.min(peer_rx)
-        } else {
-            local
-        };
         let conns = if let Some((pool, _)) = &self.activity_lease {
             pool.active_senders_at(now).max(1) as u64
         } else {
             self.active_endpoint_conns.load(Ordering::Relaxed).max(1) as u64
         };
-        (capped / conns).max(1)
+        let fair_share = local / conns;
+        let capped = if peer_rx > 0 {
+            fair_share.min(peer_rx)
+        } else {
+            fair_share
+        };
+        capped.max(1)
     }
 
     pub fn effective_bps(&self) -> u64 {
@@ -416,7 +426,8 @@ struct AckLossSlot {
 /// Storm-safe Hysteria2 Brutal congestion controller:
 /// - Uses `rtt.get()` (`smoothed_rtt`) capped at `2 * rtt.min()` to eliminate bufferbloat runaways.
 /// - Multiplies target BDP by `4 / 5` to cancel Quinn's `1.25x` (`5 / 4`) pacer multiplier.
-/// - Clamps dynamically to `min(local_tx_bps, negotiated_peer_rx_bps) / active_endpoint_conns.max(1)`.
+/// - Clamps dynamically to `(local_tx_bps / active_senders.max(1)).min(negotiated_peer_rx_bps)`
+///   (when `negotiated_peer_rx_bps > 0`).
 /// - Smoothly tapers loss compensation across `0.65..0.45` and holds `0.5x` step-down on
 ///   `is_persistent_congestion` or severe collapse (`ack_rate < 0.45`) until sustained recovery.
 #[derive(Debug, Clone)]
@@ -435,14 +446,37 @@ pub struct BrutalController {
 
 impl BrutalController {
     pub fn new(shared: Arc<BrutalSharedState>, now: Instant, current_mtu: u16) -> Self {
+        Self::new_seeded(shared, now, current_mtu, None)
+    }
+
+    pub fn new_seeded(
+        shared: Arc<BrutalSharedState>,
+        now: Instant,
+        current_mtu: u16,
+        seeded_rtt: Option<(Duration, Duration)>,
+    ) -> Self {
         let mtu = current_mtu.max(INITIAL_QUIC_MTU);
+        let (has_rtt_sample, capped_srtt) = match seeded_rtt {
+            Some((srtt, min_rtt)) if !srtt.is_zero() || !min_rtt.is_zero() => {
+                let eff_srtt = if srtt.is_zero() { min_rtt } else { srtt };
+                let capped = if min_rtt.is_zero() {
+                    eff_srtt.max(MIN_EFFECTIVE_SRTT)
+                } else {
+                    eff_srtt
+                        .min(min_rtt.saturating_mul(2))
+                        .max(MIN_EFFECTIVE_SRTT)
+                };
+                (true, capped)
+            }
+            _ => (false, Duration::from_millis(50)),
+        };
         let mut ctrl = Self {
             shared,
             epoch: now,
             last_now: now,
             mtu,
-            capped_srtt: Duration::from_millis(50),
-            has_rtt_sample: false,
+            capped_srtt,
+            has_rtt_sample,
             slots: [AckLossSlot::default(); ACK_LOSS_SLOTS],
             severe_congestion_stepdown: false,
             stepdown_since: None,
@@ -1433,6 +1467,345 @@ impl Controller for Hy2BbrController {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DynamicHy2Snapshot {
+    pub instances: usize,
+    pub upgraded: usize,
+    pub effective_bps: Vec<u64>,
+}
+
+#[cfg(test)]
+type DynamicHy2TelemetryEntry = (String, bool, Arc<DynamicHy2SharedState>);
+
+#[cfg(test)]
+static TEST_DYNAMIC_HY2_REGISTRY: std::sync::OnceLock<
+    parking_lot::Mutex<Vec<DynamicHy2TelemetryEntry>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn register_test_dynamic_hy2(
+    network_name: String,
+    is_server: bool,
+    shared: Arc<DynamicHy2SharedState>,
+) {
+    let reg = TEST_DYNAMIC_HY2_REGISTRY.get_or_init(|| parking_lot::Mutex::new(Vec::new()));
+    reg.lock().push((network_name, is_server, shared));
+}
+
+#[cfg(test)]
+pub fn snapshot_test_dynamic_hy2(network_name: &str, is_server: bool) -> DynamicHy2Snapshot {
+    let reg = TEST_DYNAMIC_HY2_REGISTRY.get_or_init(|| parking_lot::Mutex::new(Vec::new()));
+    let mut snap = DynamicHy2Snapshot::default();
+    for (net, srv, shared) in reg.lock().iter() {
+        if net == network_name && *srv == is_server {
+            snap.instances += 1;
+            if shared.is_upgraded() {
+                snap.upgraded += 1;
+                if let Some(bps) = shared.effective_bps() {
+                    snap.effective_bps.push(bps);
+                }
+            }
+        }
+    }
+    snap
+}
+
+/// Shared state for [`DynamicHy2Controller`] allowing a connection that starts in
+/// [`Hy2BbrController`] to upgrade lazily to [`BrutalController`] after Stream 0
+/// authentication negotiates a non-zero `peer_rx_bps` AND local `accept_ceiling_bps > 0`.
+///
+/// Connections that remain in `Hy2BbrController` never register with [`BrutalActivityPool`],
+/// preventing un-upgraded peers from inflating `active_senders_at`.
+#[derive(Debug)]
+pub struct DynamicHy2SharedState {
+    accept_ceiling_bps: u64,
+    peer_rx_bps: AtomicU64,
+    active_endpoint_conns: Arc<AtomicUsize>,
+    brutal_activity_pool: Option<Arc<BrutalActivityPool>>,
+    brutal_state: parking_lot::Mutex<Option<Arc<BrutalSharedState>>>,
+}
+
+impl DynamicHy2SharedState {
+    pub fn new(accept_ceiling_bps: u64, active_endpoint_conns: Arc<AtomicUsize>) -> Arc<Self> {
+        Self::new_with_pool(accept_ceiling_bps, active_endpoint_conns, None)
+    }
+
+    pub fn new_with_pool(
+        accept_ceiling_bps: u64,
+        active_endpoint_conns: Arc<AtomicUsize>,
+        brutal_activity_pool: Option<Arc<BrutalActivityPool>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            accept_ceiling_bps,
+            peer_rx_bps: AtomicU64::new(0),
+            active_endpoint_conns,
+            brutal_activity_pool,
+            brutal_state: parking_lot::Mutex::new(None),
+        })
+    }
+
+    pub fn accept_ceiling_bps(&self) -> u64 {
+        self.accept_ceiling_bps
+    }
+
+    pub fn peer_rx_bps(&self) -> u64 {
+        self.peer_rx_bps.load(Ordering::Acquire)
+    }
+
+    pub fn is_upgraded(&self) -> bool {
+        self.accept_ceiling_bps > 0 && self.peer_rx_bps.load(Ordering::Acquire) > 0
+    }
+
+    /// Commits `peer_rx_bps` (in bytes/sec) after Stream 0 authentication.
+    ///
+    /// When `accept_ceiling_bps > 0 && peer_rx_bps > 0`, lazily initializes a
+    /// [`BrutalSharedState`] (registering with [`BrutalActivityPool`] if provided) using
+    /// fair-share formula `(local_ceiling_bps / active_conns).min(peer_rx_bps)`.
+    pub fn commit_peer_rx_bps(&self, peer_rx_bps: u64) {
+        if self.accept_ceiling_bps == 0 || peer_rx_bps == 0 {
+            return;
+        }
+        let mut guard = self.brutal_state.lock();
+        let brutal = guard.get_or_insert_with(|| match &self.brutal_activity_pool {
+            Some(pool) => BrutalSharedState::new_with_pool(
+                self.accept_ceiling_bps,
+                self.active_endpoint_conns.clone(),
+                pool.clone(),
+            ),
+            None => {
+                BrutalSharedState::new(self.accept_ceiling_bps, self.active_endpoint_conns.clone())
+            }
+        });
+        brutal.set_negotiated_peer_rx_bps(peer_rx_bps);
+        self.peer_rx_bps.store(peer_rx_bps, Ordering::Release);
+    }
+
+    pub fn brutal_state(&self) -> Option<Arc<BrutalSharedState>> {
+        if self.peer_rx_bps.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.brutal_state.lock().clone()
+    }
+
+    pub fn effective_bps_at(&self, now: Instant) -> Option<u64> {
+        self.brutal_state().map(|b| b.effective_bps_at(now))
+    }
+
+    pub fn effective_bps(&self) -> Option<u64> {
+        self.effective_bps_at(Instant::now())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DynamicHy2Config {
+    initial_window: u64,
+    shared: Arc<DynamicHy2SharedState>,
+    #[cfg(test)]
+    telemetry_tag: Option<(String, bool)>,
+}
+
+impl DynamicHy2Config {
+    pub fn new(initial_window: u64, shared: Arc<DynamicHy2SharedState>) -> Self {
+        Self {
+            initial_window,
+            shared,
+            #[cfg(test)]
+            telemetry_tag: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_telemetry_tag(mut self, network_name: String, is_server: bool) -> Self {
+        self.telemetry_tag = Some((network_name, is_server));
+        self
+    }
+}
+
+impl ControllerFactory for DynamicHy2Config {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        #[cfg(test)]
+        let mut bbr = Hy2BbrController::new(self.initial_window, now, current_mtu);
+        #[cfg(not(test))]
+        let bbr = Hy2BbrController::new(self.initial_window, now, current_mtu);
+        #[cfg(test)]
+        if let Some((net, is_server)) = &self.telemetry_tag {
+            let telemetry = Arc::new(Hy2BbrProbeRttTelemetry::default());
+            register_test_hy2_bbr_probe_rtt(net.clone(), *is_server, telemetry.clone());
+            bbr.probe_rtt_telemetry = telemetry;
+            register_test_dynamic_hy2(net.clone(), *is_server, self.shared.clone());
+        }
+        Box::new(DynamicHy2Controller::from_bbr(
+            self.shared.clone(),
+            bbr,
+            now,
+            current_mtu,
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DynamicHy2Active {
+    Bbr(Hy2BbrController),
+    Brutal(BrutalController),
+}
+
+#[derive(Debug, Clone)]
+pub struct DynamicHy2Controller {
+    shared: Arc<DynamicHy2SharedState>,
+    active: DynamicHy2Active,
+    current_mtu: u16,
+    last_now: Instant,
+    last_srtt: Option<(Duration, Duration)>,
+}
+
+impl DynamicHy2Controller {
+    pub fn new(
+        initial_window: u64,
+        shared: Arc<DynamicHy2SharedState>,
+        now: Instant,
+        current_mtu: u16,
+    ) -> Self {
+        let bbr = Hy2BbrController::new(initial_window, now, current_mtu);
+        Self::from_bbr(shared, bbr, now, current_mtu)
+    }
+
+    fn from_bbr(
+        shared: Arc<DynamicHy2SharedState>,
+        bbr: Hy2BbrController,
+        now: Instant,
+        current_mtu: u16,
+    ) -> Self {
+        Self {
+            shared,
+            active: DynamicHy2Active::Bbr(bbr),
+            current_mtu: current_mtu.max(INITIAL_QUIC_MTU),
+            last_now: now,
+            last_srtt: None,
+        }
+    }
+
+    fn maybe_upgrade(&mut self, now: Instant, ack_rtt: Option<(Duration, Duration)>) {
+        let bbr_min_rtt = match &self.active {
+            DynamicHy2Active::Bbr(bbr) => bbr.min_rtt,
+            DynamicHy2Active::Brutal(_) => return,
+        };
+        let Some(brutal_shared) = self.shared.brutal_state() else {
+            return;
+        };
+        let seeded_rtt = ack_rtt
+            .or(self.last_srtt)
+            .or_else(|| (!bbr_min_rtt.is_zero()).then_some((bbr_min_rtt, bbr_min_rtt)));
+        let brutal = BrutalController::new_seeded(brutal_shared, now, self.current_mtu, seeded_rtt);
+        self.active = DynamicHy2Active::Brutal(brutal);
+    }
+}
+
+impl Controller for DynamicHy2Controller {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.last_now = now;
+        self.maybe_upgrade(now, None);
+        match &mut self.active {
+            DynamicHy2Active::Bbr(ctrl) => ctrl.on_sent(now, bytes, last_packet_number),
+            DynamicHy2Active::Brutal(ctrl) => ctrl.on_sent(now, bytes, last_packet_number),
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.last_now = now;
+        let sample = (rtt.get(), rtt.min());
+        self.last_srtt = Some(sample);
+        self.maybe_upgrade(now, Some(sample));
+        match &mut self.active {
+            DynamicHy2Active::Bbr(ctrl) => ctrl.on_ack(now, sent, bytes, app_limited, rtt),
+            DynamicHy2Active::Brutal(ctrl) => ctrl.on_ack(now, sent, bytes, app_limited, rtt),
+        }
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.last_now = now;
+        self.maybe_upgrade(now, None);
+        match &mut self.active {
+            DynamicHy2Active::Bbr(ctrl) => {
+                ctrl.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked)
+            }
+            DynamicHy2Active::Brutal(ctrl) => {
+                ctrl.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked)
+            }
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.last_now = now;
+        self.maybe_upgrade(now, None);
+        match &mut self.active {
+            DynamicHy2Active::Bbr(ctrl) => {
+                ctrl.on_congestion_event(now, sent, is_persistent_congestion, lost_bytes)
+            }
+            DynamicHy2Active::Brutal(ctrl) => {
+                ctrl.on_congestion_event(now, sent, is_persistent_congestion, lost_bytes)
+            }
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.current_mtu = new_mtu.max(INITIAL_QUIC_MTU);
+        self.maybe_upgrade(self.last_now, None);
+        match &mut self.active {
+            DynamicHy2Active::Bbr(ctrl) => ctrl.on_mtu_update(new_mtu),
+            DynamicHy2Active::Brutal(ctrl) => ctrl.on_mtu_update(new_mtu),
+        }
+    }
+
+    fn window(&self) -> u64 {
+        match &self.active {
+            DynamicHy2Active::Bbr(ctrl) => ctrl.window(),
+            DynamicHy2Active::Brutal(ctrl) => ctrl.window(),
+        }
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        match &self.active {
+            DynamicHy2Active::Bbr(ctrl) => ctrl.metrics(),
+            DynamicHy2Active::Brutal(ctrl) => ctrl.metrics(),
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        match &self.active {
+            DynamicHy2Active::Bbr(ctrl) => ctrl.initial_window(),
+            DynamicHy2Active::Brutal(ctrl) => ctrl.initial_window(),
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
 /// Builds a tuned `quinn::TransportConfig` for `quic-hy2` according to [`QuicHy2Profile`].
 pub fn build_hy2_transport_config(
     is_ipv6: bool,
@@ -1451,6 +1824,25 @@ pub fn build_hy2_transport_config_tagged(
     profile: QuicHy2Profile,
     telemetry_tag: Option<(&str, bool)>,
 ) -> Arc<TransportConfig> {
+    build_hy2_transport_config_with_dynamic(
+        is_ipv6,
+        brutal_state,
+        None,
+        stealth_mode,
+        profile,
+        telemetry_tag,
+    )
+}
+
+#[cfg_attr(not(test), allow(unused_variables))]
+pub fn build_hy2_transport_config_with_dynamic(
+    is_ipv6: bool,
+    brutal_state: Option<Arc<BrutalSharedState>>,
+    dynamic_state: Option<Arc<DynamicHy2SharedState>>,
+    stealth_mode: StealthMode,
+    profile: QuicHy2Profile,
+    telemetry_tag: Option<(&str, bool)>,
+) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
 
     let upper_bound = effective_pmtu_upper_bound(is_ipv6, stealth_mode);
@@ -1463,7 +1855,8 @@ pub fn build_hy2_transport_config_tagged(
     mtud.upper_bound(upper_bound);
 
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(32))
-        .max_concurrent_uni_streams(VarInt::from_u32(32))
+        .max_concurrent_uni_streams(VarInt::from_u32(64))
+        .allow_spin(false)
         .send_window(SEND_WINDOW_BYTES)
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(CONN_RECEIVE_WINDOW_BYTES))
@@ -1498,7 +1891,7 @@ pub fn build_hy2_transport_config_tagged(
                 .mtu_discovery_config(Some(mtud));
         }
         QuicHy2Profile::HybridStream => {
-            // Reliable 8-shard QUIC streams carry TUN TCP (`protocol == 6`) and `L4MuxTcp`
+            // Reliable 16-shard QUIC streams carry TUN TCP (`protocol == 6`) and `L4MuxTcp`
             // (and `Ping`/`Pong` when `hybrid-stream` is selected). Use the same jitter-tolerant
             // recovery thresholds (`packet_threshold = 6`, `time_threshold = 1.25`,
             // `reordering_threshold = 3`) and delayed ACK (`ack_eliciting_threshold = 1`) as
@@ -1518,7 +1911,7 @@ pub fn build_hy2_transport_config_tagged(
                 .mtu_discovery_config(Some(mtud));
         }
         QuicHy2Profile::JitterBbr | QuicHy2Profile::JitterCubic | QuicHy2Profile::JitterBrutal => {
-            // Default profile shards `L4MuxTcp` and TUN TCP (`FlowKey.protocol == 6`) across 8
+            // Default profile shards `L4MuxTcp` and TUN TCP (`FlowKey.protocol == 6`) across 16
             // `HybridShard` uni-streams while carrying lossy UDP/ICMP/`L4MuxUdp` and `Ping`/`Pong`
             // on `QUIC DATAGRAM` alongside Stream 0 control frames: tolerate mild ECMP/Wi-Fi
             // packet reordering (`6` packets / `1.25 * RTT`) without paralyzing reliable-stream
@@ -1547,6 +1940,20 @@ pub fn build_hy2_transport_config_tagged(
         _ => {
             if let Some(shared) = brutal_state {
                 cfg.congestion_controller_factory(Arc::new(BrutalConfig::new(shared)));
+            } else if let Some(dynamic) = dynamic_state {
+                #[cfg(test)]
+                let dyn_cfg = {
+                    let base =
+                        DynamicHy2Config::new(32 * u64::from(IPV4_PMTU_UPPER_BOUND), dynamic);
+                    if let Some((net, is_server)) = telemetry_tag {
+                        base.with_telemetry_tag(net.to_owned(), is_server)
+                    } else {
+                        base
+                    }
+                };
+                #[cfg(not(test))]
+                let dyn_cfg = DynamicHy2Config::new(32 * u64::from(IPV4_PMTU_UPPER_BOUND), dynamic);
+                cfg.congestion_controller_factory(Arc::new(dyn_cfg));
             } else {
                 #[cfg(test)]
                 let bbr_cfg = {
@@ -2836,5 +3243,256 @@ mod tests {
             "low-capacity TBF ProbeBw window must remain bounded near tbf_cap + 4*MTU, got {}",
             tbf_ctrl.window()
         );
+    }
+
+    #[test]
+    fn dynamic_hy2_stays_bbr_when_ceiling_zero_and_upgrades_with_rtt_mtu_and_fair_share() {
+        let t0 = Instant::now();
+        let init_cwnd = 32 * u64::from(IPV4_PMTU_UPPER_BOUND);
+        let pool = Arc::new(BrutalActivityPool::with_epoch(t0));
+        let active_conns = Arc::new(AtomicUsize::new(3));
+
+        // 1. accept_ceiling_bps == 0: committing peer_rx_bps must stay Hy2Bbr and never
+        //    register into BrutalActivityPool.
+        let unopted =
+            DynamicHy2SharedState::new_with_pool(0, active_conns.clone(), Some(pool.clone()));
+        let mut unopted_ctrl = DynamicHy2Controller::new(init_cwnd, unopted.clone(), t0, 1200);
+        unopted.commit_peer_rx_bps(mbps_to_bytes_per_sec(200));
+        unopted_ctrl.on_sent(t0 + Duration::from_millis(10), 1200, 1);
+        assert!(!unopted.is_upgraded());
+        assert!(unopted.brutal_state().is_none());
+        assert!(matches!(unopted_ctrl.active, DynamicHy2Active::Bbr(_)));
+
+        // 2. accept_ceiling_bps = 500 Mbps, peer_rx = 200 Mbps: upgrades on next callback,
+        //    forwarding current_mtu (1444) AND seeding RTT from Hy2Bbr so there is no
+        //    32 * MTU pre-RTT stall!
+        let opted = DynamicHy2SharedState::new_with_pool(
+            mbps_to_bytes_per_sec(500),
+            active_conns.clone(),
+            Some(pool.clone()),
+        );
+        let mut opted_ctrl = DynamicHy2Controller::new(init_cwnd, opted.clone(), t0, 1200);
+        let rtt = Duration::from_millis(100);
+        opted_ctrl.on_mtu_update(1444);
+        if let DynamicHy2Active::Bbr(ref mut bbr) = opted_ctrl.active {
+            bbr.on_ack_sample(t0 + rtt, 1444, false, rtt, rtt);
+        }
+        opted.commit_peer_rx_bps(mbps_to_bytes_per_sec(200));
+        assert!(opted.is_upgraded());
+        opted_ctrl.on_sent(t0 + rtt, 1444, 2);
+
+        match &opted_ctrl.active {
+            DynamicHy2Active::Brutal(brutal) => {
+                assert!(
+                    brutal.has_rtt_sample,
+                    "upgraded BrutalController must have RTT seeded (no 32*MTU stall)"
+                );
+                assert_eq!(
+                    brutal.mtu, 1444,
+                    "upgraded BrutalController must inherit current_mtu"
+                );
+                assert_eq!(brutal.capped_srtt, rtt);
+                // 200 Mbps (25_000_000 B/s) * 0.1s * 4/5 = 2_000_000 B (vs 32 * 1444 = 46_208 B stall)
+                assert_eq!(opted_ctrl.window(), 2_000_000);
+            }
+            DynamicHy2Active::Bbr(_) => {
+                panic!("expected DynamicHy2Controller to upgrade to Brutal")
+            }
+        }
+
+        // 3. Fair-share formula `(local_ceiling_bps / active_conns).min(peer_rx_bps)`:
+        //    500 Mbps ceiling shared by 2 active Brutal peers (50 Mbps slow peer + 400 Mbps fast
+        //    peer) must give the 50 Mbps peer its full 50 Mbps (NOT 25 Mbps!), while a 3rd
+        //    un-upgraded Hy2Bbr peer sharing the same BrutalActivityPool does NOT inflate
+        //    active_senders_at!
+        let slow_peer = DynamicHy2SharedState::new_with_pool(
+            mbps_to_bytes_per_sec(500),
+            active_conns.clone(),
+            Some(pool.clone()),
+        );
+        slow_peer.commit_peer_rx_bps(mbps_to_bytes_per_sec(50));
+        let fast_peer = DynamicHy2SharedState::new_with_pool(
+            mbps_to_bytes_per_sec(500),
+            active_conns.clone(),
+            Some(pool.clone()),
+        );
+        fast_peer.commit_peer_rx_bps(mbps_to_bytes_per_sec(400));
+
+        let t_active = t0 + Duration::from_secs(1);
+        slow_peer
+            .brutal_state()
+            .unwrap()
+            .record_tx_bytes(t_active, 64 * 1024);
+        fast_peer
+            .brutal_state()
+            .unwrap()
+            .record_tx_bytes(t_active, 64 * 1024);
+
+        // Un-upgraded Hy2Bbr peer has no BrutalActivityPool slot and cannot inflate active_senders_at.
+        assert!(!unopted.is_upgraded());
+        assert_eq!(pool.active_senders_at(t_active), 2);
+        assert_eq!(
+            slow_peer.effective_bps_at(t_active),
+            Some(mbps_to_bytes_per_sec(50)),
+            "50 Mbps peer must not be halved when (500/2) > 50"
+        );
+        assert_eq!(
+            fast_peer.effective_bps_at(t_active),
+            Some(mbps_to_bytes_per_sec(250)),
+            "400 Mbps peer must be capped at server fair share 500/2 = 250 Mbps"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transport_config_disables_spin_bit_allows_64_uni_streams_and_dynamic_hy2_seeds_rtt_from_quinn()
+     {
+        use super::super::tls::{
+            build_client_config, build_client_quic_crypto, build_server_config,
+            build_server_quic_crypto, derive_auto_sni,
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let sni = derive_auto_sni("brutal-spin-dyn-test", None);
+            let server_crypto = build_server_quic_crypto(&sni, None, None).unwrap();
+
+            let pool = Arc::new(BrutalActivityPool::new());
+            let active_conns = Arc::new(AtomicUsize::new(1));
+            let dyn_shared = DynamicHy2SharedState::new_with_pool(
+                mbps_to_bytes_per_sec(400),
+                active_conns,
+                Some(pool),
+            );
+
+            let srv_transport = build_hy2_transport_config_with_dynamic(
+                false,
+                None,
+                Some(dyn_shared.clone()),
+                StealthMode::H3,
+                QuicHy2Profile::JitterBbr,
+                None,
+            );
+            let server_cfg = build_server_config(server_crypto, srv_transport);
+            let server_ep =
+                quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let server_addr = server_ep.local_addr().unwrap();
+
+            // Proxy UDP socket captures raw QUIC wire packets to verify `allow_spin(false)`
+            // randomizes the short-header 0x20 spin bit (instead of constant 0 or echoing).
+            let proxy_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let proxy_addr = proxy_sock.local_addr().unwrap();
+            let spin_counts = Arc::new((
+                std::sync::atomic::AtomicUsize::new(0),
+                std::sync::atomic::AtomicUsize::new(0),
+            ));
+            let spin_counts_task = spin_counts.clone();
+            let proxy_sock_rx = proxy_sock.clone();
+            let proxy_handle = tokio::spawn(async move {
+                let mut client_addr: Option<std::net::SocketAddr> = None;
+                let mut buf = vec![0u8; 2048];
+                loop {
+                    let Ok((len, src)) = proxy_sock_rx.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    if len > 0 && (buf[0] & 0x80) == 0 {
+                        if (buf[0] & 0x20) == 0 {
+                            spin_counts_task.0.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            spin_counts_task.1.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let dst = if src == server_addr {
+                        let Some(c) = client_addr else {
+                            continue;
+                        };
+                        c
+                    } else {
+                        client_addr = Some(src);
+                        server_addr
+                    };
+                    let _ = proxy_sock_rx.send_to(&buf[..len], dst).await;
+                }
+            });
+
+            let client_crypto = build_client_quic_crypto().unwrap();
+            let cli_transport =
+                build_hy2_transport_config(false, None, StealthMode::H3, QuicHy2Profile::JitterBbr);
+            let client_cfg = build_client_config(client_crypto, cli_transport);
+            let mut client_ep =
+                quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client_ep.set_default_client_config(client_cfg);
+
+            let (c_conn, s_conn) = tokio::join!(
+                async { client_ep.connect(proxy_addr, &sni).unwrap().await.unwrap() },
+                async { server_ep.accept().await.unwrap().await.unwrap() },
+            );
+
+            // 1. Verify max_concurrent_uni_streams == 64 (> 32): opening 33 uni-streams
+            //    concurrently must succeed without blocking on MAX_STREAMS.
+            let mut uni_streams = Vec::with_capacity(33);
+            for i in 0..33u8 {
+                let mut u = c_conn.open_uni().await.unwrap();
+                u.write_all(&[i]).await.unwrap();
+                uni_streams.push(u);
+            }
+
+            // 2. Drain server datagrams concurrently while sending up to 96 x 900B datagrams
+            //    until the UDP proxy observes both spin=0 and spin=1 short-header packets.
+            let s_conn_drain = s_conn.clone();
+            let s_drain_task = tokio::spawn(async move {
+                while s_conn_drain.read_datagram().await.is_ok() {}
+            });
+            for i in 0..96u8 {
+                c_conn
+                    .send_datagram_wait(bytes::Bytes::from(vec![i; 900]))
+                    .await
+                    .unwrap();
+                if i >= 15
+                    && spin_counts.0.load(Ordering::Relaxed) > 0
+                    && spin_counts.1.load(Ordering::Relaxed) > 0
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let spin_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while (spin_counts.0.load(Ordering::Relaxed) == 0
+                || spin_counts.1.load(Ordering::Relaxed) == 0)
+                && tokio::time::Instant::now() < spin_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let s0 = spin_counts.0.load(Ordering::Relaxed);
+            let s1 = spin_counts.1.load(Ordering::Relaxed);
+            assert!(
+                s0 > 0 && s1 > 0,
+                "allow_spin(false) must randomize short-header 0x20 spin bit across packets (spin0={s0}, spin1={s1})"
+            );
+
+            // 3. Commit peer_rx_bps = 200 Mbps on server's DynamicHy2SharedState and trigger
+            //    real QUIC ACK callbacks via datagram traffic -> DynamicHy2Controller upgrades
+            //    with real RttEstimator RTT seeded and cwnd >> 32*MTU.
+            dyn_shared.commit_peer_rx_bps(mbps_to_bytes_per_sec(200));
+            for i in 0..16u8 {
+                s_conn
+                    .send_datagram_wait(bytes::Bytes::from(vec![i; 900]))
+                    .await
+                    .unwrap();
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(200), c_conn.read_datagram()).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(dyn_shared.is_upgraded());
+            assert_eq!(dyn_shared.effective_bps(), Some(mbps_to_bytes_per_sec(200)));
+            assert!(s_conn.rtt() > Duration::ZERO);
+
+            s_drain_task.abort();
+            drop(uni_streams);
+            proxy_handle.abort();
+            c_conn.close(0u32.into(), b"done");
+            s_conn.close(0u32.into(), b"done");
+            client_ep.close(0u32.into(), b"done");
+            server_ep.close(0u32.into(), b"done");
+        })
+        .await
+        .unwrap();
     }
 }

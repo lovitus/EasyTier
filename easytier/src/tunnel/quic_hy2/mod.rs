@@ -53,9 +53,9 @@ use crate::{
 
 use self::{
     brutal::{
-        BrutalActivityPool, BrutalSharedState, QuicHy2Profile, SEND_WINDOW_BOUNDS,
-        build_endpoint_config, build_hy2_transport_config, build_hy2_transport_config_tagged,
-        mbps_to_bytes_per_sec, resolve_mbps_param,
+        BrutalActivityPool, BrutalSharedState, DynamicHy2SharedState, QuicHy2Profile,
+        SEND_WINDOW_BOUNDS, build_endpoint_config, build_hy2_transport_config,
+        build_hy2_transport_config_with_dynamic, mbps_to_bytes_per_sec, resolve_mbps_param,
     },
     stealth_udp::{
         BoundStealthUdpOptions, StealthMode, bind_quinn_stealth_socket, derive_salamander_psk,
@@ -74,10 +74,21 @@ pub const QUIC_HY2_DEFAULT_PORT: u16 = 11010 + QUIC_HY2_PORT_OFFSET;
 pub const QUIC_HY2_MAX_FRAME_SIZE: usize = 65_536;
 pub const ET_DATA_STREAM_MAGIC: u8 = 0x54;
 pub const ET_L4MUX_STREAM_MAGIC: u8 = 0x4d;
-pub const HYBRID_TCP_SHARD_COUNT: usize = 8;
+pub const HYBRID_TCP_SHARD_COUNT: usize = 16;
 const QUIC_HY2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIC_HY2_MAX_CONCURRENT_HANDSHAKES: usize = 64;
 const HYBRID_SHARD_MAX_OPENING_QUEUE: usize = 64;
+
+fn cached_client_quic_crypto() -> anyhow::Result<Arc<quinn::crypto::rustls::QuicClientConfig>> {
+    static CLIENT_QUIC_CRYPTO_CACHE: std::sync::OnceLock<
+        Arc<quinn::crypto::rustls::QuicClientConfig>,
+    > = std::sync::OnceLock::new();
+    if let Some(cached) = CLIENT_QUIC_CRYPTO_CACHE.get() {
+        return Ok(cached.clone());
+    }
+    let built = build_client_quic_crypto()?;
+    Ok(CLIENT_QUIC_CRYPTO_CACHE.get_or_init(|| built).clone())
+}
 
 const HY2_DGRAM_FRAG_HEADER_LEN: usize = 16;
 const HY2_DGRAM_FRAG_MAGIC_TYPE: u8 = 0x7f;
@@ -100,6 +111,7 @@ pub struct QuicHy2Options {
     pub stealth_first: bool,
     pub quic_tx_mbps: u32,
     pub quic_rx_mbps: u32,
+    pub quic_accept_peer_rx_mbps: u32,
     pub quic_hy2_profile: String,
     pub bind_device: bool,
     pub enable_ipv6: bool,
@@ -121,6 +133,7 @@ impl QuicHy2Options {
             stealth_first: true,
             quic_tx_mbps: 0,
             quic_rx_mbps: 0,
+            quic_accept_peer_rx_mbps: 0,
             quic_hy2_profile: String::new(),
             bind_device: true,
             enable_ipv6: true,
@@ -152,6 +165,7 @@ impl QuicHy2Options {
             stealth_first,
             quic_tx_mbps: flags.quic_tx_mbps,
             quic_rx_mbps: flags.quic_rx_mbps,
+            quic_accept_peer_rx_mbps: flags.quic_accept_peer_rx_mbps,
             quic_hy2_profile: flags.quic_hy2_profile.clone(),
             bind_device: flags.bind_device,
             enable_ipv6: flags.enable_ipv6,
@@ -1881,6 +1895,7 @@ async fn run_accept_loop(
     auth_secret: [u8; 32],
     server_rx_bps: u64,
     server_tx_mbps: u32,
+    accept_peer_rx_mbps: u32,
     is_ipv6: bool,
     stealth_mode: StealthMode,
     profile: QuicHy2Profile,
@@ -1934,12 +1949,23 @@ async fn run_accept_loop(
                         BrutalSharedState::from_mbps_with_pool(
                             server_tx_mbps,
                             active_conns_clone.clone(),
-                            brutal_pool_clone,
+                            brutal_pool_clone.clone(),
                         )
                     });
-                    let per_conn_transport = build_hy2_transport_config_tagged(
+                    let dynamic_state = (server_tx_mbps == 0
+                        && accept_peer_rx_mbps > 0
+                        && !matches!(profile, QuicHy2Profile::JitterCubic))
+                    .then(|| {
+                        DynamicHy2SharedState::new_with_pool(
+                            mbps_to_bytes_per_sec(accept_peer_rx_mbps),
+                            active_conns_clone.clone(),
+                            Some(brutal_pool_clone),
+                        )
+                    });
+                    let per_conn_transport = build_hy2_transport_config_with_dynamic(
                         is_ipv6,
                         brutal_state.clone(),
+                        dynamic_state.clone(),
                         stealth_mode,
                         profile,
                         Some((&network_name_clone, true)),
@@ -1981,6 +2007,9 @@ async fn run_accept_loop(
                     };
                     if let Some(brutal) = &brutal_state {
                         brutal.set_negotiated_peer_rx_bps(outcome.peer_rx_bps);
+                    }
+                    if let Some(dynamic) = &dynamic_state {
+                        dynamic.commit_peer_rx_bps(outcome.peer_rx_bps);
                     }
                     let remote_url = build_url_from_socket_addr(&remote_addr.to_string(), QUIC_HY2_SCHEME);
                     let info = TunnelInfo {
@@ -2127,6 +2156,11 @@ impl SocketListener for QuicHy2TunnelListener {
         let (server_crypto, _) = server_tls_cache.current_quic_crypto().await;
         let tx_mbps = resolve_mbps_param(&self.listen_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.listen_url, "rx_mbps", self.options.quic_rx_mbps);
+        let accept_peer_rx_mbps = resolve_mbps_param(
+            &self.listen_url,
+            "accept_peer_rx_mbps",
+            self.options.quic_accept_peer_rx_mbps,
+        );
         let default_transport =
             build_hy2_transport_config(actual_local.is_ipv6(), None, stealth_mode, profile);
         let server_config = build_server_config(server_crypto, default_transport);
@@ -2151,6 +2185,7 @@ impl SocketListener for QuicHy2TunnelListener {
             auth_secret,
             mbps_to_bytes_per_sec(rx_mbps),
             tx_mbps,
+            accept_peer_rx_mbps,
             actual_local.is_ipv6(),
             stealth_mode,
             profile,
@@ -2421,6 +2456,11 @@ impl QuicHy2TunnelConnector {
 
         let tx_mbps = resolve_mbps_param(&self.remote_url, "tx_mbps", self.options.quic_tx_mbps);
         let rx_mbps = resolve_mbps_param(&self.remote_url, "rx_mbps", self.options.quic_rx_mbps);
+        let accept_peer_rx_mbps = resolve_mbps_param(
+            &self.remote_url,
+            "accept_peer_rx_mbps",
+            self.options.quic_accept_peer_rx_mbps,
+        );
         let brutal_state = (tx_mbps > 0).then(|| {
             BrutalSharedState::from_mbps_with_pool(
                 tx_mbps,
@@ -2428,11 +2468,22 @@ impl QuicHy2TunnelConnector {
                 self.brutal_pool.clone(),
             )
         });
+        let dynamic_state = (tx_mbps == 0
+            && accept_peer_rx_mbps > 0
+            && !matches!(profile, QuicHy2Profile::JitterCubic))
+        .then(|| {
+            DynamicHy2SharedState::new_with_pool(
+                mbps_to_bytes_per_sec(accept_peer_rx_mbps),
+                self.active_conns.clone(),
+                Some(self.brutal_pool.clone()),
+            )
+        });
 
-        let client_crypto = build_client_quic_crypto()?;
-        let transport = build_hy2_transport_config_tagged(
+        let client_crypto = cached_client_quic_crypto()?;
+        let transport = build_hy2_transport_config_with_dynamic(
             remote_addr.is_ipv6(),
             brutal_state.clone(),
+            dynamic_state.clone(),
             stealth_mode,
             profile,
             Some((&self.options.network_name, false)),
@@ -2461,6 +2512,7 @@ impl QuicHy2TunnelConnector {
             .await
             .map_err(TunnelError::Timeout)?
             .context("quic-hy2 open_bi Control Stream 0 failed")?;
+        let _ = send.set_priority(10);
 
         let auth_secret =
             derive_auth_secret_key(&self.options.network_name, &self.options.network_secret);
@@ -2480,6 +2532,9 @@ impl QuicHy2TunnelConnector {
 
         if let Some(brutal) = &brutal_state {
             brutal.set_negotiated_peer_rx_bps(outcome.peer_rx_bps);
+        }
+        if let Some(dynamic) = &dynamic_state {
+            dynamic.commit_peer_rx_bps(outcome.peer_rx_bps);
         }
 
         let resolved_remote = conn.remote_address();
@@ -2967,11 +3022,14 @@ mod tests {
         );
         assert_eq!(w_bloated, 1_000_000);
 
-        // 3) Negotiated peer_rx_bps clamping (peer advertises 40 Mbps = 5,000,000 B/s)
-        //    and 2 active endpoint connections -> 2,500,000 B/s per connection.
+        // 3) Fair-share peer_rx_bps clamping: with 100 Mbps local ceiling and peer advertising
+        //    40 Mbps (5,000,000 B/s), 2 active connections still give the slower peer its full
+        //    40 Mbps (min(100/2, 40) = 40 Mbps), while 4 active connections clamp to 100/4 = 25 Mbps.
         shared.set_negotiated_peer_rx_bps(mbps_to_bytes_per_sec(40));
         active_conns.store(2, Ordering::Relaxed);
-        assert_eq!(shared.effective_bps(), 2_500_000);
+        assert_eq!(shared.effective_bps(), 5_000_000);
+        active_conns.store(4, Ordering::Relaxed);
+        assert_eq!(shared.effective_bps(), 3_125_000);
         let w_clamped = BrutalController::compute_window_bytes(
             shared.effective_bps(),
             Duration::from_millis(100),
@@ -2980,7 +3038,7 @@ mod tests {
             false,
             1400,
         );
-        assert_eq!(w_clamped, 200_000);
+        assert_eq!(w_clamped, 250_000);
 
         // 4) Severe loss (ack_rate = 0.35 < 0.5) & persistent congestion step down 0.5x!
         let w_stepdown_loss = BrutalController::compute_window_bytes(
@@ -5188,5 +5246,270 @@ mod tests {
             "genuine sustained cwnd drop must converge send_window within lowat/2 of send_window_min: got {}",
             smoother.last_send_window
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_stream_opens_33_concurrent_uni_streams_with_16_shards_without_deadlock() {
+        assert_eq!(HYBRID_TCP_SHARD_COUNT, 16);
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut server_opts = QuicHy2Options::new("shards16-mesh", "shards16-secret");
+            server_opts.bind_device = false;
+            server_opts.quic_hy2_profile = "hybrid-stream".to_owned();
+            let mut listener = QuicHy2TunnelListener::new(
+                "quic-hy2://127.0.0.1:0?profile=hybrid-stream"
+                    .parse()
+                    .unwrap(),
+                server_opts,
+            );
+            listener.listen().await.unwrap();
+            let dial_url = listener.local_url();
+
+            let server_task = tokio::spawn(async move {
+                let server_tunnel = listener.accept().await.unwrap();
+                let (mut rx, mut tx) = server_tunnel.split();
+                let mut payloads = Vec::with_capacity(32);
+                for _ in 0..32 {
+                    let pkt = rx.next().await.unwrap().unwrap();
+                    payloads.push(pkt.payload().to_vec());
+                }
+                tx.send(make_test_packet(b"all-32-shards-ok", PacketType::Pong))
+                    .await
+                    .unwrap();
+                tx.flush().await.unwrap();
+                payloads
+            });
+
+            let mut client_opts = QuicHy2Options::new("shards16-mesh", "shards16-secret");
+            client_opts.bind_device = false;
+            client_opts.quic_hy2_profile = "hybrid-stream".to_owned();
+            let connector = QuicHy2TunnelConnector::new(dial_url, client_opts);
+            let client_tunnel = connector.connect_tunnel().await.unwrap();
+            let (mut rx, mut tx) = client_tunnel.split();
+
+            // Find 16 FlowKeys whose hybrid_shard_index covers all 16 L3Hybrid shards 0..16.
+            let mut l3_flows: [Option<FlowKey>; HYBRID_TCP_SHARD_COUNT] = [None; 16];
+            let mut port = 10_000u16;
+            while l3_flows.iter().any(|f| f.is_none()) {
+                let fk = FlowKey {
+                    src: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), port),
+                    dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)), 443),
+                    protocol: 6,
+                };
+                let bucket = hybrid_shard_index(&fk);
+                if l3_flows[bucket].is_none() {
+                    l3_flows[bucket] = Some(fk);
+                }
+                port = port
+                    .checked_add(1)
+                    .expect("exhausted u16 ports finding buckets");
+            }
+
+            // Open all 16 L4MuxTcp shards + 16 L3Hybrid shards + 1 H3 control stream = 33
+            // concurrent uni-streams (> old 32 limit) without MAX_STREAMS deadlock.
+            for idx in 0..HYBRID_TCP_SHARD_COUNT {
+                let mut l4_pkt = make_test_packet(
+                    format!("l4mux-shard-{idx}").as_bytes(),
+                    PacketType::L4MuxTcp,
+                );
+                l4_pkt.set_l4_mux_shard_key(Some(idx as u32));
+                tx.send(l4_pkt).await.unwrap();
+
+                let mut l3_pkt =
+                    make_test_packet(format!("l3-shard-{idx}").as_bytes(), PacketType::Data);
+                l3_pkt.set_flow_key(l3_flows[idx]);
+                tx.send(l3_pkt).await.unwrap();
+            }
+            tx.flush().await.unwrap();
+
+            let ack = rx.next().await.unwrap().unwrap();
+            assert_eq!(ack.payload(), b"all-32-shards-ok");
+            let received = server_task.await.unwrap();
+            for idx in 0..HYBRID_TCP_SHARD_COUNT {
+                assert!(received.contains(&format!("l4mux-shard-{idx}").into_bytes()));
+                assert!(received.contains(&format!("l3-shard-{idx}").into_bytes()));
+            }
+
+            tx.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cached_client_quic_crypto_returns_arc_ptr_eq_across_concurrent_calls() {
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            handles.push(tokio::spawn(async { cached_client_quic_crypto().unwrap() }));
+        }
+        let mut configs = Vec::with_capacity(8);
+        for h in handles {
+            configs.push(h.await.unwrap());
+        }
+        let first = &configs[0];
+        for cfg in &configs[1..] {
+            assert!(
+                Arc::ptr_eq(first, cfg),
+                "cached_client_quic_crypto must return the exact same Arc across concurrent callers"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream0_and_h3_control_use_priority_10_while_hybrid_shards_use_priority_0() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let sni = derive_auto_sni("prio10-mesh", None);
+            let server_crypto = tls::build_server_quic_crypto(&sni, None, None).unwrap();
+            let transport =
+                build_hy2_transport_config(false, None, StealthMode::H3, QuicHy2Profile::JitterBbr);
+            let server_cfg = build_server_config(server_crypto, transport.clone());
+            let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let server_addr = server_ep.local_addr().unwrap();
+
+            let auth_secret = derive_auth_secret_key("prio10-mesh", "prio10-secret");
+            let server_task = tokio::spawn(async move {
+                let incoming = server_ep.accept().await.unwrap();
+                let conn = incoming.await.unwrap();
+                let (s_send0, _s_recv0, s_ctrl_send, _) =
+                    tls::server_authenticate_connection(&conn, &auth_secret, 0)
+                        .await
+                        .unwrap();
+                assert_eq!(s_send0.priority(), Ok(10));
+                assert_eq!(s_ctrl_send.priority(), Ok(10));
+                (server_ep, conn, s_send0, s_ctrl_send)
+            });
+
+            let client_crypto = cached_client_quic_crypto().unwrap();
+            let client_cfg = build_client_config(client_crypto, transport);
+            let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client_ep.set_default_client_config(client_cfg);
+            let c_conn = client_ep.connect(server_addr, &sni).unwrap().await.unwrap();
+
+            let (mut c_send0, mut c_recv0) = c_conn.open_bi().await.unwrap();
+            let _ = c_send0.set_priority(10);
+            let (c_ctrl_send, _) =
+                client_authenticate_stream0(&c_conn, &mut c_send0, &mut c_recv0, &auth_secret, 0)
+                    .await
+                    .unwrap();
+
+            assert_eq!(c_send0.priority(), Ok(10));
+            assert_eq!(c_ctrl_send.priority(), Ok(10));
+
+            let shard = open_hybrid_shard(
+                &c_conn,
+                make_test_packet(b"shard-prio0", PacketType::L4MuxTcp),
+                ET_L4MUX_STREAM_MAGIC,
+            );
+            let raw_shard_uni = c_conn.open_uni().await.unwrap();
+            assert_eq!(raw_shard_uni.priority(), Ok(0));
+            if let HybridShard::Opening { mut fut, .. } = shard {
+                let shard_send = fut.as_mut().await.unwrap();
+                assert_eq!(shard_send.priority(), Ok(0));
+            } else {
+                panic!("expected HybridShard::Opening");
+            }
+
+            let (_server_ep, _s_conn, _s_send0, _s_ctrl_send) = server_task.await.unwrap();
+            c_conn.close(0u32.into(), b"done");
+            client_ep.close(0u32.into(), b"done");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dynamic_hy2_handshake_respects_accept_peer_rx_mbps_opt_in_and_caps_at_min() {
+        use brutal::snapshot_test_dynamic_hy2;
+
+        let ctx = crate::common::global_ctx::tests::get_mock_global_ctx();
+        let default_opts = QuicHy2Options::new("dyn-default", "dyn-secret");
+        assert_eq!(default_opts.quic_accept_peer_rx_mbps, 0);
+        let ctx_opts = QuicHy2Options::from_global_ctx(&ctx, SocketContext::default());
+        assert_eq!(
+            ctx_opts.quic_accept_peer_rx_mbps,
+            ctx.get_flags().quic_accept_peer_rx_mbps
+        );
+
+        async fn run_case(
+            net_name: &str,
+            server_accept_mbps: u32,
+            listen_query: &str,
+            client_rx_mbps: u32,
+        ) -> brutal::DynamicHy2Snapshot {
+            let mut server_opts = QuicHy2Options::new(net_name, "dyn-shared-secret");
+            server_opts.bind_device = false;
+            server_opts.quic_tx_mbps = 0;
+            server_opts.quic_accept_peer_rx_mbps = server_accept_mbps;
+            let listen_url: url::Url = format!("quic-hy2://127.0.0.1:0{listen_query}")
+                .parse()
+                .unwrap();
+            let mut listener = QuicHy2TunnelListener::new(listen_url, server_opts);
+            listener.listen().await.unwrap();
+            let dial_url = listener.local_url();
+
+            let server_task = tokio::spawn(async move {
+                let server_tunnel = listener.accept().await.unwrap();
+                let (mut rx, mut tx) = server_tunnel.split();
+                let pkt = rx.next().await.unwrap().unwrap();
+                tx.send(pkt).await.unwrap();
+                tx.flush().await.unwrap();
+                let _ = rx.next().await;
+            });
+
+            let mut client_opts = QuicHy2Options::new(net_name, "dyn-shared-secret");
+            client_opts.bind_device = false;
+            client_opts.quic_tx_mbps = 0;
+            client_opts.quic_rx_mbps = client_rx_mbps;
+            let connector = QuicHy2TunnelConnector::new(dial_url, client_opts);
+            let client_tunnel = connector.connect_tunnel().await.unwrap();
+            let (mut rx, mut tx) = client_tunnel.split();
+            tx.send(make_test_packet(b"dyn-hy2-ping", PacketType::Data))
+                .await
+                .unwrap();
+            let echoed = rx.next().await.unwrap().unwrap();
+            assert_eq!(echoed.payload(), b"dyn-hy2-ping");
+            tx.close().await.unwrap();
+            server_task.await.unwrap();
+
+            assert_eq!(
+                snapshot_test_dynamic_hy2(net_name, false).upgraded,
+                0,
+                "client side without accept_peer_rx_mbps must stay Hy2Bbr"
+            );
+            snapshot_test_dynamic_hy2(net_name, true)
+        }
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            // 1. accept_peer_rx_mbps == 0 stays Hy2Bbr even with peer quic_rx_mbps = 200.
+            let snap_off = run_case("dyn-e2e-accept-0", 0, "", 200).await;
+            assert_eq!(snap_off.instances, 0);
+            assert_eq!(snap_off.upgraded, 0);
+
+            // 2. accept_peer_rx_mbps = 500 activates DynamicHy2 capped at min(500, 200) = 200 Mbps.
+            let snap_200 = run_case("dyn-e2e-accept-500-peer-200", 500, "", 200).await;
+            assert_eq!(snap_200.instances, 1);
+            assert_eq!(snap_200.upgraded, 1);
+            assert_eq!(snap_200.effective_bps, vec![mbps_to_bytes_per_sec(200)]);
+
+            // 3. URL ?accept_peer_rx_mbps=150 overrides option 500 -> capped at min(150, 200) = 150 Mbps.
+            let snap_url = run_case(
+                "dyn-e2e-accept-url-150",
+                500,
+                "?accept_peer_rx_mbps=150",
+                200,
+            )
+            .await;
+            assert_eq!(snap_url.instances, 1);
+            assert_eq!(snap_url.upgraded, 1);
+            assert_eq!(snap_url.effective_bps, vec![mbps_to_bytes_per_sec(150)]);
+
+            // 4. accept_peer_rx_mbps = 500 caps an 800 Mbps peer down to 500 Mbps ceiling.
+            let snap_cap = run_case("dyn-e2e-accept-500-peer-800", 500, "", 800).await;
+            assert_eq!(snap_cap.instances, 1);
+            assert_eq!(snap_cap.upgraded, 1);
+            assert_eq!(snap_cap.effective_bps, vec![mbps_to_bytes_per_sec(500)]);
+        })
+        .await
+        .unwrap();
     }
 }

@@ -24,7 +24,7 @@ use sha2::Sha256;
 
 use crate::{
     common::netns::NetNS,
-    tunnel::common::{BindDev, DEFAULT_UDP_SOCKET_BUFFER_SIZE, bind},
+    tunnel::common::{BindDev, QUIC_HY2_UDP_SOCKET_BUFFER_SIZE, bind},
 };
 
 use super::brutal::ENDPOINT_MAX_UDP_PAYLOAD;
@@ -728,7 +728,7 @@ pub struct BoundStealthUdpOptions {
     pub salamander_psk: [u8; 32],
 }
 
-/// Binds a real OS `UdpSocket` through EasyTier's socket setup (2 MiB buffers, `SO_MARK`,
+/// Binds a real OS `UdpSocket` through EasyTier's socket setup (8 MiB buffers, `SO_MARK`,
 /// Android `VpnService::protect`, `NetNS`, and physical interface `IP_BOUND_IF`/`SO_BINDTODEVICE`),
 /// wraps it in native `quinn-udp` GSO/GRO, and optionally layers zero-alloc 8B Salamander.
 pub async fn bind_quinn_stealth_socket(
@@ -743,8 +743,8 @@ pub async fn bind_quinn_stealth_socket(
         .reuse_addr(opts.reuse_addr)
         .maybe_socket_mark(opts.socket_mark)
         .need_protect(opts.need_protect)
-        .recv_buffer_size(DEFAULT_UDP_SOCKET_BUFFER_SIZE)
-        .send_buffer_size(DEFAULT_UDP_SOCKET_BUFFER_SIZE)
+        .recv_buffer_size(QUIC_HY2_UDP_SOCKET_BUFFER_SIZE)
+        .send_buffer_size(QUIC_HY2_UDP_SOCKET_BUFFER_SIZE)
         .call()
         .await?;
 

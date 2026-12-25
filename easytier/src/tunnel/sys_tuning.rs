@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use crate::tunnel::common::DEFAULT_UDP_SOCKET_BUFFER_SIZE;
+use crate::tunnel::common::MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE;
 
 static WARN_SUBOPTIMAL_SYS_NET_ONCE: Once = Once::new();
 static WARNED_UDP_BUF_CEILING_ONCE: AtomicBool = AtomicBool::new(false);
@@ -45,11 +45,7 @@ impl SystemNetTuningSnapshot {
             let rmem_max = read_usize("/proc/sys/net/core/rmem_max");
             let wmem_max = read_usize("/proc/sys/net/core/wmem_max");
             let (probed_udp_recv_buf, probed_udp_send_buf) =
-                if rmem_max.is_none() || wmem_max.is_none() {
-                    probe_ephemeral_udp_buffers(DEFAULT_UDP_SOCKET_BUFFER_SIZE)
-                } else {
-                    (None, None)
-                };
+                probe_ephemeral_udp_buffers(MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE);
 
             Self {
                 rmem_max,
@@ -68,7 +64,7 @@ impl SystemNetTuningSnapshot {
         #[cfg(not(target_os = "linux"))]
         {
             let (probed_udp_recv_buf, probed_udp_send_buf) =
-                probe_ephemeral_udp_buffers(DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+                probe_ephemeral_udp_buffers(MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE);
             Self {
                 probed_udp_recv_buf,
                 probed_udp_send_buf,
@@ -123,11 +119,9 @@ pub fn evaluate_system_net_tuning(
         advisories.push(format!(
             "kernel UDP buffer ceiling is below {target_kib} KiB (net.core.rmem_max={rmem_desc}, net.core.wmem_max={wmem_desc}), which caps QUIC/UDP offload queues and causes burst drops; recommend `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216` (persist in /etc/sysctl.d/99-easytier.conf)"
         ));
-    } else if snap.rmem_max.is_none() || snap.wmem_max.is_none() {
-        let rx_low =
-            snap.rmem_max.is_none() && snap.probed_udp_recv_buf.is_some_and(|v| v < target_udp_buf);
-        let tx_low =
-            snap.wmem_max.is_none() && snap.probed_udp_send_buf.is_some_and(|v| v < target_udp_buf);
+    } else {
+        let rx_low = snap.probed_udp_recv_buf.is_some_and(|v| v < target_udp_buf);
+        let tx_low = snap.probed_udp_send_buf.is_some_and(|v| v < target_udp_buf);
         if rx_low || tx_low {
             let rx_desc = snap
                 .probed_udp_recv_buf
@@ -192,19 +186,18 @@ pub fn warn_suboptimal_system_network_params_once() {
         let snap = SystemNetTuningSnapshot::collect_current_os();
         let udp_buf_low = snap
             .rmem_max
-            .is_some_and(|v| v < DEFAULT_UDP_SOCKET_BUFFER_SIZE)
+            .is_some_and(|v| v < MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE)
             || snap
                 .wmem_max
-                .is_some_and(|v| v < DEFAULT_UDP_SOCKET_BUFFER_SIZE)
-            || (snap.rmem_max.is_none()
-                && snap
-                    .probed_udp_recv_buf
-                    .is_some_and(|v| v < DEFAULT_UDP_SOCKET_BUFFER_SIZE))
-            || (snap.wmem_max.is_none()
-                && snap
-                    .probed_udp_send_buf
-                    .is_some_and(|v| v < DEFAULT_UDP_SOCKET_BUFFER_SIZE));
-        let advisories = evaluate_system_net_tuning(&snap, DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+                .is_some_and(|v| v < MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE)
+            || snap
+                .probed_udp_recv_buf
+                .is_some_and(|v| v < MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE)
+            || snap
+                .probed_udp_send_buf
+                .is_some_and(|v| v < MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE);
+        let advisories =
+            evaluate_system_net_tuning(&snap, MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE);
         if udp_buf_low {
             WARNED_UDP_BUF_CEILING_ONCE.store(true, Ordering::Relaxed);
         }
@@ -351,5 +344,69 @@ mod tests {
             evaluate_system_net_tuning(&tuned_bbrplus, target).is_empty(),
             "tuned 16 MiB buffers with bbrplus + fq_pie must emit zero warnings"
         );
+    }
+
+    #[test]
+    fn sys_tuning_floor_accepts_2_to_4_mib_even_below_8_mib_while_warning_on_208_kib() {
+        let floor = MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE;
+        assert_eq!(floor, 2 * 1024 * 1024);
+
+        // Linux host with 2 MiB / 4 MiB buffers (below 8 MiB quic-hy2 target) + BBR -> zero warnings.
+        let linux_2m_4m = SystemNetTuningSnapshot {
+            rmem_max: Some(2 * 1024 * 1024),
+            wmem_max: Some(4 * 1024 * 1024),
+            tcp_congestion_control: Some("bbr".to_owned()),
+            tcp_available_congestion_control: Some("reno cubic bbr".to_owned()),
+            default_qdisc: Some("fq".to_owned()),
+            ..Default::default()
+        };
+        assert!(
+            evaluate_system_net_tuning(&linux_2m_4m, floor).is_empty(),
+            "2 MiB / 4 MiB Linux host must emit zero warnings"
+        );
+
+        // macOS / BSD host with 2 MiB / 4 MiB probed UDP buffers (below 8 MiB) -> zero warnings.
+        for probed in [2 * 1024 * 1024, 4 * 1024 * 1024] {
+            let bsd_snap = SystemNetTuningSnapshot {
+                probed_udp_recv_buf: Some(probed),
+                probed_udp_send_buf: Some(probed),
+                is_bsd_like: true,
+                ..Default::default()
+            };
+            assert!(
+                evaluate_system_net_tuning(&bsd_snap, floor).is_empty(),
+                "BSD/macOS host with {probed} byte buffer must emit zero warnings"
+            );
+        }
+
+        // Untuned 208 KiB host still triggers warning against MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE.
+        let linux_208k = SystemNetTuningSnapshot {
+            rmem_max: Some(212_992),
+            wmem_max: Some(212_992),
+            tcp_congestion_control: Some("bbr".to_owned()),
+            tcp_available_congestion_control: Some("reno cubic bbr".to_owned()),
+            default_qdisc: Some("fq".to_owned()),
+            ..Default::default()
+        };
+        let adv = evaluate_system_net_tuning(&linux_208k, floor);
+        assert_eq!(adv.len(), 1);
+        assert!(adv[0].contains("208 KiB"));
+
+        // Readable sysctl >= 2 MiB yet lower probed socket buffer (e.g., container/netns cap)
+        // must still emit the OS-cap advisory.
+        let linux_capped_probe = SystemNetTuningSnapshot {
+            rmem_max: Some(4 * 1024 * 1024),
+            wmem_max: Some(4 * 1024 * 1024),
+            probed_udp_recv_buf: Some(212_992),
+            probed_udp_send_buf: Some(2 * 1024 * 1024),
+            tcp_congestion_control: Some("bbr".to_owned()),
+            tcp_available_congestion_control: Some("reno cubic bbr".to_owned()),
+            default_qdisc: Some("fq".to_owned()),
+            ..Default::default()
+        };
+        let probe_adv = evaluate_system_net_tuning(&linux_capped_probe, floor);
+        assert_eq!(probe_adv.len(), 1);
+        assert!(probe_adv[0].contains("OS capped UDP socket buffers below 2048 KiB"));
+        assert!(probe_adv[0].contains("SO_RCVBUF=208 KiB"));
     }
 }

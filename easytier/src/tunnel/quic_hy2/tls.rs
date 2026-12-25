@@ -223,6 +223,7 @@ pub async fn open_h3_control_stream(
         .map_err(|e| {
             TunnelError::ProtocolError(format!("quic-hy2 open_uni H3 control stream failed: {e}"))
         })?;
+    let _ = uni.set_priority(10);
     let mut ctrl = [0u8; 1 + H3_SETTINGS_FRAME.len()];
     ctrl[0] = H3_STREAM_TYPE_CONTROL;
     ctrl[1..].copy_from_slice(&H3_SETTINGS_FRAME);
@@ -473,6 +474,7 @@ pub async fn server_authenticate_connection_with_permit(
             ));
         }
     };
+    let _ = send.set_priority(10);
 
     let preface =
         match tokio::time::timeout_at(deadline, read_client_preface_or_detect_probe(&mut recv))

@@ -10,6 +10,10 @@ use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 
 /// Default target kernel socket buffer size (2 MiB) for UDP/QUIC datagram sockets.
 pub const DEFAULT_UDP_SOCKET_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+/// Minimum recommended kernel UDP socket buffer size (2 MiB) before startup/clamp warnings trigger.
+pub const MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+/// Target kernel socket buffer size (8 MiB) for high-throughput `quic-hy2` UDP sockets.
+pub const QUIC_HY2_UDP_SOCKET_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 static WARNED_RECV_BUF_CLAMP_ONCE: AtomicBool = AtomicBool::new(false);
 static WARNED_SEND_BUF_CLAMP_ONCE: AtomicBool = AtomicBool::new(false);
 
@@ -241,7 +245,7 @@ pub(crate) fn get_default_physical_interface(is_ipv6: bool) -> Option<String> {
 
 #[inline]
 fn is_buffer_clamped_severely(requested: usize, actual: usize) -> bool {
-    actual < requested / 2
+    actual < requested.min(MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE) / 2
 }
 
 #[inline]
@@ -260,21 +264,42 @@ fn should_emit_clamp_warn(warned_once: &AtomicBool) -> bool {
     )
 }
 
+/// Attempts `requested` first and then walks `FALLBACK_SIZES` down to `256 KiB`.
+///
+/// This handles OSes where `setsockopt` fails with an error (such as `ENOBUFS`/`EINVAL` on
+/// macOS/BSD) when the request exceeds kernel limits. On Linux, `setsockopt` typically returns
+/// `Ok(())` and silently clamps to `net.core.{r,w}mem_max`, which the caller verifies right
+/// afterward via `recv_buffer_size()` / `send_buffer_size()`.
+fn apply_socket_buffer_with_fallback(
+    requested: usize,
+    mut try_set: impl FnMut(usize) -> std::io::Result<()>,
+) -> Option<usize> {
+    const FALLBACK_SIZES: [usize; 5] = [
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+        512 * 1024,
+        256 * 1024,
+    ];
+
+    if try_set(requested).is_ok() {
+        return Some(requested);
+    }
+    FALLBACK_SIZES
+        .iter()
+        .copied()
+        .filter(|&s| s < requested)
+        .find(|&fallback| try_set(fallback).is_ok())
+}
+
 fn try_set_socket_buffer_sizes(
     socket: &socket2::Socket,
     recv_buffer_size: Option<usize>,
     send_buffer_size: Option<usize>,
 ) {
-    const FALLBACK_SIZES: [usize; 3] = [1024 * 1024, 512 * 1024, 256 * 1024];
-
     if let Some(requested) = recv_buffer_size.filter(|&size| size > 0) {
-        if socket.set_recv_buffer_size(requested).is_err() {
-            for &fallback in FALLBACK_SIZES.iter().filter(|&&s| s < requested) {
-                if socket.set_recv_buffer_size(fallback).is_ok() {
-                    break;
-                }
-            }
-        }
+        let _ =
+            apply_socket_buffer_with_fallback(requested, |size| socket.set_recv_buffer_size(size));
         if let Ok(actual) = socket.recv_buffer_size()
             && actual < requested
         {
@@ -285,7 +310,7 @@ fn try_set_socket_buffer_sizes(
                     target: "easytier::sys_tuning",
                     requested,
                     actual,
-                    "OS kernel clamped SO_RCVBUF below half of requested target; recommend raising net.core.rmem_max / kern.ipc.maxsockbuf"
+                    "OS kernel clamped SO_RCVBUF below half of recommended minimum; recommend raising net.core.rmem_max / kern.ipc.maxsockbuf"
                 );
             } else {
                 tracing::debug!(
@@ -298,13 +323,8 @@ fn try_set_socket_buffer_sizes(
     }
 
     if let Some(requested) = send_buffer_size.filter(|&size| size > 0) {
-        if socket.set_send_buffer_size(requested).is_err() {
-            for &fallback in FALLBACK_SIZES.iter().filter(|&&s| s < requested) {
-                if socket.set_send_buffer_size(fallback).is_ok() {
-                    break;
-                }
-            }
-        }
+        let _ =
+            apply_socket_buffer_with_fallback(requested, |size| socket.set_send_buffer_size(size));
         if let Ok(actual) = socket.send_buffer_size()
             && actual < requested
         {
@@ -315,7 +335,7 @@ fn try_set_socket_buffer_sizes(
                     target: "easytier::sys_tuning",
                     requested,
                     actual,
-                    "OS kernel clamped SO_SNDBUF below half of requested target; recommend raising net.core.wmem_max / kern.ipc.maxsockbuf"
+                    "OS kernel clamped SO_SNDBUF below half of recommended minimum; recommend raising net.core.wmem_max / kern.ipc.maxsockbuf"
                 );
             } else {
                 tracing::debug!(
@@ -830,17 +850,22 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn udp_bind_requests_large_buffers_without_failing_on_os_clamp() {
-        let sock = super::bind::<UdpSocket>()
-            .addr("127.0.0.1:0".parse().unwrap())
-            .dev(super::BindDev::Disabled)
-            .recv_buffer_size(super::DEFAULT_UDP_SOCKET_BUFFER_SIZE)
-            .send_buffer_size(super::DEFAULT_UDP_SOCKET_BUFFER_SIZE)
-            .call()
-            .await
-            .expect("UDP bind must succeed even if kernel clamps 2 MiB buffer");
-        let sock_ref = socket2::SockRef::from(&sock);
-        assert!(sock_ref.recv_buffer_size().unwrap() > 0);
-        assert!(sock_ref.send_buffer_size().unwrap() > 0);
+        for target in [
+            super::DEFAULT_UDP_SOCKET_BUFFER_SIZE,
+            super::QUIC_HY2_UDP_SOCKET_BUFFER_SIZE,
+        ] {
+            let sock = super::bind::<UdpSocket>()
+                .addr("127.0.0.1:0".parse().unwrap())
+                .dev(super::BindDev::Disabled)
+                .recv_buffer_size(target)
+                .send_buffer_size(target)
+                .call()
+                .await
+                .expect("UDP bind must succeed even if kernel clamps buffer");
+            let sock_ref = socket2::SockRef::from(&sock);
+            assert!(sock_ref.recv_buffer_size().unwrap() > 0);
+            assert!(sock_ref.send_buffer_size().unwrap() > 0);
+        }
     }
 
     #[test]
@@ -1146,8 +1171,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn socket_buffer_constants_and_step_down_fallback_behave_as_expected() {
+        assert_eq!(super::DEFAULT_UDP_SOCKET_BUFFER_SIZE, 2 * 1024 * 1024);
+        assert_eq!(
+            super::MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE,
+            2 * 1024 * 1024
+        );
+        assert_eq!(super::QUIC_HY2_UDP_SOCKET_BUFFER_SIZE, 8 * 1024 * 1024);
+
+        let mut attempts = Vec::new();
+        let granted = super::apply_socket_buffer_with_fallback(
+            super::QUIC_HY2_UDP_SOCKET_BUFFER_SIZE,
+            |size| {
+                attempts.push(size);
+                if size <= 4 * 1024 * 1024 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(105))
+                }
+            },
+        );
+        assert_eq!(granted, Some(4 * 1024 * 1024));
+        assert_eq!(attempts, vec![8 * 1024 * 1024, 4 * 1024 * 1024]);
+
+        let mut attempts_2m = Vec::new();
+        let granted_2m = super::apply_socket_buffer_with_fallback(
+            super::QUIC_HY2_UDP_SOCKET_BUFFER_SIZE,
+            |size| {
+                attempts_2m.push(size);
+                if size <= 2 * 1024 * 1024 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(105))
+                }
+            },
+        );
+        assert_eq!(granted_2m, Some(2 * 1024 * 1024));
+        assert_eq!(
+            attempts_2m,
+            vec![8 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024]
+        );
+
+        let mut attempts_256k = Vec::new();
+        let granted_256k = super::apply_socket_buffer_with_fallback(
+            super::QUIC_HY2_UDP_SOCKET_BUFFER_SIZE,
+            |size| {
+                attempts_256k.push(size);
+                if size <= 256 * 1024 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(105))
+                }
+            },
+        );
+        assert_eq!(granted_256k, Some(256 * 1024));
+        assert_eq!(
+            attempts_256k,
+            vec![
+                8 * 1024 * 1024,
+                4 * 1024 * 1024,
+                2 * 1024 * 1024,
+                1024 * 1024,
+                512 * 1024,
+                256 * 1024,
+            ]
+        );
+    }
+
+    #[test]
     fn socket_buffer_severe_clamping_threshold_detects_below_half() {
         assert!(super::is_buffer_clamped_severely(2 * 1024 * 1024, 425_984));
+        assert!(super::is_buffer_clamped_severely(2 * 1024 * 1024, 212_992));
         assert!(super::is_buffer_clamped_severely(
             2 * 1024 * 1024,
             1024 * 1024 - 1
@@ -1159,6 +1253,25 @@ pub(crate) mod tests {
         assert!(!super::is_buffer_clamped_severely(
             2 * 1024 * 1024,
             2 * 1024 * 1024
+        ));
+
+        // 8 MiB quic-hy2 target clamped to 2 MiB or 4 MiB on macOS/FreeBSD/OpenWrt must NOT
+        // trigger a severe-clamp warning, while 208 KiB (212,992 B) MUST flag severe.
+        assert!(!super::is_buffer_clamped_severely(
+            super::QUIC_HY2_UDP_SOCKET_BUFFER_SIZE,
+            4 * 1024 * 1024
+        ));
+        assert!(!super::is_buffer_clamped_severely(
+            super::QUIC_HY2_UDP_SOCKET_BUFFER_SIZE,
+            2 * 1024 * 1024
+        ));
+        assert!(!super::is_buffer_clamped_severely(
+            super::QUIC_HY2_UDP_SOCKET_BUFFER_SIZE,
+            1024 * 1024
+        ));
+        assert!(super::is_buffer_clamped_severely(
+            super::QUIC_HY2_UDP_SOCKET_BUFFER_SIZE,
+            212_992
         ));
     }
 
