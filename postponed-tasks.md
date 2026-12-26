@@ -4,14 +4,20 @@ Items intentionally deferred from active batches to keep changes minimal, zero-r
 
 ## 待跟进延期项（Active Follow-Ups）
 
-### 7. Multi-Connection Flow-Sharded `tls-stealth://` Striping (`easytier/src/tunnel/tls_stealth.rs`)
-
-- **Status**: 待评估（Pending Evaluation）
-- **Context**: `tls-stealth://` currently rides a single outer TLS 1.3-over-TCP connection per `PeerConn`, making it subject to TCP head-of-line blocking under physical packet loss when UDP/`quic-hy2` is blocked or severely QoS-throttled.
-- **Why Deferred**: Striping flows across multiple TCP connections requires a backward-compatible multi-connection session pairing/multiplexing handshake so `v4.0.0-9`/`v4.0.0-11` single-connection peers remain interoperable. Existing `tls-stealth` pipeline optimizations (`MAX_PENDING_TLS_WRITE_BYTES`, `TCP_NOTSENT_LOWAT`, contiguous `TlsChunkDrain` + `poll_write_vectored`, `MpscTunnel` sparse-flow DRR) already handle clean WAN paths well, and QoS-tolerant `quic-hy2` retention + `fallover` keeps traffic on `quic-hy2` whenever UDP works.
-- **Next Action When Scheduled**: Evaluate concrete design, compatibility boundary, and ROI for opt-in 2–4 connection striping on UDP-blocked lossy WANs before deciding whether to implement.
+（当前无待跟进项 / None）
 
 ## 大概率不做（Low Priority / Likely Won't Do）
+
+### 7. Multi-Connection / Multi-Port `tls-stealth://` Striping (`Peer` / `DirectConnector` / `easytier/src/tunnel/tls_stealth.rs`)
+
+- **Status**: **大概率不做（Likely Won't Do，作者确认 2026-12-23）**
+- **Context**: `tls-stealth://` currently rides a single outer TLS 1.3-over-TCP connection per `PeerConn`, making it subject to cross-flow TCP head-of-line blocking under physical packet loss when UDP/`quic-hy2` is completely blocked or severely QoS-throttled.
+- **Decision**:
+  1. **改动面过大、代码复用率过低**：即便不在 `tls_stealth.rs` 内部改线协议拆包，改为在 `Peer` 层做多 `PeerConn` 均衡，完整闭环仍需横跨 `Peer` 选路、`L4Mux`（TUN + SOCKS5 单流绑定）、`DirectConnector` 弹性扩缩容、`fast_ping` 判定及双端防 `2K` 建连竞态等 4–5 个核心模块（约 450–600 行），仅为 UDP 被彻底封死时的保底协议服务，逻辑几乎无法复用到其他传输协议，明显增加与上游的重放与维护成本。
+  2. **调度策略收益受限（哈希碰撞 vs 批次轮询两难）**：静态流级哈希在少量并发大流场景下极易碰撞（如 `K = 4` 连接跑 4 条并发流，均匀落桶概率仅 `4! / 4^4 ≈ 9.4%`，超 90% 情况出现多条大流挤在同一连接而其他连接闲置）；改按新流 / Flowlet（发送间隙）批次轮询虽可避免碰撞且无乱序，但无法加速单条长流；而若在单条活跃 TCP 流内按包批次硬轮询，丢包弱网下缺乏接收端重排缓冲又会立即触发内层 TCP 乱序重传（加缓冲则会回到破坏向后兼容的重型线协议改动）。
+  3. **Mesh 环境下多端口运维与资源膨胀**：固定多端口要求各节点在防火墙、云安全组与 NAT 上额外放行端口段，部署不便；自动随机开端口并互相通告在防火墙/NAT 环境下普遍不可达，且 Mesh Peer 数量增多时会引发端口与 FD 膨胀；退回同端口多连接则无法对抗运营商按目的端口的限速，且同样放大 Mesh 连接数、TLS 内存与心跳开销。
+  4. **现有主备能力已满足核心需求**：主力 WAN 传输 `quic-hy2://` 在单 UDP 端口上原生无跨流 HoL 阻塞且已具备 QoS 容忍和自动 `fallover`；`tls-stealth://` 作为保底链路已具备 `L4Mux` 去双层拥塞、Linux BBR、`16 KiB` 写背压（`MAX_PENDING_TLS_WRITE_BYTES` + `TCP_NOTSENT_LOWAT`）与 `MpscTunnel` 稀疏流优先调度。
+- **Revisit Trigger**: Only reconsider if production links suffer long-term full UDP blockage **and** live benchmarks prove single-connection `tls-stealth://` concurrency is a concrete bottleneck; if revisited, prefer minimal per-flow / flowlet round-robin over automatic mesh multi-port negotiation.
 
 ### 3. Optional Release Profile `lto = "thin"` Throughput Benchmark Evaluation
 
@@ -65,3 +71,8 @@ Items intentionally deferred from active batches to keep changes minimal, zero-r
 
 - **Status**: **确定不做（全线吞吐回退，已落档 / Won't Do，2026-12-17）**
 - **Decision**: Candidate branch `perf/v4-0-0-12-hy2-bbr-l4mux-candidate` (`6cd1d746`) was permanently abandoned and deleted after live back-to-back A/B benchmarks against `v4.0.0-11` (`deb0fd1b`) showed consistent throughput regressions (`-5.6%` to `-33.1%` on 0%-loss WAN due to `SO_RCVBUF = 128 KiB` collapsing `rcv_ssthresh` to `65,260 B` / `rwnd_limited = 55%–67%`, and `-20.2%` to `-38.8%` on 15%-loss WAN due to Quinn's single-`window()` `Controller` mismatch with Hysteria 2 BBRv1 pacing gains). Full redacted A/B record and root causes are archived in [`docs/v4-performance-and-migration.md` Section 9.2](docs/v4-performance-and-migration.md#92-rejected-option-a-v400-12-candidate-6cd1d746--hy2bbr-8-phase-rewrite--128-kib-local-tun-hairpin-buffer-cap).
+
+### 13. Shared Outbound `quic-hy2://` `Endpoint` Pool (`easytier/src/tunnel/quic_hy2/mod.rs`)
+
+- **Status**: **确定不做（永久关闭 / Won't Do，作者确认 2026-12-26）**
+- **Decision**: Audited during `v4.0.0-13` (`#4b`) and permanently closed (see [`docs/v4-performance-and-migration.md` Section 9.3](docs/v4-performance-and-migration.md#93-v400-13-b17ed41b-multi-sample-quic-hy2-evaluation-rejected-candidates--resource-reclamation-verification)). Client TLS/QUIC crypto configuration caching (`OnceLock<Arc<QuicClientConfig>>`, `#4a`) is already merged in `v4.0.0-13`, capturing the CPU/allocation savings cleanly with zero lifecycle coupling. Pooling outbound Quinn `Endpoint` instances across peers saves only ~1 UDP file descriptor per outbound peer while requiring an 8-dimensional isolation key (`BindDev::Auto` per-remote egress NIC selection, `StealthMode` + per-network `Salamander` PSK, IPv4 vs IPv6, `NetNS`, `socket_mark`, Android `VpnService::protect`, and instance boundaries) and introducing stale-socket recovery hazards on host roaming/interface changes as well as cross-peer blast-radius coupling if one socket rebinds or faults. Do not re-open.
