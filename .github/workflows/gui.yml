@@ -189,25 +189,59 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -euo pipefail
           if [[ "$IS_FORK_PR" == "true" ]]; then
             echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=none" >> "$GITHUB_OUTPUT"
+            echo "api_key_path=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          missing=()
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          missing_cert=()
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
             if [[ -z "${!name}" ]]; then
-              missing+=("$name")
+              missing_cert+=("$name")
             fi
           done
-          if (( ${#missing[@]} )); then
-            printf '::notice::Missing macOS signing secret(s) (%s); falling back to unsigned macOS bundle.\n' "${missing[*]}"
+          if (( ${#missing_cert[@]} )); then
+            printf '::notice::Missing macOS signing certificate secret(s) (%s); falling back to unsigned macOS bundle.\n' "${missing_cert[*]}"
             echo "signed=false" >> "$GITHUB_OUTPUT"
-          else
+            echo "auth_mode=none" >> "$GITHUB_OUTPUT"
+            echo "api_key_path=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -n "$APPLE_API_KEY" && -n "$APPLE_API_ISSUER" && -n "$APPLE_API_PRIVATE_KEY" ]]; then
+            umask 077
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+            if printf '%s' "$APPLE_API_PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$key_path"
+            else
+              printf '%s' "$APPLE_API_PRIVATE_KEY" | tr -d '\r\n' | /usr/bin/base64 -d > "$key_path"
+            fi
+            chmod 600 "$key_path"
+            mkdir -p "$HOME/.appstoreconnect/private_keys"
+            chmod 700 "$HOME/.appstoreconnect" "$HOME/.appstoreconnect/private_keys"
+            cp "$key_path" "$HOME/.appstoreconnect/private_keys/AuthKey_${APPLE_API_KEY}.p8"
+            chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${APPLE_API_KEY}.p8"
             echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=api_key" >> "$GITHUB_OUTPUT"
+            echo "api_key_path=$key_path" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$APPLE_ID" && -n "$APPLE_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=apple_id" >> "$GITHUB_OUTPUT"
+            echo "api_key_path=" >> "$GITHUB_OUTPUT"
+          else
+            printf '::notice::Missing macOS notarization secrets (configure APPLE_API_KEY/APPLE_API_ISSUER/APPLE_API_PRIVATE_KEY or APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID); falling back to unsigned macOS bundle.\n'
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=none" >> "$GITHUB_OUTPUT"
+            echo "api_key_path=" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build GUI
@@ -217,8 +251,23 @@ jobs:
           projectPath: ./easytier-gui
           args: --verbose --target ${{ matrix.GUI_TARGET }}
 
-      - name: Build GUI (signed and notarized)
-        if: ${{ contains(matrix.GUI_TARGET, 'darwin') && steps.apple_signing.outputs.signed == 'true' }}
+      - name: Build GUI (signed and notarized via API key)
+        if: ${{ contains(matrix.GUI_TARGET, 'darwin') && steps.apple_signing.outputs.signed == 'true' && steps.apple_signing.outputs.auth_mode == 'api_key' }}
+        timeout-minutes: 60
+        uses: tauri-apps/tauri-action@v0
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ steps.apple_signing.outputs.api_key_path }}
+        with:
+          projectPath: ./easytier-gui
+          args: --verbose --target ${{ matrix.GUI_TARGET }}
+
+      - name: Build GUI (signed and notarized via Apple ID)
+        if: ${{ contains(matrix.GUI_TARGET, 'darwin') && steps.apple_signing.outputs.signed == 'true' && steps.apple_signing.outputs.auth_mode == 'apple_id' }}
         timeout-minutes: 60
         uses: tauri-apps/tauri-action@v0
         env:
@@ -236,6 +285,10 @@ jobs:
         if: ${{ contains(matrix.GUI_TARGET, 'darwin') && steps.apple_signing.outputs.signed == 'true' }}
         timeout-minutes: 45
         env:
+          AUTH_MODE: ${{ steps.apple_signing.outputs.auth_mode }}
+          APPLE_API_KEY_PATH: ${{ steps.apple_signing.outputs.api_key_path }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -262,18 +315,32 @@ jobs:
             codesign --verify --verbose=4 "$dmg"
             codesign -dv --verbose=4 "$dmg"
 
-            printf 'Notarizing DMG: %s\n' "$dmg"
-            xcrun notarytool submit "$dmg" \
-              --apple-id "$APPLE_ID" \
-              --password "$APPLE_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" \
-              --wait \
-              --timeout 40m
+            printf 'Notarizing DMG (%s): %s\n' "$AUTH_MODE" "$dmg"
+            if [[ "$AUTH_MODE" == "api_key" ]]; then
+              xcrun notarytool submit "$dmg" \
+                --key "$APPLE_API_KEY_PATH" \
+                --key-id "$APPLE_API_KEY" \
+                --issuer "$APPLE_API_ISSUER" \
+                --wait \
+                --timeout 40m
+            else
+              xcrun notarytool submit "$dmg" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait \
+                --timeout 40m
+            fi
 
             printf 'Stapling DMG: %s\n' "$dmg"
             xcrun stapler staple "$dmg"
             xcrun stapler validate "$dmg"
           done
+
+      - name: Cleanup macOS signing credentials
+        if: ${{ always() && contains(matrix.GUI_TARGET, 'darwin') }}
+        run: |
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$HOME/.appstoreconnect/private_keys"/AuthKey_*.p8
 
       - name: Collect artifact
         run: |
