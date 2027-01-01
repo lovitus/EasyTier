@@ -785,16 +785,28 @@ fn apply_resolved_endpoint_info(
     requested_url: Url,
     tunnel_prefixes: Vec<String>,
 ) -> Box<dyn Tunnel> {
-    if tunnel_prefixes.is_empty() {
+    let requested_remote: crate::proto::common::Url = requested_url.into();
+    let current_info = tunnel.info();
+    let remote_already_matches = current_info
+        .as_ref()
+        .and_then(|info| info.remote_addr.as_ref())
+        == Some(&requested_remote);
+    if tunnel_prefixes.is_empty() && remote_already_matches {
         return tunnel;
     }
-    let inner_info = tunnel.info().unwrap_or_default();
-    let tunnel_type = format!("{}-{}", tunnel_prefixes.join("-"), inner_info.tunnel_type);
+    let inner_info = current_info.unwrap_or_default();
+    let tunnel_type = if tunnel_prefixes.is_empty() {
+        inner_info.tunnel_type
+    } else if inner_info.tunnel_type.is_empty() {
+        tunnel_prefixes.join("-")
+    } else {
+        format!("{}-{}", tunnel_prefixes.join("-"), inner_info.tunnel_type)
+    };
     Box::new(ResolvedManualTunnel {
         inner: tunnel,
         info: TunnelInfo {
             local_addr: inner_info.local_addr,
-            remote_addr: Some(requested_url.into()),
+            remote_addr: Some(requested_remote),
             resolved_remote_addr: inner_info.resolved_remote_addr.or(inner_info.remote_addr),
             tunnel_type,
         },
@@ -2491,5 +2503,381 @@ mod tests {
         ));
 
         local_pm.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn manual_external_domain_tunnel_registers_requested_url_alive_and_does_not_redial() {
+        use crate::{
+            config::peers::PeerRuntimeSnapshot,
+            host::{
+                packet::host_packet_channel,
+                testkit::{TestTcpSocket, TestUdpSocket},
+            },
+            peers::peer_manager::PortablePeerManagerConfig,
+            socket::tcp::TcpConnectOptions,
+            tunnel::{DatagramBypassSink, ring::create_ring_tunnel_pair, wrapper::TunnelWrapper},
+        };
+
+        struct ExternalDomainHost {
+            remote_pm: Arc<PeerManagerCore>,
+            urls: Mutex<Vec<Url>>,
+        }
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for ExternalDomainHost {
+            type Socket = TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for ExternalDomainHost {
+            type Socket = TestUdpSocket;
+
+            async fn bind_udp(
+                &self,
+                _options: UdpBindOptions,
+            ) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for ExternalDomainHost {
+            async fn local_addr_for_remote(
+                &self,
+                remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                Ok(remote_addr)
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                Ok(ManualInterfaceAddrs {
+                    interface_ipv4s: Vec::new(),
+                    interface_ipv6s: Vec::new(),
+                    public_ipv6: None,
+                })
+            }
+
+            fn supports_external_tunnel(&self, scheme: &str) -> bool {
+                scheme == "quic-hy2"
+            }
+
+            async fn connect_external_tunnel(
+                &self,
+                url: &Url,
+            ) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
+                self.urls.lock().unwrap().push(url.clone());
+                let (c_ring, s_ring) = create_ring_tunnel_pair();
+                let (c_r, c_w) = c_ring.split();
+                let (s_r, s_w) = s_ring.split();
+                let (bypass_ring, _bypass_peer) = create_ring_tunnel_pair();
+                let (_bypass_r, bypass_w) = bypass_ring.split();
+                let local_url: Url = "quic-hy2://198.51.100.1:45000".parse().unwrap();
+                let resolved_remote_url: Url = "quic-hy2://198.51.100.77:11014".parse().unwrap();
+                let flush_notifier = Arc::new(tokio::sync::Notify::new());
+                let c_tun: Box<dyn Tunnel> = Box::new(
+                    TunnelWrapper::new(
+                        c_r,
+                        c_w,
+                        Some(TunnelInfo {
+                            tunnel_type: "quic-hy2".to_owned(),
+                            local_addr: Some(local_url.clone().into()),
+                            remote_addr: Some(url.clone().into()),
+                            resolved_remote_addr: Some(resolved_remote_url.into()),
+                        }),
+                    )
+                    .with_flush_notifier(flush_notifier)
+                    .with_bypass_sink(DatagramBypassSink {
+                        sink: bypass_w,
+                        can_bypass: Arc::new(|_| false),
+                    }),
+                );
+                let s_tun: Box<dyn Tunnel> = Box::new(TunnelWrapper::new(
+                    s_r,
+                    s_w,
+                    Some(TunnelInfo {
+                        tunnel_type: "quic-hy2".to_owned(),
+                        local_addr: Some(
+                            "quic-hy2://198.51.100.77:11014"
+                                .parse::<Url>()
+                                .unwrap()
+                                .into(),
+                        ),
+                        remote_addr: Some(local_url.clone().into()),
+                        resolved_remote_addr: Some(local_url.into()),
+                    }),
+                ));
+                let remote_pm = self.remote_pm.clone();
+                tokio::spawn(async move {
+                    let _ = remote_pm.add_tunnel_as_server(s_tun).await;
+                });
+                Ok(Some(c_tun))
+            }
+        }
+
+        struct PassThroughProtocol;
+
+        #[async_trait]
+        impl ClientProtocolUpgrader<TestTcpSocket> for PassThroughProtocol {
+            fn supports_scheme(&self, _scheme: &str) -> bool {
+                false
+            }
+
+            async fn upgrade_client(
+                &self,
+                _connected: ConnectedTransport<TestTcpSocket>,
+                _requested_url: Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                unreachable!()
+            }
+        }
+
+        let mut runtime = PeerRuntimeSnapshot::default().runtime;
+        runtime.core.peer_policy.encryption_required = false;
+        let cfg = PortablePeerManagerConfig::new(runtime);
+        let (l_tx, _l_rx) = host_packet_channel();
+        let local_pm = Arc::new(PeerManagerCore::new_portable_for_test(cfg.clone(), l_tx).unwrap());
+        local_pm.run().await.unwrap();
+        let (r_tx, _r_rx) = host_packet_channel();
+        let remote_pm = Arc::new(PeerManagerCore::new_portable_for_test(cfg, r_tx).unwrap());
+        remote_pm.run().await.unwrap();
+
+        let host = Arc::new(ExternalDomainHost {
+            remote_pm: remote_pm.clone(),
+            urls: Mutex::new(Vec::new()),
+        });
+        let dns = Arc::new(StaticDnsResolver {
+            ips: vec!["198.51.100.77".parse().unwrap()],
+            queries: Mutex::new(Vec::new()),
+        });
+        let manager = ManualConnectorManager::new(
+            local_pm.clone(),
+            host.clone(),
+            dns,
+            Arc::new(CyclingEndpointResolver),
+            Arc::new(PassThroughProtocol),
+            Arc::new(RingTunnelRegistry::default()),
+            ManualConnectorOptions::default(),
+            Arc::new(()),
+        );
+
+        let requested_url: Url = "quic-hy2://lxb.example.com:11014".parse().unwrap();
+        for (idx, (case_url, expected_dial_url)) in [
+            (
+                requested_url.clone(),
+                "quic-hy2://198.51.100.77:11014?sni=lxb.example.com",
+            ),
+            (
+                "quic-hy2://lxb.example.com".parse().unwrap(),
+                "quic-hy2://198.51.100.77:11014?sni=lxb.example.com",
+            ),
+            (
+                "quic-hy2://lxb.example.com:11014?stealth=salamander"
+                    .parse()
+                    .unwrap(),
+                "quic-hy2://198.51.100.77:11014?stealth=salamander&sni=lxb.example.com",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            manager.clear_connectors();
+            host.urls.lock().unwrap().clear();
+            manager.add_connector(case_url.clone()).unwrap();
+
+            let due =
+                take_dead_connectors_for_reconnect_with_pause(&manager.data.state, false, |url| {
+                    client_url_is_alive(&local_pm, url)
+                });
+            assert_eq!(due, BTreeSet::from([case_url.clone()]), "case {idx}");
+
+            let reservation =
+                ReconnectReservation::new(manager.data.state.clone(), case_url.clone());
+            let res = reconnect(manager.data.clone(), case_url.clone()).await;
+            assert!(
+                res.is_ok(),
+                "case {idx} external domain manual reconnect failed: {res:?}"
+            );
+            reservation.record_result(res, manager.data.options.reconnect_interval);
+            drop(reservation);
+
+            let captured = host.urls.lock().unwrap().clone();
+            assert_eq!(captured.len(), 1, "case {idx}");
+            assert_eq!(captured[0].as_str(), expected_dial_url, "case {idx}");
+            assert!(
+                local_pm.get_peer_map().is_client_url_alive(&case_url),
+                "case {idx}: requested domain URL must remain tracked alive in PeerMap::alive_client_urls"
+            );
+            assert!(
+                take_dead_connectors_for_reconnect_with_pause(&manager.data.state, true, |url| {
+                    client_url_is_alive(&local_pm, url)
+                })
+                .is_empty(),
+                "case {idx}: connected domain external manual connector must not redial on subsequent ticks"
+            );
+            assert_eq!(
+                manager.list_connectors(),
+                vec![ManualConnectorSnapshot {
+                    url: case_url.clone(),
+                    status: ManualConnectorStatus::Connected,
+                }],
+                "case {idx}"
+            );
+
+            let peer_conns = local_pm
+                .get_peer_map()
+                .list_peer_conns(remote_pm.my_peer_id())
+                .await
+                .unwrap();
+            assert_eq!(peer_conns.len(), 1, "case {idx}");
+            let tunnel_info = peer_conns[0].tunnel.as_ref().unwrap();
+            assert_eq!(tunnel_info.tunnel_type, "quic-hy2", "case {idx}");
+            assert_eq!(
+                tunnel_info.remote_addr,
+                Some(case_url.clone().into()),
+                "case {idx}"
+            );
+            assert_eq!(
+                tunnel_info.resolved_remote_addr,
+                Some(
+                    "quic-hy2://198.51.100.77:11014"
+                        .parse::<Url>()
+                        .unwrap()
+                        .into()
+                ),
+                "case {idx}"
+            );
+
+            // Closing the connection must clear alive_client_urls and allow exactly one reconnect.
+            let conn_id: crate::peers::conn::peer_conn::PeerConnId =
+                peer_conns[0].conn_id.parse().unwrap();
+            local_pm
+                .get_peer_map()
+                .close_peer_conn(remote_pm.my_peer_id(), &conn_id)
+                .await
+                .unwrap();
+            let _ = remote_pm
+                .get_peer_map()
+                .close_peer(local_pm.my_peer_id())
+                .await;
+            crate::foundation::time::timeout(Duration::from_secs(2), async {
+                while local_pm.get_peer_map().is_client_url_alive(&case_url) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("closing manual external peer conn must clear alive_client_urls");
+            let due_after_close =
+                take_dead_connectors_for_reconnect_with_pause(&manager.data.state, false, |url| {
+                    client_url_is_alive(&local_pm, url)
+                });
+            assert_eq!(due_after_close, BTreeSet::from([case_url.clone()]));
+
+            // Execute the second reconnect and verify clean recovery with no third dial.
+            let reservation2 =
+                ReconnectReservation::new(manager.data.state.clone(), case_url.clone());
+            let res2 = reconnect(manager.data.clone(), case_url.clone()).await;
+            assert!(
+                res2.is_ok(),
+                "case {idx} second manual reconnect after close failed: {res2:?}"
+            );
+            reservation2.record_result(res2, manager.data.options.reconnect_interval);
+            drop(reservation2);
+
+            assert_eq!(host.urls.lock().unwrap().len(), 2, "case {idx}");
+            assert!(
+                local_pm.get_peer_map().is_client_url_alive(&case_url),
+                "case {idx}: URL must become alive again after second reconnect"
+            );
+            assert!(
+                take_dead_connectors_for_reconnect_with_pause(&manager.data.state, true, |url| {
+                    client_url_is_alive(&local_pm, url)
+                })
+                .is_empty(),
+                "case {idx}: no third dial after recovery"
+            );
+            let conns_after_recovery = local_pm
+                .get_peer_map()
+                .list_peer_conns(remote_pm.my_peer_id())
+                .await
+                .unwrap();
+            assert_eq!(conns_after_recovery.len(), 1, "case {idx}");
+
+            // Clean up recovered connection before next table iteration.
+            let recovered_id: crate::peers::conn::peer_conn::PeerConnId =
+                conns_after_recovery[0].conn_id.parse().unwrap();
+            local_pm
+                .get_peer_map()
+                .close_peer_conn(remote_pm.my_peer_id(), &recovered_id)
+                .await
+                .unwrap();
+            let _ = remote_pm
+                .get_peer_map()
+                .close_peer(local_pm.my_peer_id())
+                .await;
+            crate::foundation::time::timeout(Duration::from_secs(2), async {
+                while local_pm.get_peer_map().is_client_url_alive(&case_url) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cleanup of recovered connection must clear alive_client_urls");
+        }
+
+        // Verify direct external wrapping (empty tunnel_prefixes) preserves bypass sink & notifier.
+        let (c_ring, _s_ring) = create_ring_tunnel_pair();
+        let (c_r, c_w) = c_ring.split();
+        let (b_ring, _b_peer) = create_ring_tunnel_pair();
+        let (_b_r, b_w) = b_ring.split();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let wrapped = apply_resolved_endpoint_info(
+            Box::new(
+                TunnelWrapper::new(
+                    c_r,
+                    c_w,
+                    Some(TunnelInfo {
+                        tunnel_type: "quic-hy2".to_owned(),
+                        local_addr: None,
+                        remote_addr: Some(
+                            "quic-hy2://198.51.100.77:11014?sni=lxb.example.com"
+                                .parse::<Url>()
+                                .unwrap()
+                                .into(),
+                        ),
+                        resolved_remote_addr: Some(
+                            "quic-hy2://198.51.100.77:11014"
+                                .parse::<Url>()
+                                .unwrap()
+                                .into(),
+                        ),
+                    }),
+                )
+                .with_flush_notifier(notify.clone())
+                .with_bypass_sink(DatagramBypassSink {
+                    sink: b_w,
+                    can_bypass: Arc::new(|_| true),
+                }),
+            ),
+            requested_url.clone(),
+            Vec::new(),
+        );
+        let wrapped_info = wrapped.info().unwrap();
+        assert_eq!(wrapped_info.tunnel_type, "quic-hy2");
+        assert_eq!(wrapped_info.remote_addr, Some(requested_url.into()));
+        assert!(Arc::ptr_eq(
+            &wrapped.control_flush_notifier().unwrap(),
+            &notify
+        ));
+        assert!(wrapped.datagram_bypass_sink().is_some());
+
+        local_pm.clear_resources().await;
+        remote_pm.clear_resources().await;
     }
 }

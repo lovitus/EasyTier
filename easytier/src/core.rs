@@ -1581,6 +1581,7 @@ fn memory_monitor(_force_dump: Arc<AtomicBool>) {
 }
 
 pub async fn main() -> ExitCode {
+    crate::tunnel::sys_tuning::raise_fd_limit_best_effort();
     let locale = sys_locale::get_locale().unwrap_or_else(|| String::from("en-US"));
     rust_i18n::set_locale(&locale);
     setup_panic_handler();

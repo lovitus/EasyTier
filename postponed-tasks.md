@@ -4,7 +4,23 @@ Items intentionally deferred from active batches to keep changes minimal, zero-r
 
 ## 待跟进延期项（Active Follow-Ups）
 
-（当前无待跟进项 / None）
+### 14. macOS NetworkExtension (`macos-ne`) FakeTCP Capability Advertisement Alignment
+
+- **Status**: **延期（Deferred from `v4.0.0-14` external review, 2027-01-01）**
+- **Context**: `v4.0.0-14` removed the unsafe `pnet_datalink::bpf` fallback on macOS (`easytier/src/socket/fake_tcp/netfilter/mod.rs`), making `macos-ne` return `io::ErrorKind::Unsupported` cleanly from `create_tun()`. However, `listeners.rs` / `protocol.rs` still gate FakeTCP capability advertisement solely on `cfg!(feature = "faketcp")`, allowing an explicit `faketcp://` listener on `macos-ne` builds to bind TCP before failing at dataplane creation.
+- **Next Step**: Unify FakeTCP capability gating under a shared platform-and-feature predicate (`cfg!(all(feature = "faketcp", not(all(target_os = "macos", feature = "macos-ne"))))`) and align `fake_tcp/mod.rs` tests accordingly.
+
+### 15. Discovery Endpoint (`?profile=...`) Override Propagation for L4Mux Eligibility
+
+- **Status**: **延期（Pre-existing edge case noted in `v4.0.0-14` external review, 2027-01-01）**
+- **Context**: When a manual discovery chain (`txt://`/`srv://`/`http://`) resolves to a `quic-hy2://` URL carrying a `?profile=hybrid-stream` query override while global flags remain `jitter-bbr`, `is_hybrid_stream_tunnel()` (`easytier-core/src/peers/conn/peer_conn.rs`) inspects the restored discovery `remote_addr` rather than the effective negotiated transport profile (and also checks the first `profile=` query param whereas `QuicHy2Profile::resolve` takes the last non-empty one).
+- **Next Step**: Carry effective transport profile metadata on `TunnelInfo` / `Tunnel` independently of requested URL identity and align duplicate-query parsing.
+
+### 16. Bootstrap Snapshot Deduplication for Distinct Query-Bearing Manual URLs
+
+- **Status**: **延期（Pre-existing behavior noted in `v4.0.0-14` external review, 2027-01-01）**
+- **Context**: `PeerManagerCore::live_outbound_peer_urls()` (`easytier-core/src/peers/peer_manager.rs`) currently deduplicates empty/root-path URLs by `(scheme, host, port)` without distinguishing transport-affecting query parameters (`?sni=`, `?stealth=`, `?profile=`). If two live manual connectors share host+port with different query overrides, snapshot persistence collapses them to one entry.
+- **Next Step**: Include transport-affecting query parameters in the live-connector deduplication key while retaining rich-URL preference over bare cached listener URLs.
 
 ## 大概率不做（Low Priority / Likely Won't Do）
 

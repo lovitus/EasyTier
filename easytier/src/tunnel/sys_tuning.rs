@@ -1,5 +1,5 @@
 use std::sync::{
-    Once,
+    Once, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -7,6 +7,161 @@ use crate::tunnel::common::MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE;
 
 static WARN_SUBOPTIMAL_SYS_NET_ONCE: Once = Once::new();
 static WARNED_UDP_BUF_CEILING_ONCE: AtomicBool = AtomicBool::new(false);
+static FD_LIMIT_ELEVATION_FAILURE: OnceLock<Option<String>> = OnceLock::new();
+
+#[cfg_attr(not(unix), allow(dead_code))]
+const TARGET_NOFILE_SOFT_LIMITS: [u64; 6] = [65_536, 32_768, 16_384, 10_240, 8_192, 4_096];
+
+/// FreeBSD/OpenBSD/NetBSD FakeTCP still uses `pnet_datalink::bpf`, whose fixed `libc::fd_set`
+/// aborts if a BPF file descriptor reaches the platform's `FD_SETSIZE` (`1024` on FreeBSD/OpenBSD,
+/// `256` on NetBSD). Derive the cap directly from `nix::libc::FD_SETSIZE` on those targets when
+/// `faketcp` is compiled in so automatic FD elevation never exposes `FD_SETSIZE` overflow.
+#[cfg(all(
+    any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"),
+    feature = "faketcp"
+))]
+const MAX_AUTO_NOFILE_SOFT_LIMIT: u64 = nix::libc::FD_SETSIZE as u64;
+
+#[cfg(not(all(
+    any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"),
+    feature = "faketcp"
+)))]
+#[cfg_attr(not(unix), allow(dead_code))]
+const MAX_AUTO_NOFILE_SOFT_LIMIT: u64 = 65_536;
+
+/// Generic checked conversions for `libc::rlim_t` (which is `u64` on 64-bit Linux/Darwin,
+/// signed `i64` on FreeBSD, and `u32` on 32-bit Unix/Android) without triggering
+/// `clippy::useless_conversion` on platforms where `rlim_t == u64`.
+#[cfg(unix)]
+#[inline]
+fn rlim_to_u64<T: TryInto<u64>>(value: T) -> Option<u64> {
+    value.try_into().ok()
+}
+
+#[cfg(unix)]
+#[inline]
+fn u64_to_rlim<T: TryFrom<u64>>(value: u64) -> Option<T> {
+    T::try_from(value).ok()
+}
+
+/// Plans strictly descending `(rlim_cur, rlim_max)` candidates (`None` = `RLIM_INFINITY`) up to
+/// `max_target` to raise a low soft `RLIMIT_NOFILE` limit while stepping down safely on OSes
+/// (such as Darwin) where `RLIM_INFINITY` or values above `kern.maxfilesperproc` / `rlim_max`
+/// return `EINVAL`/`EPERM`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn plan_nofile_limit_candidates_with_cap(
+    current_soft: u64,
+    current_hard: Option<u64>,
+    max_target: u64,
+) -> Vec<(u64, Option<u64>)> {
+    if current_soft >= max_target {
+        return Vec::new();
+    }
+
+    let mut desired_softs: Vec<u64> = TARGET_NOFILE_SOFT_LIMITS
+        .iter()
+        .copied()
+        .filter(|&target| target > current_soft && target <= max_target)
+        .collect();
+    if max_target > current_soft && !desired_softs.contains(&max_target) {
+        desired_softs.push(max_target);
+    }
+    if let Some(hard) = current_hard
+        && hard > current_soft
+        && hard <= max_target
+        && !desired_softs.contains(&hard)
+    {
+        desired_softs.push(hard);
+    }
+    desired_softs.sort_unstable_by(|a, b| b.cmp(a));
+    desired_softs.dedup();
+
+    let mut out = Vec::with_capacity(desired_softs.len());
+    for soft in desired_softs {
+        let desired_hard = match current_hard {
+            None => None,
+            Some(hard) if hard >= soft => Some(hard),
+            Some(_) => Some(soft),
+        };
+        out.push((soft, desired_hard));
+    }
+    out
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn plan_nofile_limit_candidates(
+    current_soft: u64,
+    current_hard: Option<u64>,
+) -> Vec<(u64, Option<u64>)> {
+    plan_nofile_limit_candidates_with_cap(current_soft, current_hard, MAX_AUTO_NOFILE_SOFT_LIMIT)
+}
+
+/// Best-effort one-time process `RLIMIT_NOFILE` elevation on Unix platforms so daemons started
+/// under conservative defaults (notably macOS `launchd`'s `256` soft limit) do not exhaust FDs.
+/// Any failure across all fallback tiers is stored in `FD_LIMIT_ELEVATION_FAILURE` so it is
+/// reported once after tracing subscribers are initialized (`warn_suboptimal_system_network_params_once`).
+pub fn raise_fd_limit_best_effort() {
+    let _ = FD_LIMIT_ELEVATION_FAILURE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let mut rlim = nix::libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `rlim` is a valid mutable `libc::rlimit` struct.
+            let rc = unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut rlim) };
+            if rc != 0 {
+                return Some(format!(
+                    "getrlimit(RLIMIT_NOFILE) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let current_soft = rlim_to_u64(rlim.rlim_cur).unwrap_or(0);
+            let current_hard = (rlim.rlim_max != nix::libc::RLIM_INFINITY)
+                .then(|| rlim_to_u64(rlim.rlim_max))
+                .flatten();
+
+            let candidates = plan_nofile_limit_candidates(current_soft, current_hard);
+            if candidates.is_empty() {
+                return None;
+            }
+
+            let mut last_err: Option<std::io::Error> = None;
+            for (soft_u64, hard_opt) in candidates {
+                let Some(new_cur) = u64_to_rlim::<nix::libc::rlim_t>(soft_u64) else {
+                    continue;
+                };
+                let new_max = match hard_opt {
+                    None => nix::libc::RLIM_INFINITY,
+                    Some(h) => match u64_to_rlim::<nix::libc::rlim_t>(h) {
+                        Some(v) => v,
+                        None => continue,
+                    },
+                };
+                let desired = nix::libc::rlimit {
+                    rlim_cur: new_cur,
+                    rlim_max: new_max,
+                };
+                // SAFETY: `desired` is a valid `libc::rlimit` struct.
+                if unsafe { nix::libc::setrlimit(nix::libc::RLIMIT_NOFILE, &desired) } == 0 {
+                    return None;
+                }
+                last_err = Some(std::io::Error::last_os_error());
+            }
+
+            last_err.map(|err| {
+                format!(
+                    "failed to raise process RLIMIT_NOFILE soft limit (current_soft={current_soft}, current_hard={current_hard:?}): {err}"
+                )
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    });
+}
 
 #[inline]
 pub(crate) fn has_warned_udp_buffer_ceiling() -> bool {
@@ -196,8 +351,11 @@ pub fn warn_suboptimal_system_network_params_once() {
             || snap
                 .probed_udp_send_buf
                 .is_some_and(|v| v < MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE);
-        let advisories =
+        let mut advisories =
             evaluate_system_net_tuning(&snap, MIN_RECOMMENDED_UDP_SOCKET_BUFFER_SIZE);
+        if let Some(Some(fd_err)) = FD_LIMIT_ELEVATION_FAILURE.get() {
+            advisories.push(fd_err.clone());
+        }
         if udp_buf_low {
             WARNED_UDP_BUF_CEILING_ONCE.store(true, Ordering::Relaxed);
         }
@@ -408,5 +566,117 @@ mod tests {
         assert_eq!(probe_adv.len(), 1);
         assert!(probe_adv[0].contains("OS capped UDP socket buffers below 2048 KiB"));
         assert!(probe_adv[0].contains("SO_RCVBUF=208 KiB"));
+    }
+
+    #[test]
+    fn raise_fd_limit_candidates_handle_darwin_unlimited_and_capped_hard_limits() {
+        // macOS launchd default: soft=256, hard=RLIM_INFINITY (None).
+        let darwin_unlimited = plan_nofile_limit_candidates_with_cap(256, None, 65_536);
+        assert_eq!(
+            darwin_unlimited,
+            vec![
+                (65_536, None),
+                (32_768, None),
+                (16_384, None),
+                (10_240, None),
+                (8_192, None),
+                (4_096, None),
+            ]
+        );
+
+        // Hard limit capped at 10_240: strictly descending soft limits — tries raising hard cap
+        // for higher tiers first (root), then preserves existing hard cap at and below 10_240.
+        let capped_10k = plan_nofile_limit_candidates_with_cap(256, Some(10_240), 65_536);
+        assert_eq!(
+            capped_10k,
+            vec![
+                (65_536, Some(65_536)),
+                (32_768, Some(32_768)),
+                (16_384, Some(16_384)),
+                (10_240, Some(10_240)),
+                (8_192, Some(10_240)),
+                (4_096, Some(10_240)),
+            ]
+        );
+
+        // Low hard cap (1_024) must come AFTER all higher privileged tiers, never before 32_768.
+        let low_hard = plan_nofile_limit_candidates_with_cap(256, Some(1_024), 65_536);
+        assert_eq!(
+            low_hard,
+            vec![
+                (65_536, Some(65_536)),
+                (32_768, Some(32_768)),
+                (16_384, Some(16_384)),
+                (10_240, Some(10_240)),
+                (8_192, Some(8_192)),
+                (4_096, Some(4_096)),
+                (1_024, Some(1_024)),
+            ]
+        );
+
+        // Hard limit > max_target (e.g. Linux 1_048_576) must never be appended above 65_536.
+        let high_hard = plan_nofile_limit_candidates_with_cap(256, Some(1_048_576), 65_536);
+        assert_eq!(
+            high_hard,
+            vec![
+                (65_536, Some(1_048_576)),
+                (32_768, Some(1_048_576)),
+                (16_384, Some(1_048_576)),
+                (10_240, Some(1_048_576)),
+                (8_192, Some(1_048_576)),
+                (4_096, Some(1_048_576)),
+            ]
+        );
+
+        // FreeBSD/OpenBSD (FD_SETSIZE = 1024) and NetBSD (FD_SETSIZE = 256) FakeTCP caps
+        // never propose limits above the platform's FD_SETSIZE.
+        let bsd_1024 = plan_nofile_limit_candidates_with_cap(256, None, 1_024);
+        assert_eq!(bsd_1024, vec![(1_024, None)]);
+        assert!(plan_nofile_limit_candidates_with_cap(1_024, None, 1_024).is_empty());
+
+        let netbsd_256 = plan_nofile_limit_candidates_with_cap(128, None, 256);
+        assert_eq!(netbsd_256, vec![(256, None)]);
+        assert!(plan_nofile_limit_candidates_with_cap(256, None, 256).is_empty());
+
+        #[cfg(all(
+            any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"),
+            feature = "faketcp"
+        ))]
+        assert_eq!(MAX_AUTO_NOFILE_SOFT_LIMIT, nix::libc::FD_SETSIZE as u64);
+
+        // Already >= 65_536 -> no-op.
+        assert!(plan_nofile_limit_candidates_with_cap(65_536, None, 65_536).is_empty());
+        assert!(
+            plan_nofile_limit_candidates_with_cap(1_048_576, Some(1_048_576), 65_536).is_empty()
+        );
+
+        // Idempotent smoke check on current OS: verifies soft limit never decreases.
+        #[cfg(unix)]
+        {
+            let mut before = nix::libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut before) },
+                0
+            );
+            raise_fd_limit_best_effort();
+            raise_fd_limit_best_effort();
+            let mut after = nix::libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut after) },
+                0
+            );
+            assert!(rlim_to_u64(after.rlim_cur) >= rlim_to_u64(before.rlim_cur));
+        }
+        #[cfg(not(unix))]
+        {
+            raise_fd_limit_best_effort();
+            raise_fd_limit_best_effort();
+        }
     }
 }

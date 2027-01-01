@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "macos"))]
 pub mod pnet;
 
 use std::{io, net::SocketAddr, sync::Arc};
@@ -42,14 +43,24 @@ cfg_select! {
                     tracing::warn!(
                         ?e,
                         interface_name,
-                        "MacosBpfTun init failed, falling back to PnetTun"
+                        "MacosBpfTun init failed; refusing unsafe pnet_datalink BPF fallback on macOS"
                     );
-                    Ok(Arc::new(pnet::PnetTun::new(
-                        interface_name,
-                        pnet::create_packet_filter(src_addr, dst_addr),
-                    )?))
+                    Err(e)
                 }
             }
+        }
+    }
+
+    all(target_os = "macos", feature = "macos-ne") => {
+        pub fn create_tun(
+            _interface_name: &str,
+            _src_addr: Option<SocketAddr>,
+            _dst_addr: SocketAddr,
+        ) -> io::Result<Arc<dyn super::stack::Tun>> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FakeTCP raw BPF is unavailable inside macOS NetworkExtension",
+            ))
         }
     }
 
